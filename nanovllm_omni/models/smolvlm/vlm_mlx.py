@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ...backend.base import BackendCapabilities
+from ...backend.mlx_runner_base import MlxRunnerBase
 
 
 @dataclass
@@ -46,7 +47,7 @@ class MlxVlmConfig:
     num_kvcache_blocks: int = 64
 
 
-class MlxVlmStageRunner:
+class MlxVlmStageRunner(MlxRunnerBase):
     """Runs SmolVLM AR steps on mlx-vlm's MLX model.
 
     One sequence per forward: the merged image embedding is built for a
@@ -70,28 +71,19 @@ class MlxVlmStageRunner:
         # knows it, and the runner is what loads the tokenizer.
         self.config.eos = self.processor.tokenizer.eos_token_id
         self._cache: Any = None
-
-    # -- batch preparation -------------------------------------------------
+        self._left_padding = [0]
+        # ``MlxVlmSupport.seed`` seeds the process-global MLX stream.
+        self._owns_sample_key = False
 
     def prepare_prefill(self, seqs: list[Any]) -> tuple[Any, Any]:
         """Prompt ids for the one sequence, plus its positions."""
-        seq = _only(seqs)
-        ids = self._mx.array([list(seq.token_ids)], dtype=self._mx.int32)
-        positions = self._mx.arange(len(seq.token_ids), dtype=self._mx.int32)[None, :]
-        return ids, positions
+        _only(seqs)
+        return super().prepare_prefill(seqs)
 
     def prepare_decode(self, seqs: list[Any]) -> tuple[Any, Any]:
         """The last token of the sequence, plus its position."""
-        seq = _only(seqs)
-        ids = self._mx.array([[seq.last_token]], dtype=self._mx.int32)
-        positions = self._mx.array([[len(seq.token_ids) - 1]], dtype=self._mx.int32)
-        return ids, positions
-
-    def prepare_sample(self, seqs: list[Any]) -> Any:
-        """Per-sequence temperatures."""
-        return self._mx.array([seq.temperature for seq in seqs], dtype=self._mx.float32)
-
-    # -- execution ---------------------------------------------------------
+        _only(seqs)
+        return super().prepare_decode(seqs)
 
     def forward(
         self,
@@ -118,28 +110,6 @@ class MlxVlmStageRunner:
             outputs = self._model.language_model(input_ids, cache=self._cache)
         # MLX's cache carries the RoPE offset, so ``positions`` is not consumed.
         return outputs.logits[:, -1, :]
-
-    def set_context(self, is_prefill: bool, **kwargs: Any) -> None:
-        """MLX keeps the per-step state in the cache object, not in globals."""
-
-    def reset_context(self) -> None:
-        """The cache spans the whole decode, so there is nothing per-step to clear."""
-
-    def sample(self, logits: Any, temperatures: Any, sampler: Any = None) -> Any:
-        """Draw one token per sequence from the global MLX stream."""
-        if sampler is not None:
-            return sampler(logits, temperatures)
-        scaled = logits.astype(self._mx.float32) / (temperatures[:, None] + 1e-9)
-        return self._mx.random.categorical(scaled, axis=-1)
-
-    def bridge_hidden(self) -> Any:
-        """SmolVLM has no second stage, so there is nothing to hand over."""
-        return None
-
-    @property
-    def model(self) -> Any:
-        """The model object behind this runner."""
-        return self._model
 
 
 class MlxVlmSupport:

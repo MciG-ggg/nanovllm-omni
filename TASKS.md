@@ -141,13 +141,14 @@ ADR 0018 定了三步，顺序是「权重 mmap → 量化 → KV cache SSD」�
   依赖：CB-3（要有 join 机制）。
   证据：`nanovllm_omni/models/smolvlm/vlm_mlx.py:220`
 
-- [ ] **MX-4 抽 `MlxRunnerBase`，消掉两个 MLX runner 的重复**
-  `vlm_mlx.py` 与 `mlx_runner.py` 有 14 个同名方法，`prepare_prefill` /
-  `prepare_decode` / `prepare_sample` / `sample` / `set_context` / `reset_context`
-  基本逐行一样。`mlx_vlm.py` 245 行里约一半是拷贝，能省 ~100 行。
-  根因是按库切开而没按能力切——正确切法是按能力抽基类，子类只覆写 `__init__`
-  （加载）和 `forward`（cache 类型不同）。
-  证据：`models/smolvlm/vlm_mlx.py:76-134` 对 `backend/mlx_runner.py`
+- [x] **MX-4 抽 `MlxRunnerBase`，消掉两个 MLX runner 的重复**
+  同名方法是 10 个，不是 14。公共部分在 `backend/mlx_runner_base.py`：
+  `prepare_prefill` / `prepare_decode` / `prepare_sample` / `sample` /
+  `set_context` / `reset_context` / `bridge_hidden` / `model`。
+  子类仍各自实现 `__init__` 与 `forward`。VLM 的 `prepare_prefill` /
+  `prepare_decode` 只加单序列检查；它的 `sample` 不持有自己的 RNG key
+  （`_owns_sample_key = False`），因为 `MlxVlmSupport.seed` 种的是全局流。
+  证据：`tests/test_mlx_backend.py`、`tests/test_mlx_vlm.py`
 
 - [x] **MX-5 合并两处采样配方**
   配方在 `nanovllm_omni/engine/sampling.py` 的 `filter_logits`。torch 侧

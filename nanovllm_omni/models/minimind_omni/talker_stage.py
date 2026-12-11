@@ -14,7 +14,7 @@ from typing import Any
 
 from nanovllm_omni.engine.stage_engine import StageEngine
 
-from .stage import _resolve_mlx_model_path, _stage_backend
+from .stage import _stage_backend
 
 
 @dataclass
@@ -58,12 +58,16 @@ class TalkerStage(StageEngine):
         extra = getattr(self.args, "extra", None) or {}
         backend_name = _stage_backend(self.args, extra)
         dtype = getattr(self.args, "dtype", None) or "float16"
-        if backend_name == "mlx":
+        from nanovllm_omni.backend import get_backend
+
+        backend = get_backend(backend_name, dtype=dtype)
+        if backend.capabilities.dense_kv:
             from .talker_mlx_runner import MlxTalkerRunner
 
-            # The MLX runner loads the converted directory and runs on the
-            # unified-memory GPU, so the torch device does not apply.
-            model_path = _resolve_mlx_model_path(self.args, "mlx-talker")
+            checkpoint = getattr(self.args, "model", None)
+            if not checkpoint:
+                raise ValueError("OmniEngineArgs.model is required to construct a StageRunner")
+            model_path = backend.model_path(_resolve_snapshot(checkpoint), role="talker")
             self._runner = MlxTalkerRunner(
                 model_path,
                 device="gpu",
@@ -71,12 +75,14 @@ class TalkerStage(StageEngine):
                 impl=self._impl,
                 kv=self._kv,
             )
-        elif backend_name == "torch":
+        elif backend.name == "torch":
             from ...backend.device import default_torch_device
             from .talker_torch import TorchTalkerRunner
 
             device = getattr(self.args, "device", None) or default_torch_device()
-            model_path = _resolve_snapshot(getattr(self.args, "model", None))
+            model_path = backend.model_path(
+                _resolve_snapshot(getattr(self.args, "model", None)), role="talker"
+            )
             self._runner = TorchTalkerRunner(
                 model_path,
                 device=device,

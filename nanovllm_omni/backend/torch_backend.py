@@ -61,5 +61,13 @@ class TorchBackend:
 
         return StageRunner(model_class=model_class, config=config)
 
+    def model_path(self, checkpoint: str, *, role: str = "thinker") -> str:
+        """A thinker-shaped weight dir, or the checkpoint itself for a talker."""
+        if role == "talker":
+            return checkpoint
+        from ..models.minimind_omni.stage import _thinker_only_dir
+
+        return _thinker_only_dir(checkpoint)
+
 
 __all__ = ["TorchBackend"]

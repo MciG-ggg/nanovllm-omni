@@ -155,7 +155,7 @@ class SmolVLMStage(StageEngine):
         model_id = getattr(args, "model", None) or _MODEL_ID
         backend_name = str(getattr(args, "backend", None) or extra.get("backend", "torch"))
         backend_kwargs: dict[str, Any] = {"dtype": dtype_str}
-        if backend_name != "mlx-vlm":
+        if not get_backend(backend_name).capabilities.dense_kv:
             # ``args.device`` is a torch knob and reads "cpu" on a host
             # without CUDA, while MLX runs on the unified-memory GPU.
             backend_kwargs["device"] = self.device
@@ -183,7 +183,7 @@ class SmolVLMStage(StageEngine):
         except Exception:  # pragma: no cover - rely on load_model to fail loud
             model_dir = model_id
         backend = get_backend(backend_name, **backend_kwargs)
-        if backend_name != "mlx-vlm":
+        if not backend.capabilities.dense_kv:
             # Fork layers (VocabParallelEmbedding, QKVParallelLinear, etc.)
             # read ``dist.get_rank()`` at construction time. The fork's
             # ModelRunner calls _ensure_dist() internally; SmolVLMModel is
@@ -215,9 +215,7 @@ class SmolVLMStage(StageEngine):
         # 2) Processor + image-token metadata. The MLX track takes both
         # from mlx-vlm; the torch track keeps transformers'.
         if backend.name == "mlx-vlm":
-            from .vlm_mlx import MlxVlmSupport
-
-            self.vlm = MlxVlmSupport(self.stage_runner)
+            self.vlm = backend.make_stage_support(self, model_id=model_id, allow_hf=allow_hf)
         else:
             self.vlm = self._make_torch_support(
                 model_id=model_id, dtype_str=dtype_str, allow_hf=allow_hf, transformers=transformers

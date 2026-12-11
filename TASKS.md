@@ -156,15 +156,13 @@ ADR 0018 定了三步，顺序是「权重 mmap → 量化 → KV cache SSD」�
   抽签仍留在各自的 RNG（`torch.multinomial` / `mx.random.categorical`）。
   证据：`tests/test_sampling_recipe.py`
 
-- [ ] **MX-6 消掉 4 处 `if backend == "mlx"` 分支**
-  `nanovllm_omni/models/minimind_omni/stage.py:248`（model_class 与 model_path）、
-  `nanovllm_omni/models/minimind_omni/stage.py:353`（调哪个 decode）、`nanovllm_omni/models/minimind_omni/stage.py:498`（talker 的 model_path）、
-  `nanovllm_omni/models/smolvlm/stage.py:217`（`MlxVlmSupport` 还是 transformers processor）。
-  ADR 0013 选方案 2 的理由原文是「真按第 1 种画，最后每个 stage 里都会长出
-  `if backend is mlx:` 的分支，比第 2 种更贵」——但分支还是长出来了。
-  解法：把判断收进 `Backend` 协议（`Backend.resolve_model_path(args)`、
-  `StageRunner.decode(...)`）。
-  证据：以上四处
+- [x] **MX-6 消掉 `if backend == "mlx"` 分支**
+  实际位置是 `stage_runner.py` 的 8 处，加上 thinker / talker / smolvlm stage。
+  `Backend.model_path` 选权重目录，`BackendCapabilities.dense_kv` 区分 dense
+  cache 与 paged cache。MLX decode 的 cache 与采样收进 `MlxDecode`。
+  还留 1 处：`ThinkerDecodeSession` 构造时 `backend == "mlx"` 决定要不要建
+  `MlxDecode`。session 只拿到 runner，不拿到 `Backend`。
+  证据：`rg -n 'backend == "mlx"' nanovllm_omni`
 
 - [~] **MX-7 补 ADR 0023 里没做的测量** —— 部分完成（`0ce7896`）
   - [x] 「8 个独立池各自 rebind」的测量（ADR 0023 说这是「本轮最大的测量缺口」）

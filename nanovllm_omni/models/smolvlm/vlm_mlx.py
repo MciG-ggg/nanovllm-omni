@@ -188,7 +188,12 @@ class MlxVlmBackend:
             varlen=False,
             graph=True,
             max_batch=1,
+            dense_kv=True,
         )
+
+    def make_stage_support(self, stage: Any, *, model_id: str, allow_hf: bool) -> Any:
+        """The mlx-vlm processor and image merge for one stage."""
+        return MlxVlmSupport(stage.stage_runner)
 
     def make_config(self, model_path: str, **kwargs: Any) -> MlxVlmConfig:
         # These shared stage kwargs belong to CUDA; MLX uses one device,

@@ -52,6 +52,9 @@ class BackendCapabilities:
     max_batch: int | None = None
     """How many sequences one forward may carry; ``None`` means no limit."""
 
+    dense_kv: bool = False
+    """Whether the KV cache is one dense batch, not paged blocks."""
+
 
 @runtime_checkable
 class StageRunner(Protocol):
@@ -148,6 +151,9 @@ class Backend(Protocol):
 
     def make_stage_runner(self, model_class: type, config: Any) -> StageRunner:
         """Build the runner that executes AR steps for one stage."""
+
+    def model_path(self, checkpoint: str, *, role: str = "thinker") -> str:
+        """The weight directory this backend loads for one role."""
 
 
 __all__ = ["Backend", "BackendCapabilities", "StageRunner"]

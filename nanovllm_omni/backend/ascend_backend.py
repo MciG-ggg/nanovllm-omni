@@ -64,5 +64,11 @@ class AscendBackend:
         bound = functools.partial(model_class, attention_cls=AscendAttention)
         return StageRunner(model_class=bound, config=config, device=self.device)
 
+    def model_path(self, checkpoint: str, *, role: str = "thinker") -> str:
+        """Same weight directory as the torch track."""
+        from .torch_backend import TorchBackend
+
+        return TorchBackend.model_path(self, checkpoint, role=role)
+
 
 __all__ = ["AscendBackend"]

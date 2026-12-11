@@ -30,6 +30,8 @@ def _fake_backend(config: SimpleNamespace, captured: dict | None = None) -> Simp
         return config
 
     return SimpleNamespace(
+        capabilities=SimpleNamespace(dense_kv=False),
+        model_path=lambda checkpoint, role="thinker": checkpoint,
         make_config=make_config,
         make_stage_runner=lambda model_class, config: SimpleNamespace(
             model_class=model_class, config=config
@@ -39,7 +41,9 @@ def _fake_backend(config: SimpleNamespace, captured: dict | None = None) -> Simp
 
 def _build_stage(monkeypatch: pytest.MonkeyPatch, extra: dict) -> object:
     config = SimpleNamespace(enforce_eager=None)
-    monkeypatch.setattr(stage_mod, "_resolve_model_path", lambda *a, **k: "/tmp/model")
+    monkeypatch.setattr(
+        "nanovllm_omni.models.minimind_omni.bundle._resolve_snapshot", lambda model: model
+    )
     monkeypatch.setattr(stage_mod, "get_backend", lambda *a, **k: _fake_backend(config))
     monkeypatch.setattr(stage_mod, "_ensure_dist", lambda: None)
     args = SimpleNamespace(model="/tmp/model", device="cpu", extra=extra)
@@ -51,7 +55,9 @@ def _captured_stage_kwargs(monkeypatch: pytest.MonkeyPatch, extra: dict) -> dict
     """Build the stage and return the fork ``Config`` kwargs it asked for."""
     config = SimpleNamespace(enforce_eager=None)
     seen: dict = {}
-    monkeypatch.setattr(stage_mod, "_resolve_model_path", lambda *a, **k: "/tmp/model")
+    monkeypatch.setattr(
+        "nanovllm_omni.models.minimind_omni.bundle._resolve_snapshot", lambda model: model
+    )
     monkeypatch.setattr(stage_mod, "get_backend", lambda *a, **k: _fake_backend(config, seen))
     monkeypatch.setattr(stage_mod, "_ensure_dist", lambda: None)
     args = SimpleNamespace(model="/tmp/model", device="cpu", extra=extra)

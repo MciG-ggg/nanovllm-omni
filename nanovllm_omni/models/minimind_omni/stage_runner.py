@@ -77,6 +77,7 @@ class _MlxSampling:
 
     top_p: float
     extra: dict[str, Any]
+    seed: int | None = None
 
 
 def _sampler_with_rp(scheduled: list[Any], states: dict[Any, _SeqState]) -> Any:
@@ -170,10 +171,10 @@ class ThinkerDecodeSession:
         config = stage_runner.config
         if eos_id is None:
             eos_id = getattr(config, "eos", None)
-        if eos_id is None and backend == "mlx":
+        if eos_id is None and self._mlx is not None:
             # A hand-built MlxConfig (the fake-model test) leaves ``eos``
             # None; the runner fills it from the tokenizer when it can.
-            eos_id = min(int(token) for token in stage_runner.tokenizer.eos_token_ids)
+            eos_id = self._mlx.eos_id(stage_runner)
         self._eos_id = eos_id
 
         self._scheduler = Scheduler(config)
@@ -181,17 +182,11 @@ class ThinkerDecodeSession:
         self._requests: dict[Any, ThinkerDecode] = {}
         self._request_ids: dict[Any, str] = {}
 
-        self._cache_sequences: list[Any] = []
+        self._mlx = None
         if backend == "mlx":
-            import mlx.core as mx
+            from .mlx_decode import MlxDecode
 
-            from nanovllm_omni.backend.mlx_runner import _make_sampler, _seed_key
-
-            self._mx = mx
-            self._make_sampler = _make_sampler
-            self._seed_key = _seed_key
-            self._sampling_by_sequence: dict[Any, _MlxSampling] = {}
-            self._rng_key_by_sequence: dict[Any, Any] = {}
+            self._mlx = MlxDecode(stage_runner)
 
     # -- queue -------------------------------------------------------------
 
@@ -212,12 +207,15 @@ class ThinkerDecodeSession:
         self._states[sequence] = _SeqState(request=request)
         self._requests[sequence] = request
         self._request_ids[sequence] = request_id
-        if self._backend == "mlx":
-            self._sampling_by_sequence[sequence] = _MlxSampling(
-                top_p=request.top_p,
-                extra={"repetition_penalty": request.repetition_penalty},
+        if self._mlx is not None:
+            self._mlx.track(
+                sequence,
+                _MlxSampling(
+                    top_p=request.top_p,
+                    extra={"repetition_penalty": request.repetition_penalty},
+                    seed=request.seed,
+                ),
             )
-            self._rng_key_by_sequence[sequence] = self._seed_key(self._mx, request)
 
     def has_work(self) -> bool:
         """Whether any added request has not finished."""
@@ -236,7 +234,7 @@ class ThinkerDecodeSession:
             return []
 
         seqs, is_prefill = self._scheduler.schedule()
-        if self._backend == "torch":
+        if self._mlx is None:
             import torch
 
             if torch.cuda.is_available():
@@ -245,7 +243,7 @@ class ThinkerDecodeSession:
             # The cache rows must match ``seqs`` before ``prepare_*``; a
             # sequence that finished or was preempted last step is gone
             # from ``scheduler.running`` and must lose its row here.
-            self._filter_inactive_cache_rows()
+            self._mlx.prepare_step(self._scheduler)
 
         self._runner.set_context(is_prefill=is_prefill)
         input_ids, positions = (
@@ -254,22 +252,22 @@ class ThinkerDecodeSession:
         temperatures = self._runner.prepare_sample(seqs)
         logits = self._runner.forward(input_ids, positions, is_prefill)
 
-        if self._backend == "torch":
+        if self._mlx is None:
             self._collect_bridge_torch(seqs, is_prefill)
             token_ids = self._runner.sample(
                 logits, temperatures, sampler=_sampler_with_rp(seqs, self._states)
             ).tolist()
         else:
-            self._collect_bridge_mlx(seqs, is_prefill)
-            token_ids = self._sample_mlx(seqs, logits, temperatures)
+            self._mlx.collect_bridge(seqs, is_prefill, self._states)
+            token_ids = self._mlx.sample(seqs, logits, temperatures)
 
         effective_ids = self._advance_states(seqs, token_ids, is_prefill, logits)
-        if is_prefill and self._backend == "mlx":
-            self._cache_sequences.extend(seqs)
+        if is_prefill and self._mlx is not None:
+            self._mlx.after_prefill(seqs)
         self._scheduler.postprocess(seqs, effective_ids, is_prefill)
         self._runner.reset_context()
-        if self._backend == "mlx":
-            self._filter_inactive_cache_rows()
+        if self._mlx is not None:
+            self._mlx.finish_step(self._scheduler)
         return self._take_finished(seqs)
 
     # -- backend physical work --------------------------------------------
@@ -296,48 +294,6 @@ class ThinkerDecodeSession:
                 )
             offset += width
 
-    def _collect_bridge_mlx(self, seqs: list[Any], is_prefill: bool) -> None:
-        import torch
-
-        from .decode_mlx import _mx_to_torch
-
-        bridge = self._runner.bridge_hidden()
-        for index, sequence in enumerate(seqs):
-            if bridge is None:
-                continue
-            rows = bridge[index]
-            rows = rows[-len(sequence.token_ids) :] if is_prefill else rows[-1:]
-            captured = _mx_to_torch(rows)
-            state = self._states[sequence]
-            if is_prefill or state.bridge_hidden is None:
-                state.bridge_hidden = captured
-            else:
-                state.bridge_hidden = torch.cat((state.bridge_hidden, captured), dim=0)
-
-    def _sample_mlx(self, seqs: list[Any], logits: Any, temperatures: Any) -> list[int]:
-        current_keys = [self._rng_key_by_sequence[sequence] for sequence in seqs]
-        sampler = self._make_sampler(
-            self._mx,
-            seqs,
-            [self._sampling_by_sequence[sequence] for sequence in seqs],
-            current_keys,
-        )
-        sampled_ids = self._runner.sample(logits, temperatures, sampler=sampler).tolist()
-        for sequence, key in zip(seqs, current_keys, strict=True):
-            self._rng_key_by_sequence[sequence] = key
-        return sampled_ids
-
-    def _filter_inactive_cache_rows(self) -> None:
-        keep_indices = [
-            index
-            for index, sequence in enumerate(self._cache_sequences)
-            if sequence in self._scheduler.running
-        ]
-        if len(keep_indices) == len(self._cache_sequences):
-            return
-        self._runner.filter_cache_rows(keep_indices)
-        self._cache_sequences = [self._cache_sequences[index] for index in keep_indices]
-
     # -- per-request bookkeeping ------------------------------------------
 
     def _advance_states(
@@ -348,9 +304,6 @@ class ThinkerDecodeSession:
         logits: Any,
     ) -> list[int]:
         """Append this step's token per sequence and apply the stop rules."""
-        if self._backend == "mlx":
-            from .decode_mlx import _mx_to_torch
-
         effective_ids = []
         for position, (sequence, sampled_id) in enumerate(zip(seqs, token_ids, strict=True)):
             state = self._states[sequence]
@@ -371,8 +324,8 @@ class ThinkerDecodeSession:
             state.generated.append(effective)
             if not is_prefill:
                 state.text_state = (
-                    _mx_to_torch(logits[position])
-                    if self._backend == "mlx"
+                    self._mlx.text_state(logits, position)
+                    if self._mlx is not None
                     else logits[position].detach()
                 )
             if state.request.stop_hit is not None and state.request.stop_hit(state.generated):
@@ -403,16 +356,13 @@ class ThinkerDecodeSession:
 
     def _result(self, state: _SeqState) -> ThinkerDecoded:
         full_ids = list(state.request.token_ids) + list(state.generated)
-        if self._backend == "mlx":
-            from .decode_mlx import _mx_to_torch
-
+        if self._mlx is not None:
             # The decode loop forwarded one token per step against the
             # dense cache, but the vendor runs full-sequence attention
             # every step. The rows are not bit-equal and the talker
             # cross-attends to them, so the bridge comes from a full-
             # sequence re-run (ADR 0025).
-            bridge = self._runner.recapture_bridge(full_ids)
-            bridge_hidden = _mx_to_torch(bridge) if bridge is not None else state.bridge_hidden
+            bridge_hidden = self._mlx.bridge(full_ids, state.bridge_hidden)
         else:
             bridge_hidden = recapture_bridge_minimind(self._runner, full_ids, state.bridge_hidden)
         return ThinkerDecoded(

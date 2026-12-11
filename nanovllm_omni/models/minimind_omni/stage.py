@@ -243,16 +243,9 @@ class ThinkerStage(StageEngine):
         self.args = args
         extra = dict(getattr(args, "extra", None) or {})
         self._backend_name = _stage_backend(args, extra)
-        if self._backend_name == "mlx":
-            # The MLX runner loads an ``mlx_lm`` directory and has no
-            # torch model class.
-            self.model_class = model_class
-            model_path = _resolve_mlx_model_path(args)
-        else:
-            from .thinker import MiniMindThinker
+        from .thinker import MiniMindThinker
 
-            self.model_class = model_class or MiniMindThinker
-            model_path = _resolve_model_path(args)
+        self.model_class = model_class or MiniMindThinker
         # The local config class replaces the hub's ``auto_map`` file, so
         # no remote code runs and the fork Config can ask for none.
         register_minimind_config()
@@ -282,17 +275,27 @@ class ThinkerStage(StageEngine):
         # Official eval_omni.py runs the released weights in fp16 (`.half()`).
         if stage_kwargs.get("dtype") is None:
             stage_kwargs["dtype"] = "float16"
-        backend_kwargs = {"dtype": stage_kwargs["dtype"]}
-        if self._backend_name != "mlx":
+        backend = get_backend(self._backend_name, dtype=stage_kwargs["dtype"])
+        self._backend = backend
+        from .bundle import _resolve_snapshot
+
+        checkpoint = getattr(args, "model", None)
+        if not checkpoint:
+            raise ValueError("OmniEngineArgs.model is required to construct a StageRunner")
+        model_path = backend.model_path(_resolve_snapshot(checkpoint), role="thinker")
+        if backend.capabilities.dense_kv:
+            # The MLX runner loads an ``mlx_lm`` directory and ignores the
+            # torch model class.
+            self.model_class = model_class
+        else:
             # ``args.device`` is a torch knob and reads "cpu" on a host
-            # without CUDA, while MLX runs on the unified-memory GPU.
-            backend_kwargs["device"] = getattr(args, "device", None)
-        backend = get_backend(self._backend_name, **backend_kwargs)
+            # without CUDA, while a dense-KV backend runs on its own device.
+            stage_kwargs["device"] = getattr(args, "device", None)
         self.config = backend.make_config(
             model_path=model_path,
             **stage_kwargs,
         )
-        if self._backend_name != "mlx":
+        if not backend.capabilities.dense_kv:
             # The decode graph is the default: on the RTX 3050 it cuts the
             # thinker stage from ~2250 ms to ~595 ms per request (ADR-0007),
             # and eager and graph produce byte-identical audio for the same

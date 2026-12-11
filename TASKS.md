@@ -149,12 +149,11 @@ ADR 0018 定了三步，顺序是「权重 mmap → 量化 → KV cache SSD」�
   （加载）和 `forward`（cache 类型不同）。
   证据：`models/smolvlm/vlm_mlx.py:76-134` 对 `backend/mlx_runner.py`
 
-- [ ] **MX-5 合并两处采样配方**
-  `_apply_repetition_penalty` + top-p 在 `nanovllm_omni/models/minimind_omni/stage_runner.py:83`（`_apply_repetition_penalty`）
-  与 `nanovllm_omni/backend/mlx_runner.py`（mlx 侧）各写了一遍。
-  ADR 0021 说 token 级一致靠「采样参数与停止条件的精确对齐」，但现在对齐全靠人眼比对两份代码。
-  这条直接关系到项目承诺的正确性。
-  证据：以上两处
+- [x] **MX-5 合并两处采样配方**
+  配方在 `nanovllm_omni/engine/sampling.py` 的 `filter_logits`。torch 侧
+  `stage_runner._sampler_with_rp` 与 MLX 侧 `mlx_runner._make_sampler` 都调它。
+  抽签仍留在各自的 RNG（`torch.multinomial` / `mx.random.categorical`）。
+  证据：`tests/test_sampling_recipe.py`
 
 - [ ] **MX-6 消掉 4 处 `if backend == "mlx"` 分支**
   `nanovllm_omni/models/minimind_omni/stage.py:248`（model_class 与 model_path）、

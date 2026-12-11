@@ -18,9 +18,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from nanovllm_omni.models.minimind_omni.stage_runner import (  # noqa: E402 -- after importorskip
-    _apply_repetition_penalty,
-)
+from nanovllm_omni.engine.sampling import apply_repetition_penalty  # noqa: E402
 
 # A history that repeats tokens: the set() must divide each one exactly once.
 _HISTORY = [3, 7, 7, 11, 60, 3, 0]
@@ -37,8 +35,7 @@ def test_matches_per_token_loop(penalty) -> None:
     torch.manual_seed(0)
     logits = torch.randn(64, dtype=torch.float32) * 5.0
 
-    vectorised = logits.clone()
-    _apply_repetition_penalty(vectorised, _HISTORY, penalty)
+    vectorised = torch.from_numpy(apply_repetition_penalty(logits.numpy(), _HISTORY, penalty))
 
     expected = _per_token_loop(logits.clone(), _HISTORY, penalty)
 
@@ -49,8 +46,7 @@ def test_leaves_unseen_tokens_untouched() -> None:
     torch.manual_seed(1)
     logits = torch.randn(64, dtype=torch.float32) * 5.0
 
-    penalised = logits.clone()
-    _apply_repetition_penalty(penalised, _HISTORY, 1.05)
+    penalised = torch.from_numpy(apply_repetition_penalty(logits.numpy(), _HISTORY, 1.05))
 
     untouched = [token for token in range(64) if token not in set(_HISTORY)]
     assert torch.equal(penalised[untouched], logits[untouched])

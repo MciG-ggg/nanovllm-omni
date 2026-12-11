@@ -79,25 +79,14 @@ class _MlxSampling:
     extra: dict[str, Any]
 
 
-def _apply_repetition_penalty(logits: Any, token_ids: list[int], penalty: float) -> None:
-    """Divide every already-seen token's logit by ``penalty``, in place.
-
-    One indexed divide instead of one in-place op per token. The history is
-    re-scanned on every step, and each per-token ``/=`` costs two kernel
-    launches, so the loop's cost grows with the token set (~0.33 ms/step on
-    RTX 3050 at 120 steps). Same arithmetic either way: every element is
-    divided exactly once by the same scalar.
-    """
-    import torch
-
-    history = torch.tensor(list(set(token_ids)), dtype=torch.long, device=logits.device)
-    logits[history] /= penalty
-
-
 def _sampler_with_rp(scheduled: list[Any], states: dict[Any, _SeqState]) -> Any:
     """Vendor sampler for one CUDA step: last row, penalty, top-p, multinomial."""
 
     def sampler(logits: Any, temperatures: Any) -> Any:
+        import torch
+
+        from nanovllm_omni.engine.sampling import filter_logits_torch
+
         # Match vendor stream_generate: take the LAST position of each row
         # only, divide by temperature, apply the full-history penalty and
         # top-p filter, then call torch.multinomial directly. Gumbel-max
@@ -111,23 +100,17 @@ def _sampler_with_rp(scheduled: list[Any], states: dict[Any, _SeqState]) -> Any:
         # ``torch.multinomial`` rejects with ``device-side assert:
         # probability tensor contains inf, nan or element < 0``.
         # Vendor's reference is FP32 throughout; we mirror that here.
-        import torch
 
         sampled = []
         for position, sequence in enumerate(scheduled):
             state = states[sequence]
-            logits_i = logits[position, :].float() / (temperatures[position] + 1e-9)
-            _apply_repetition_penalty(
-                logits_i, sequence.token_ids, state.request.repetition_penalty
+            logits_i = filter_logits_torch(
+                logits[position, :],
+                sequence.token_ids,
+                temperature=float(temperatures[position]),
+                repetition_penalty=state.request.repetition_penalty,
+                top_p=state.request.top_p,
             )
-            if state.request.top_p < 1.0:
-                sorted_logits, sorted_indices = torch.sort(logits_i, descending=True)
-                remove = (
-                    torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1) > state.request.top_p
-                )
-                remove[1:] = remove[:-1].clone()
-                remove[0] = False
-                logits_i[sorted_indices[remove]] = -float("inf")
             probs = torch.softmax(logits_i, dim=-1)
             if state.generator is None:
                 # One generator per sequence: the draw a request gets must

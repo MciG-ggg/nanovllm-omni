@@ -298,24 +298,17 @@ def _make_sampler(mx: Any, sequences: list[Any], samplings: list[Any], keys: lis
     """
 
     def sampler(logits: Any, temperatures: Any) -> Any:
+        from nanovllm_omni.engine.sampling import filter_logits_mlx
+
         tokens = []
         for index, (sequence, sampling) in enumerate(zip(sequences, samplings, strict=True)):
-            scaled = logits[index].astype(mx.float32) / (temperatures[index] + 1e-9)
-            penalty = mx.ones((scaled.shape[-1],), dtype=mx.float32)
-            penalty[mx.array(sorted(set(sequence.token_ids)), dtype=mx.int32)] = float(
-                (sampling.extra or {}).get("repetition_penalty", 1.05)
+            scaled = filter_logits_mlx(
+                logits[index],
+                sequence.token_ids,
+                temperature=float(temperatures[index]),
+                repetition_penalty=float((sampling.extra or {}).get("repetition_penalty", 1.05)),
+                top_p=float(sampling.top_p),
             )
-            scaled = scaled / penalty
-            if sampling.top_p < 1.0:
-                order = mx.argsort(-scaled)
-                ordered = mx.take_along_axis(scaled, order, axis=-1)
-                cumulative = mx.cumsum(mx.softmax(ordered), axis=-1)
-                removed = cumulative > sampling.top_p
-                removed[1:] = removed[:-1]
-                removed[0] = False
-                scaled = mx.put_along_axis(
-                    scaled, order, mx.where(removed, -mx.inf, ordered), axis=-1
-                )
             keys[index], step_key = mx.random.split(keys[index])
             tokens.append(mx.random.categorical(scaled[None, :], axis=-1, key=step_key))
         return mx.concatenate(tokens, axis=0)

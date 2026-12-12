@@ -1,7 +1,11 @@
 """Shared text-token logit filter: temperature, repetition penalty, then top-p.
 
-``filter_logits`` is the numpy oracle. The torch and MLX paths stay on device and
-match its stable descending order. See ``docs/dev/mlx-track.md`` Gotchas.
+``filter_logits`` is the numpy oracle. The nucleus cumulative is float64.
+A float32 cumsum on a 49k vocabulary crosses ``top_p``. N(0, 8) logits at
+width 49280, temperature 2 and ``top_p`` 0.9999: numpy and torch float32
+cumulatives differed by 1615 tokens. ``top_p`` 1.0 skips the filter; deploy
+uses 0.85. Torch and MLX match this oracle's stable descending order. See
+``docs/dev/mlx-track.md`` Gotchas.
 """
 
 from __future__ import annotations
@@ -28,13 +32,14 @@ def apply_top_p(logits: np.ndarray, top_p: float) -> np.ndarray:
     if not top_p < 1.0:
         return filtered
     order = np.argsort(-filtered, kind="stable")
-    ordered = filtered[order]
+    # Float32 cumsum drifts across top_p on a 49k vocabulary. See the module docstring.
+    ordered = filtered[order].astype(np.float64)
     shifted = ordered - ordered.max()
     exp = np.exp(shifted)
     cumulative = np.cumsum(exp / exp.sum())
     # Shift right by one so a token is removed only after the mass ahead of it
     # already exceeds top_p. Index 0 stays; that is the vendor recipe.
-    removed = np.concatenate((np.array([False]), cumulative[:-1] > np.float32(top_p)))
+    removed = np.concatenate((np.array([False]), cumulative[:-1] > top_p))
     filtered[order[removed]] = -np.inf
     return filtered
 
@@ -105,7 +110,7 @@ def filter_logits_torch(
     repetition_penalty: float,
     top_p: float,
 ) -> Any:
-    """Filter one torch logit row on its device."""
+    """Filter one torch logit row. The cumulative is float64 on CPU."""
     import torch
 
     scale, penalty = _float32_scale(temperature, repetition_penalty)
@@ -121,12 +126,14 @@ def filter_logits_torch(
         return values
     order = _torch_stable_descending(values)
     ordered = values[order]
-    shifted = ordered - ordered.max()
+    # MPS cannot cast to float64. Move as float32, then widen on CPU.
+    shifted = ordered.detach().to(device="cpu").to(dtype=torch.float64)
+    shifted = shifted - shifted.max()
     exponent = torch.exp(shifted)
     cumulative = torch.cumsum(exponent / exponent.sum(), dim=0)
-    limit = torch.tensor(float(np.float32(top_p)), dtype=torch.float32, device=values.device)
-    removed = torch.zeros(values.shape[0], dtype=torch.bool, device=values.device)
-    removed[1:] = cumulative[:-1] > limit
+    removed = torch.zeros(values.shape[0], dtype=torch.bool)
+    removed[1:] = cumulative[:-1] > top_p
+    removed = removed.to(device=values.device)
     filtered = values.clone()
     filtered[order[removed]] = -torch.inf
     return filtered
@@ -140,7 +147,7 @@ def filter_logits_mlx(
     repetition_penalty: float,
     top_p: float,
 ) -> Any:
-    """Filter one MLX logit row without copying it to the host."""
+    """Filter one MLX logit row. The cumulative is float64 on CPU."""
     import mlx.core as mx
 
     scale, penalty = _float32_scale(temperature, repetition_penalty)
@@ -153,10 +160,13 @@ def filter_logits_mlx(
         return values
     order = _mlx_stable_descending(values)
     ordered = values[order]
-    shifted = ordered - mx.max(ordered)
-    exponent = mx.exp(shifted)
-    cumulative = mx.cumsum(exponent / mx.sum(exponent))
-    limit = mx.array(np.float32(top_p))
-    removed = mx.concatenate([mx.array([False]), cumulative[:-1] > limit])
+    # The GPU rejects float64. The cumulative runs on CPU; the logits stay on the GPU.
+    with mx.stream(mx.cpu):
+        shifted = ordered.astype(mx.float64)
+        shifted = shifted - mx.max(shifted)
+        exponent = mx.exp(shifted)
+        cumulative = mx.cumsum(exponent / mx.sum(exponent))
+        limit = mx.array(top_p, dtype=mx.float64)
+        removed = mx.concatenate([mx.array([False]), cumulative[:-1] > limit])
     kept = mx.where(removed, mx.array(-mx.inf, dtype=mx.float32), ordered)
     return mx.put_along_axis(values, order, kept, axis=-1)

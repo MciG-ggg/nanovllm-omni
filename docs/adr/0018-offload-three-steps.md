@@ -64,3 +64,8 @@ Apple Silicon 没有独立显存（ADR 0014 附注：MPS 与 MLX 看到的是同
   内存到底差多少。
 - 本 ADR **不**涉及 layer-wise offload 到 host RAM——在统一内存上它没有意义。
 - 本 ADR **不**承诺 SSD offload 能进 12 月的交付范围；它是三步里最重的一步。
+
+## 实施（2026-12-12）：第一步
+
+MLX 的加载改为映射优先，第一次 forward 才把读到的参数拷进 Metal。
+数字和没改的 fork `copy_` 见 ADR 0029。量化与 KV SSD 仍没做。

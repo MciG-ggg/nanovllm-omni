@@ -52,16 +52,17 @@ class MlxVlmStageRunner(MlxRunnerBase):
 
     def __init__(self, model_class: type, config: MlxVlmConfig) -> None:
         import mlx.core as mx
-        from mlx_vlm.utils import load as mlx_vlm_load
 
         self._mx = mx
         self.config = config
         mx.set_default_device(getattr(mx, config.device))
+        from ...serving.weights import load_mlx_vlm
+
         # ``model_class`` is the torch factory contract; MLX picks the
         # architecture from ``config.json`` in the model directory.
-        self._model, self.processor = mlx_vlm_load(config.model_path)
+        # Parameters stay mapped until the first forward (ADR 0029).
+        self._model, self.processor = load_mlx_vlm(config.model_path)
         self._model.set_dtype(getattr(mx, config.dtype))
-        mx.eval(self._model.parameters())
         # The fork Scheduler stops on ``config.eos``; only the tokenizer
         # knows it, and the runner is what loads the tokenizer.
         self.config.eos = self.processor.tokenizer.eos_token_id
@@ -78,6 +79,9 @@ class MlxVlmStageRunner(MlxRunnerBase):
         inputs_embeds: Any | None = None,
     ) -> Any:
         """Run one dense step; returns the last-position logits ``[B, vocab]``."""
+        from ...serving.weights import realize_once
+
+        realize_once(self._model)
         if is_prefill:
             num_rows = int(input_ids.shape[0])
             if num_rows != len(self._left_padding):

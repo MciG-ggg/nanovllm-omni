@@ -64,11 +64,12 @@ ADR 0018 定了三步，顺序是「权重 mmap → 量化 → KV cache SSD」�
 
 ### 待办
 
-- [ ] **OF-1 权重 mmap + 按需分页**
-  `safetensors` 本来就是 mmap 的，要做的是不要把整个权重 copy 进 RAM，让文件页留在
-  page cache 里由 OS 换出。归属 serving 层，不碰 `engine/`。
-  收益：模型可以比 11.84 GiB 工作集更大；代价：首触是一次磁盘读（TTFT 变差，吞吐不变）。
-  证据：`docs/adr/0018-offload-three-steps.md`「第一步」
+- [x] **OF-1 权重 mmap + 按需分页**
+  `nanovllm_omni/serving/weights.py` 用 `lazy=True` / `mx.load` 加载。
+  `realize_once` 在第一次 forward 把读到的参数拷进 Metal。`engine/` 没改。
+  没被读到的参数（SmolVLM 文本 forward 的视觉塔）留在映射里。
+  整网都读的 thinker：加载后 RSS 少约一个文件，第一次 prefill 更慢，之后 RSS 与 eager 持平。
+  fork 的 `load_model` 仍 `copy_`。数字：ADR 0029。
 
 - [ ] **OF-2 量化**
   4× 权重压缩，换来「能装下更大的模型」。**必然破坏逐位 parity**，只能降到

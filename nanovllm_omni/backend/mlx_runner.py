@@ -82,18 +82,19 @@ class MlxStageRunner(MlxRunnerBase):
 
     def __init__(self, model_class: type, config: MlxConfig) -> None:
         import mlx.core as mx
-        from mlx_lm.utils import load as mlx_load
 
         self._mx = mx
         self.config = config
         mx.set_default_device(getattr(mx, config.device))
+        from ..serving.weights import load_mlx_lm
+
         # ``model_class`` is the torch factory contract; MLX picks the
         # architecture from ``config.json`` in the model directory.
-        self._model, self.tokenizer = mlx_load(config.model_path)
+        # Parameters stay mapped until the first forward (ADR 0029).
+        self._model, self.tokenizer = load_mlx_lm(config.model_path)
         if config.eos is None:
             config.eos = min(int(token) for token in self.tokenizer.eos_token_ids)
         self._model.set_dtype(getattr(mx, config.dtype))
-        mx.eval(self._model.parameters())
         self._cache: Any = None
         self._rng: Any = None
         self._left_padding: list[int] = [0]
@@ -135,6 +136,9 @@ class MlxStageRunner(MlxRunnerBase):
         inputs_embeds: Any | None = None,
     ) -> Any:
         """Run the model for one step; returns the last-position logits."""
+        from ..serving.weights import realize_once
+
+        realize_once(self._model)
         if inputs_embeds is not None:
             raise NotImplementedError("the MLX backend has no inputs_embeds path")
         if is_prefill:

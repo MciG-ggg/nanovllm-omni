@@ -318,6 +318,9 @@ class MlxTalker(nn.Module):
         cache: MlxTalkerKVCache | None = None,
     ) -> list[mx.array]:
         """Return the eight codebook logits for the last sequence position."""
+        from ...serving.weights import realize_once
+
+        realize_once(self)
         embeds = self.embed_tokens(audio_codes)
         if spk_emb is not None:
             if spk_emb.ndim == 1:
@@ -341,10 +344,12 @@ class MlxTalker(nn.Module):
 
 def load_mlx_talker(model_dir: str, *, dtype: str = "float16", device: str = "gpu") -> MlxTalker:
     """Load the talker weights from a converted MiniMind-O talker directory."""
+    from ...serving.weights import load_mapped_weights
+
     mx.set_default_device(getattr(mx, device))
     target_dtype = getattr(mx, dtype)
     model = MlxTalker(MlxTalkerConfig.from_checkpoint(model_dir), dtype=target_dtype)
-    weights = mx.load(os.path.join(model_dir, "model.safetensors"))
+    weights = load_mapped_weights(os.path.join(model_dir, "model.safetensors"))
     sequential_prefixes = ["codec_proj", "embed_proj"]
     for index in range(NUM_CODEBOOKS):
         sequential_prefixes.extend((f"embed_tokens.adapters.{index}", f"lm_head.adapters.{index}"))
@@ -358,7 +363,6 @@ def load_mlx_talker(model_dir: str, *, dtype: str = "float16", device: str = "gp
     normalized_weights.setdefault("freqs_cos", model.freqs_cos)
     normalized_weights.setdefault("freqs_sin", model.freqs_sin)
     model.load_weights(list(normalized_weights.items()), strict=True)
-    mx.eval(model.parameters())
     return model
 
 

@@ -105,6 +105,6 @@ def test_dense_advance_matches_generate_and_windowed() -> None:
     windowed = _codes_from_call(_stage(model_dir, "windowed"), payload, sampling)
 
     assert advanced == generated, "dense advance() audio codes differ from dense runner.generate()"
-    assert advanced == windowed, (
-        "ADR 0022: dense advance() audio codes differ from windowed runner.generate()"
-    )
+    assert (
+        advanced == windowed
+    ), "ADR 0022: dense advance() audio codes differ from windowed runner.generate()"

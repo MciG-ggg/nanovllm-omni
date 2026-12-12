@@ -73,6 +73,16 @@ class _TorchRunner:
         self.decode_sizes.append(len(seqs))
         return torch.zeros(len(seqs), dtype=torch.long), None
 
+    def prepare_step(self, seqs: list) -> tuple:
+        if all((not seq.is_prefill) and seq.num_scheduled_tokens == 1 for seq in seqs):
+            input_ids, positions = self.prepare_decode(seqs)
+            return input_ids, positions, False
+        input_ids, positions = self.prepare_prefill(seqs)
+        return input_ids, positions, True
+
+    def select_sample_logits(self, seqs: list, logits: object) -> object:
+        return logits
+
     def prepare_sample(self, seqs: list) -> object:
         return torch.full((len(seqs),), 1e-5)
 
@@ -92,6 +102,17 @@ class _TorchRunner:
             return torch.zeros((len(self._seqs), 2))
         rows = sum(sequence.num_scheduled_tokens for sequence in self._seqs)
         return torch.zeros((rows, 2))
+
+
+class _RowLogitsRunner(_TorchRunner):
+    """Rows whose values identify which sequence they belong to."""
+
+    def forward(self, input_ids: object, positions: object, is_prefill: bool) -> object:
+        return torch.arange(len(self._seqs), dtype=torch.float32).unsqueeze(1).repeat(1, self.vocab)
+
+
+def _state_for(session: ThinkerDecodeSession, request: ThinkerDecode):
+    return next(state for state in session._states.values() if state.request is request)
 
 
 def _session(monkeypatch: pytest.MonkeyPatch, runner: _TorchRunner) -> ThinkerDecodeSession:
@@ -134,10 +155,46 @@ def test_a_mid_stream_request_decodes_with_the_running_one(monkeypatch):
         for request_id, _, decoded in session.step():
             results[request_id] = decoded.generated
 
-    assert runner.prefill_sizes == [1, 1]
+    # The second request joins the running decode in ONE step: the runner
+    # sees a two-row batch, not a prefill-only step followed by a decode.
+    assert runner.prefill_sizes == [1, 2]
     assert 2 in runner.decode_sizes
     assert results["a"] == serial_a
     assert results["b"] == serial_b
+
+
+def test_mixed_batch_updates_text_state_only_for_the_decode_row(monkeypatch):
+    runner = _RowLogitsRunner()
+    session = _session(monkeypatch, runner)
+    request_a = ThinkerDecode([1, 2, 3], max_tokens=6, temperature=1e-5, seed=1)
+    request_b = ThinkerDecode([7, 8], max_tokens=6, temperature=1e-5, seed=2)
+
+    session.add(request_a, "a")
+    session.step()
+    assert _state_for(session, request_a).text_state is None
+
+    session.add(request_b, "b")
+    session.step()  # one decode row (a) + one prefill row (b)
+
+    torch.testing.assert_close(_state_for(session, request_a).text_state, torch.zeros(runner.vocab))
+    assert _state_for(session, request_b).text_state is None
+
+
+def test_pure_decode_batch_updates_each_sequence_with_its_own_row(monkeypatch):
+    runner = _RowLogitsRunner()
+    session = _session(monkeypatch, runner)
+    request_a = ThinkerDecode([1, 2, 3], max_tokens=6, temperature=1e-5, seed=1)
+    request_b = ThinkerDecode([7, 8], max_tokens=6, temperature=1e-5, seed=2)
+    session.add(request_a, "a")
+    session.add(request_b, "b")
+
+    session.step()  # both prefilled in one batch
+    assert _state_for(session, request_a).text_state is None
+    assert _state_for(session, request_b).text_state is None
+
+    session.step()  # pure decode
+    torch.testing.assert_close(_state_for(session, request_a).text_state, torch.zeros(runner.vocab))
+    torch.testing.assert_close(_state_for(session, request_b).text_state, torch.ones(runner.vocab))
 
 
 def test_a_finished_request_leaves_before_the_slow_one(monkeypatch):

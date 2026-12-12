@@ -244,12 +244,32 @@ class ThinkerDecodeSession:
 
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
-        else:
-            # The cache rows must match ``seqs`` before ``prepare_*``; a
-            # sequence that finished or was preempted last step is gone
-            # from ``scheduler.running`` and must lose its row here.
-            self._mlx.prepare_step(self._scheduler)
+            return self._step_torch(seqs)
+        return self._step_mlx(seqs)
 
+    def _step_torch(self, seqs: list[Any]) -> list[tuple[str, ThinkerDecode, ThinkerDecoded]]:
+        """One unified step: prefills and decodes share a single forward."""
+        input_ids, positions, is_prefill = self._runner.prepare_step(seqs)
+        temperatures = self._runner.prepare_sample(seqs)
+        logits = self._runner.forward(input_ids, positions, is_prefill)
+        self._collect_bridge_torch(seqs)
+        sample_logits = self._runner.select_sample_logits(seqs, logits)
+        token_ids = self._runner.sample(
+            sample_logits, temperatures, sampler=_sampler_with_rp(seqs, self._states)
+        ).tolist()
+        effective_ids = self._advance_states(
+            seqs, token_ids, is_prefill, sample_logits, per_sequence_decode=True
+        )
+        self._scheduler.postprocess(seqs, effective_ids)
+        self._runner.reset_context()
+        return self._take_finished(seqs)
+
+    def _step_mlx(self, seqs: list[Any]) -> list[tuple[str, ThinkerDecode, ThinkerDecoded]]:
+        """Legacy two-phase step for the MLX dense cache."""
+        # The cache rows must match ``seqs`` before ``prepare_*``; a
+        # sequence that finished or was preempted last step is gone
+        # from ``scheduler.running`` and must lose its row here.
+        self._mlx.prepare_step(self._scheduler)
         prefill = [seq for seq in seqs if seq.is_prefill]
         decode = [seq for seq in seqs if not seq.is_prefill]
         effective: dict[Any, int] = {}
@@ -264,40 +284,31 @@ class ThinkerDecodeSession:
             )
             temperatures = self._runner.prepare_sample(group)
             logits = self._runner.forward(input_ids, positions, is_prefill)
-
-            if self._mlx is None:
-                self._collect_bridge_torch(group, is_prefill)
-                token_ids = self._runner.sample(
-                    logits, temperatures, sampler=_sampler_with_rp(group, self._states)
-                ).tolist()
-            else:
-                self._mlx.collect_bridge(group, is_prefill, self._states)
-                token_ids = self._mlx.sample(group, logits, temperatures)
-
+            self._mlx.collect_bridge(group, is_prefill, self._states)
+            token_ids = self._mlx.sample(group, logits, temperatures)
             effective_ids = self._advance_states(group, token_ids, is_prefill, logits)
             effective.update(zip(group, effective_ids, strict=True))
-            if is_prefill and self._mlx is not None:
+            if is_prefill:
                 self._mlx.after_prefill(group)
             self._runner.reset_context()
         self._scheduler.postprocess(seqs, [effective[seq] for seq in seqs])
-        if self._mlx is not None:
-            self._mlx.finish_step(self._scheduler)
+        self._mlx.finish_step(self._scheduler)
         return self._take_finished(seqs)
 
     # -- backend physical work --------------------------------------------
 
-    def _collect_bridge_torch(self, seqs: list[Any], is_prefill: bool) -> None:
+    def _collect_bridge_torch(self, seqs: list[Any]) -> None:
         """Bridge rows are packed by token, not by sequence.
 
         Sequence i owns ``num_scheduled_tokens`` consecutive rows of the
-        buffer on prefill and one row on decode.
+        buffer: a prefill chunk may add several, a decode row adds one.
         """
         import torch
 
         bridge = self._runner.bridge_hidden()
         offset = 0
         for sequence in seqs:
-            width = sequence.num_scheduled_tokens if is_prefill else 1
+            width = sequence.num_scheduled_tokens
             if bridge is not None:
                 rows = bridge[offset : offset + width].detach().clone()
                 state = self._states[sequence]
@@ -316,11 +327,24 @@ class ThinkerDecodeSession:
         token_ids: list[int],
         is_prefill: bool,
         logits: Any,
+        *,
+        per_sequence_decode: bool = False,
     ) -> list[int]:
-        """Append this step's token per sequence and apply the stop rules."""
+        """Append this step's token per sequence and apply the stop rules.
+
+        ``per_sequence_decode`` selects the torch mixed path: whether a
+        request updates ``text_state`` is decided by its own row, because
+        one batch can hold both decode and prefill rows. The MLX path
+        stays batch-level (its batches are homogeneous).
+        """
         effective_ids = []
         for position, (sequence, sampled_id) in enumerate(zip(seqs, token_ids, strict=True)):
             state = self._states[sequence]
+            # A partial prefill chunk samples a logits row that the
+            # scheduler discards; do not advance the request's stream.
+            if sequence.num_cached_tokens + sequence.num_scheduled_tokens < sequence.num_tokens:
+                effective_ids.append(self._pad_token)
+                continue
             # Vendor ``stream_generate`` does NOT end the loop at text EOS:
             # it sets ``text_finished`` and keeps clocking the forward pass
             # with throwaway filler so the talker tail can drain. The
@@ -336,7 +360,8 @@ class ThinkerDecodeSession:
                     state.content_len = len(state.generated)
             effective_ids.append(effective)
             state.generated.append(effective)
-            if not is_prefill:
+            update_text_state = not sequence.is_prefill if per_sequence_decode else not is_prefill
+            if update_text_state:
                 state.text_state = (
                     self._mlx.text_state(logits, position)
                     if self._mlx is not None

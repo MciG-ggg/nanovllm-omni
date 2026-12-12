@@ -257,6 +257,19 @@ class StageRunner:
         """Build the batch tensors for a decode step."""
         return self.model_runner.prepare_decode(seqs)
 
+    def prepare_step(self, seqs: list[Any]) -> tuple[Any, Any, bool]:
+        """Build one step for a possibly mixed batch.
+
+        Returns ``(input_ids, positions, is_prefill)``. Pure decode keeps
+        the paged decode path so the captured graph still serves it; a
+        batch with prefill rows uses the unified paged-varlen path.
+        """
+        return self.model_runner.prepare_step(seqs)
+
+    def select_sample_logits(self, seqs: list[Any], logits: Any) -> Any:
+        """One logits row per request (the last scheduled token)."""
+        return self.model_runner.select_sample_logits(seqs, logits)
+
     def prepare_sample(self, seqs: list[Any]) -> Any:
         """Build the per-sequence sampling parameters."""
         return self.model_runner.prepare_sample(seqs)

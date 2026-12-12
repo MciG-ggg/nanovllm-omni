@@ -134,9 +134,9 @@ def test_decode_minimind_takes_one_row_per_sequence_per_step() -> None:
     """The consumer takes exactly the rows this step wrote.
 
     Each replay writes the buffer's leading rows; the consumer advances
-    an offset by ``num_scheduled_tokens`` on prefill and by 1 on decode,
-    so the trailing ``max_position`` rows never travel. ``[-1:]`` would
-    grab a stale row instead.
+    an offset by ``num_scheduled_tokens`` (one row on decode, the chunk
+    width on prefill), so the trailing ``max_position`` rows never
+    travel. ``[-1:]`` would grab a stale row instead.
 
     Source-level guard: the loop needs a real fork ``Scheduler``, so this
     pins the slicing expression rather than driving it.
@@ -147,8 +147,8 @@ def test_decode_minimind_takes_one_row_per_sequence_per_step() -> None:
     src = src_path.read_text(encoding="utf-8")
 
     assert (
-        "sequence.num_scheduled_tokens if is_prefill else 1" in src
-    ), "decode_minimind should take one bridge row per sequence on a decode step"
+        "width = sequence.num_scheduled_tokens" in src
+    ), "decode_minimind should take one bridge row per scheduled token"
     assert (
         "bridge[offset : offset + width]" in src
     ), "decode_minimind should slice the buffer at a per-sequence offset"

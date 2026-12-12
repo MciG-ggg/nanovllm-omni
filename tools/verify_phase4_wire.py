@@ -186,7 +186,9 @@ def main() -> int:
     graphs = getattr(runner, "graphs", None) or {}
     print(f"ModelRunner up; graphs={list(graphs) if graphs else 'eager'}")
 
-    scheduler = Scheduler(cfg)
+    # This tool measures prefill vs decode latency per step, so it keeps
+    # the legacy two-phase schedule.
+    scheduler = Scheduler(cfg, mixed_batch=False)
     prompt = list(range(1, 9))
     # fork SamplingParams forbids greedy (temperature > 1e-10).
     sp = SamplingParams(temperature=1e-5, max_tokens=args.max_tokens, ignore_eos=True)
@@ -199,13 +201,14 @@ def main() -> int:
     decode_ms: list[float] = []
     n_prefill = n_decode = 0
     while not scheduler.is_finished():
-        seqs, is_prefill = scheduler.schedule()
+        seqs = scheduler.schedule()
+        is_prefill = seqs[0].is_prefill
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         token_ids = runner.run(seqs, is_prefill)
         torch.cuda.synchronize()
         ms = (time.perf_counter() - t0) * 1000.0
-        scheduler.postprocess(seqs, token_ids, is_prefill)
+        scheduler.postprocess(seqs, token_ids)
         if is_prefill:
             n_prefill += 1
         else:

@@ -77,15 +77,17 @@ def _install_scheduler_log() -> None:
     orig = Scheduler.schedule
 
     def schedule(self):
-        seqs, is_prefill = orig(self)
+        seqs = orig(self)
         scheduled = sum(seq.num_scheduled_tokens for seq in seqs)
+        n_prefill = sum(1 for seq in seqs if seq.is_prefill)
         print(
             f"sched batch_size={len(seqs)} waiting={len(self.waiting)} "
-            f"running={len(self.running)} prefill={int(is_prefill)} "
+            f"running={len(self.running)} prefill={n_prefill} "
+            f"decode={len(seqs) - n_prefill} "
             f"scheduled_tokens={scheduled}",
             flush=True,
         )
-        return seqs, is_prefill
+        return seqs
 
     Scheduler.schedule = schedule
 

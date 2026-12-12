@@ -6,8 +6,8 @@ module owns the MiniMind-O token and bridge state around that runner.
 The decode is continuous: ``ThinkerDecodeSession`` owns one fork
 ``Scheduler`` for the life of the batch, and ``step`` advances it by one
 ``schedule()`` round. A request added between steps waits in the
-scheduler and joins the running batch on the next prefill — prefill takes
-priority over decode in the fork scheduler, exactly as in vLLM. Two
+scheduler and joins the running batch on the next round: that round holds
+the running decode and the new prefill in one batch, as in vLLM. Two
 things make that safe per request:
 
 - each sequence draws from its own ``torch.Generator`` (CUDA) or RNG key
@@ -142,10 +142,11 @@ class ThinkerDecodeSession:
     ``step`` schedules one round, runs it, and returns the requests that
     finished in that round. ``add`` may be called between steps; the new
     sequence stays in the scheduler's waiting queue until the next
-    ``schedule()``, which prefills it ahead of the running decode. A
-    finished sequence leaves ``scheduler.running`` in ``postprocess`` and
-    its KV row is recycled in the same step, so the batch never waits for
-    the slowest member.
+    ``schedule()``, which admits it into the same batch as the running
+    decode and gives it the remaining token budget. A finished sequence
+    leaves ``scheduler.running`` in ``postprocess`` and its KV row is
+    recycled in the same step, so the batch never waits for the slowest
+    member.
     """
 
     def __init__(
@@ -177,7 +178,11 @@ class ThinkerDecodeSession:
             eos_id = self._mlx.eos_id(stage_runner)
         self._eos_id = eos_id
 
-        self._scheduler = Scheduler(config)
+        # MLX keeps the two-phase schedule: its dense cache step assumes a
+        # homogeneous batch. The torch track admits prefills and decodes in
+        # the same schedule() and runs them as two forwards until the
+        # unified varlen batch lands.
+        self._scheduler = Scheduler(config, mixed_batch=backend != "mlx")
         self._states: dict[Any, _SeqState] = {}
         self._requests: dict[Any, ThinkerDecode] = {}
         self._request_ids: dict[Any, str] = {}
@@ -233,7 +238,7 @@ class ThinkerDecodeSession:
         if not self.has_work():
             return []
 
-        seqs, is_prefill = self._scheduler.schedule()
+        seqs = self._scheduler.schedule()
         if self._mlx is None:
             import torch
 
@@ -245,27 +250,36 @@ class ThinkerDecodeSession:
             # from ``scheduler.running`` and must lose its row here.
             self._mlx.prepare_step(self._scheduler)
 
-        self._runner.set_context(is_prefill=is_prefill)
-        input_ids, positions = (
-            self._runner.prepare_prefill(seqs) if is_prefill else self._runner.prepare_decode(seqs)
-        )
-        temperatures = self._runner.prepare_sample(seqs)
-        logits = self._runner.forward(input_ids, positions, is_prefill)
+        prefill = [seq for seq in seqs if seq.is_prefill]
+        decode = [seq for seq in seqs if not seq.is_prefill]
+        effective: dict[Any, int] = {}
+        for group, is_prefill in ((prefill, True), (decode, False)):
+            if not group:
+                continue
+            self._runner.set_context(is_prefill=is_prefill)
+            input_ids, positions = (
+                self._runner.prepare_prefill(group)
+                if is_prefill
+                else self._runner.prepare_decode(group)
+            )
+            temperatures = self._runner.prepare_sample(group)
+            logits = self._runner.forward(input_ids, positions, is_prefill)
 
-        if self._mlx is None:
-            self._collect_bridge_torch(seqs, is_prefill)
-            token_ids = self._runner.sample(
-                logits, temperatures, sampler=_sampler_with_rp(seqs, self._states)
-            ).tolist()
-        else:
-            self._mlx.collect_bridge(seqs, is_prefill, self._states)
-            token_ids = self._mlx.sample(seqs, logits, temperatures)
+            if self._mlx is None:
+                self._collect_bridge_torch(group, is_prefill)
+                token_ids = self._runner.sample(
+                    logits, temperatures, sampler=_sampler_with_rp(group, self._states)
+                ).tolist()
+            else:
+                self._mlx.collect_bridge(group, is_prefill, self._states)
+                token_ids = self._mlx.sample(group, logits, temperatures)
 
-        effective_ids = self._advance_states(seqs, token_ids, is_prefill, logits)
-        if is_prefill and self._mlx is not None:
-            self._mlx.after_prefill(seqs)
-        self._scheduler.postprocess(seqs, effective_ids, is_prefill)
-        self._runner.reset_context()
+            effective_ids = self._advance_states(group, token_ids, is_prefill, logits)
+            effective.update(zip(group, effective_ids, strict=True))
+            if is_prefill and self._mlx is not None:
+                self._mlx.after_prefill(group)
+            self._runner.reset_context()
+        self._scheduler.postprocess(seqs, [effective[seq] for seq in seqs])
         if self._mlx is not None:
             self._mlx.finish_step(self._scheduler)
         return self._take_finished(seqs)

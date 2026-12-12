@@ -337,7 +337,8 @@ class SmolVLMStage(StageEngine):
             scheduler.add(sequence)
 
             # Prefill step (one shot)
-            seqs, is_prefill = scheduler.schedule()
+            seqs = scheduler.schedule()
+            is_prefill = seqs[0].is_prefill
             prefill_ids, prefill_positions = stage_runner.prepare_prefill(seqs)
             temperatures = stage_runner.prepare_sample(seqs)
             if merged_embeds is not None:
@@ -350,19 +351,20 @@ class SmolVLMStage(StageEngine):
             else:
                 logits = stage_runner.forward(prefill_ids, prefill_positions, is_prefill)
             token_ids = stage_runner.sample(logits, temperatures).tolist()
-            scheduler.postprocess(seqs, token_ids, is_prefill)
+            scheduler.postprocess(seqs, token_ids)
             stage_runner.reset_context()
             generated: list[int] = list(token_ids)
 
         with profile_range(":vlm-decode"):
             # AR decode loop
             while not scheduler.is_finished():
-                seqs, is_prefill = scheduler.schedule()
+                seqs = scheduler.schedule()
+                is_prefill = seqs[0].is_prefill
                 decode_ids, decode_positions = stage_runner.prepare_decode(seqs)
                 temperatures = stage_runner.prepare_sample(seqs)
                 logits = stage_runner.forward(decode_ids, decode_positions, is_prefill)
                 token_ids = stage_runner.sample(logits, temperatures).tolist()
-                scheduler.postprocess(seqs, token_ids, is_prefill)
+                scheduler.postprocess(seqs, token_ids)
                 stage_runner.reset_context()
                 generated.extend(token_ids)
                 if not ignore_eos and generated[-1] == self.eos_token_id:

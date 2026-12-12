@@ -2,18 +2,18 @@
 
 同一进程里先后测 `max_capture_bs=1` 和 `max_capture_bs=8`。cap=8 捕获 1、2、4、8 四张图，共用一个 graph pool。
 
-结论：bs=1 的每步没有变快。bs=2/4/8 的 decode 步从 eager 的 16–23 ms 降到图回放的 5–12 ms。join B 的 p50 从 269.31 ms 降到 111.88 ms，低于「等 A 排空再跑 B」的推算 139.80–149.94 ms。cap=8 的稳态显存比 cap=1 多 124.5 MiB allocated、510 MiB reserved。
+结论：bs=1 的每步没有变快。bs=2/4/8 的 decode 步从 eager 的 16–23 ms 降到图回放的 5–12 ms。join B（runs=7，median 即测量条件里的 p50）cap=1 是 243.40 / 269.31 / 289.76 ms，cap=8 是 106.53 / 111.88 / 120.67 ms。cap=8 的 median 低于「等 A 排空再跑 B」的推算 139.80–149.94 ms。这列需要 `max_num_seqs > 1`。cap=8 的稳态显存比 cap=1 多 124.5 MiB allocated、510 MiB reserved。
 
 默认 `thinker_max_capture_bs` 仍是 1。deploy 的 `max_num_seqs` 是 1，fork 会把捕获上限和它对齐，所以默认改成 8 也只捕获 bs=1。抬高上限是 bench 开关，不是新的默认。
 
-上面的 join / tok/s 收益需要 `max_num_seqs > 1`，出厂 yaml 是 1。bench 运行时把 thinker 的 `max_num_seqs` 顶到 8，不是出厂配置。yaml 没有改。talker 真权重路径的批化 parity、HTTP 层整段 tok/s 的前后对照，未验证。
+上面的 join / tok/s 收益需要 `max_num_seqs > 1`，出厂 yaml 是 1。bench 运行时把 thinker 的 `max_num_seqs` 顶到 8，不是出厂配置。yaml 没有改。talker 真权重路径的批化 parity 见文末，5 次里 4 次不是逐字节。HTTP 层整段 tok/s 的前后对照，未验证。
 
 ## 测量条件
 
 | 项 | 值 |
 |---|---|
 | 机器 | WSL2，Linux 6.18.58.1-microsoft-standard-WSL2，NVIDIA GeForce RTX 3050 4GB Laptop GPU |
-| 代码 | `0c3adba`（`feat/cuda-track`）。工作区另有未提交改动：`stage.py` 注释、`tools/bench_cuda_scheduler.py` 的 dynamo cache、`third_party/nano-vllm` 里 `ModelRunner` 的 dynamo cache。子模块在这个 checkout 没有 `.git`，fork 改动不进父仓库 status |
+| 代码 | join 表 commit `0c3adba`，runs=7。`52d2728` 没有重测 join。文末 Talker 节是 `491a9cb`。历史备注：工作区另有未提交改动：`stage.py` 注释、`tools/bench_cuda_scheduler.py` 的 dynamo cache、`third_party/nano-vllm` 里 `ModelRunner` 的 dynamo cache。子模块在这个 checkout 没有 `.git`，fork 改动不进父仓库 status |
 | 脚本 | `tools/bench_cuda_scheduler.py` sha256 `8bdcd0283e8038b8d5c10a4123ab6f88bd5d6796cfb7a8465946a41e17d35523`。这是补回建模型前 dynamo cache 之后的脚本，不是 `83031be42ddc0281430bdd6232c765d9b40e0e97132c1d1fcae0bdba90a7e7b3` |
 | 运行时 | Python 3.13.15，`.venv/bin/python`，torch 2.11.0+cu130，`flash_attn` 未装（SDPA fallback） |
 | 模型 | `~/models/minimind-3o`，fp16，`max_model_len=4096`，`graph_max_seq_len=512` |
@@ -103,13 +103,13 @@ stage 1 的 cap=1 并发 wall p50 是 n=1 90.07、n=2 271.11、n=4 319.90、n=8 
 
 A 先跑 3 步，再 `add()` B。join B 从 B 到达算到 B 完成。
 
-| 指标 | cap=1 p50 (ms) | cap=1 min / max | cap=8 p50 (ms) | cap=8 min / max |
+| 指标 | cap=1 median (ms), runs=7 | cap=1 min / max | cap=8 median (ms), runs=7 | cap=8 min / max |
 |---|---:|---|---:|---|
 | serial A | 77.10 | 71.31 / 81.95 | 82.35 | 77.05 / 90.85 |
 | serial B | 77.16 | 72.12 / 85.61 | 83.03 | 73.05 / 93.87 |
 | join B（从到达算） | 269.31 | 243.40 / 289.76 | 111.88 | 106.53 / 120.67 |
 | join 整段 wall | 293.51 | 262.50 / 307.63 | 131.64 | 123.31 / 138.95 |
-| join B / serial B | 3.490 |  | 1.348 |  |
+| join B / serial B（需要 max_num_seqs > 1） | 3.490 |  | 1.348 |  |
 
 stage 1 的 join B p50 是 258.16（233.17 / 299.16），join wall 是 274.94。这次 cap=1 的 269.31 和 293.51 落在那次的 min/max 里。serial B 的 77.16 比 stage 1 的 74.91 高 2.25 ms。
 
@@ -169,7 +169,7 @@ stage 1 的 cap=1 表：n=1 tok/s 177.65、TTFT p50 12.76；n=2 tok/s 118.03、T
 
 三格都还在同一量级，方向不变。bs=2 的 decode 仍是 cap=1 约 16 ms、cap=8 约 5 ms。n=2 的 tok/s 仍是 cap=8 高于 cap=1（267.18 对 113.90，上表是 253.37 对 107.05）。
 
-join B 的 cap=8 是 116.94，上表是 111.88。cap=1 是 326.11，上表是 269.31，高出 21%，也高出上表那次的 max 289.76。复跑的 join B / serial B 是 3.739，上表是 3.490。serial B 这次 p50 是 87.23（80.36 / 100.34），上表是 77.16。等 A 排空的推算这次是 cap=1 161.35 ms、cap=8 154.12 ms，仍是算式，不是另一次测量。cap=8 的 join B 仍低于这个推算。
+这次复跑是 n=1，不并进上面 runs=7 的 min/median/max。3.490 和 3.739 都需要 max_num_seqs > 1。join B 的 cap=8 是 116.94，上表是 111.88。cap=1 是 326.11，上表是 269.31，高出 21%，也高出上表那次的 max 289.76。复跑的 join B / serial B 是 3.739，上表是 3.490。serial B 这次 p50 是 87.23（80.36 / 100.34），上表是 77.16。等 A 排空的推算这次是 cap=1 161.35 ms、cap=8 154.12 ms，仍是算式，不是另一次测量。cap=8 的 join B 仍低于这个推算。
 
 ## Talker CUDA 轨（2026-12-12，HEAD 工作树，commit `86a5c31` 加未提交改动）
 
@@ -202,15 +202,17 @@ P2 同一次打印：比较位置 212，max abs diff `0.03125`，mean abs diff `
 合成 bridge、CPU fp16、dense KV，bs=2 并发对两条顺序跑逐字节相同。
 Chief 已跑过：**1 passed，不是 skip**。
 
-### 窗口化 KV，CUDA fp16，阈值未定
+### 窗口化 KV，CUDA fp16
 
 teacher-forced，dense 对 windowed，5 个 seed（42、7、1、11、99），每 seed 16 步。
 logits max abs diff 五次都是 `0.0625`。mean abs diff min / median / max =
 `0.003344 / 0.003867 / 0.004217`。
 
-P2 的 0.125 / 0.01 是给 `lm_head` 形状差校准的，不套到这个窗口上。
-这组 mean 比 CPU fp32 闸门（`tests/test_minimind_talker_windowed.py` 的 1e-3 / 1e-4）大约 40 倍。
-阈值先不写死。
+阈值**未定**。P2 的 0.125 / 0.01 是给 lm_head 形状差校准的，直接套到 attention 窗口
+上等于放宽了不相关的量；ADR 0011 §4.2 的 0.0625 / 0.0047 是 talker vendor-vs-rewritten
+的 teacher-forced 对照，也不是窗口口径。要给窗口定阈值，得先按窗口自己的口径跑一次
+dense-vs-windowed 的偏差分布再定 —— 上面的 5 次分布只是观测，不是闸门。
+下面码的一致性是另一张表，且它没过。
 
 生成路径，同 5 个 seed，`num_steps=32`，temperature 0.2，repetition penalty 1.05。
 码用 ADR 0022 三档（代码实际的帧数规则同样适用）：
@@ -258,4 +260,4 @@ batch min / median / max = 103.6 / 281.1 / 338.2 ms。
 
 建议：现在不批化。出厂 `max_num_seqs=1` 本来也不生效；等长才进同一 batch；
 真权重路径的字节 parity 这 5 次里 4 次不成立。窗口化 KV 同样先别开：
-CUDA fp16 上多约 102 MiB，码一致性 5 次里 1 次 FAIL，logits 阈值还没定。
+CUDA fp16 上多约 102 MiB。logits 落在 0.125 / 0.01 里，但 seed 1 的帧数是 11 对 21，按帧数不同判 FAIL。

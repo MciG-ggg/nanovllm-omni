@@ -36,9 +36,7 @@ scheduler 与每序列状态；`ThinkerStage.step()` 是唯一的批处理 stage
 
 ## 后果
 
-- **默认部署仍是 `max_num_seqs: 1`（ADR 0012）：能力在，默认不开。** 实测 CUDA
-  上 join 让新请求的延迟约为单独跑的 3.3 倍；MLX 上约为 1.1–1.3 倍，但相对
-  「等旧批排空」仍是 10–20% 的小幅优势（见「结论与限制」）。默认值不变。
+- **默认部署仍是 `max_num_seqs: 1`（ADR 0012）：能力在，默认不开。** cap=1 时 join 仍约为单独跑的 3.3 倍，那是旧结论。2026-12-12 翻盘：cap=8、runs=7、commit `0c3adba` 的 join B min/median/max 是 106.53 / 111.88 / 120.67 ms，低于本文「等 A 排空再跑 B」的推算 140–163 ms。这是 CB 在该口径上第一次赢。cap=8 是 bench 开关。出厂 yaml 三个 stage 的 `max_num_seqs` 都是 1，默认仍不开。MLX 上约为 1.1–1.3 倍，相对「等旧批排空」仍是 10–20% 的小幅优势。那组 MLX 数字本轮没有重测。
 - **parity 判据分层。** 同批组成内，greedy 输出与串行逐 token 相同（P1 EXACT）；
   随机采样不承诺跨批组成逐位一致——fp16 下 join 布局的左填充长度改变归约顺序，
   末位漂移可能翻转一个 token。这条与 ADR 0012 的既有结论一致。
@@ -127,15 +125,16 @@ join B 249.94–325.81，join wall 266.92–350.92。方向一致，绝对值有
    直接测量**。
 2. CUDA 变慢的机制明确：`max_capture_bs=1` 下 bs=2 走 eager，A 剩余的 13 步
    全部按 eager 双行步计价；ADR 0012 已记录同一机制。这是图捕获策略的代价，
-   不是调度器实现的缺陷。
+   不是调度器实现的缺陷。2026-12-12 这一段已解决：共 pool，编译期抬 dynamo cache。
+   cap=8 的 join 见上。出厂 yaml 仍是 `max_num_seqs: 1`。
 3. MLX 的批步本身没有 CUDA 那样的图/eager 落差，dense padded 的批步比单行
    decode 贵，但 join 让 B 的 16 步与 A 剩余的 13 步重叠，仍然赢过「等 A 排空
    再单跑」；赢的幅度在机器波动范围内，不能当成吞吐优化。
-4. **默认不改。** `deploy/minimind_omni.yaml` 保持 `max_num_seqs: 1`；CB 是
-   显式开启的能力，不是新的默认行为。要把这两种结论变成收益，先解决 CUDA 的
-   图捕获策略（BM-3）或 MLX 的 varlen（ADR 0015）。
+4. **默认不改。** `deploy/minimind_omni.yaml` 三个 stage 的 `max_num_seqs` 都是 1。
+   CB 和图捕获都是显式开启的能力，不是新的默认行为。BM-3 已落地，但出厂配置拿不到
+   cap=8 的收益。MLX 的 varlen（ADR 0015）仍未做。
 5. **未测**：吞吐随并发数的曲线、p99、talker/code2wav 的批、MLX 上 join 与
-   随机采样的逐位关系、CUDA 上 `thinker_max_capture_bs>1` 时的 join。本文只覆盖
+   随机采样的逐位关系。CUDA 上 `thinker_max_capture_bs>1` 的 join 已测，见 `docs/perf/cuda-multibatch-graph-2026-12-12.md`。本文原文只覆盖
    thinker 单 stage 的两个请求。
 6. Mac 无风扇，连续 shape 会热降频；同一配置轮次之间 B alone 可差 85%。上表给了
    min/max，结论只用方向，不用单点差值。

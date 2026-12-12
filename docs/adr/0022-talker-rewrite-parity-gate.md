@@ -43,14 +43,14 @@ P2 的容差参照 ADR 0011 §4.2 实测的 talker teacher-forced 对照
 **注意 ADR 0011 §4.2 的现状**：talker 目前**没有自动闸门**，那条对照是一次性 harness。
 所以这一轮要顺带把它变成测试——重写版与 vendor 版的对照从此可重复执行。
 
-## 验证环境：WSL（等它回来）
+## 验证环境：WSL / RTX 3050
 
 - **parity 基线必须在同一台机器上建立。** A800（SM80）与 RTX 3050（SM86）的
   fp16 GEMM kernel 不同 → 逐位基线不能跨机器。ADR 0014 已定"不跨机相减"。
 - ADR 0007 / 0012 的全部基线都在 WSL 的 3050 上 → 在这台做，parity 数字能直接接上。
 - **阻塞**：`mcigs-wsl` 的 tailscale 状态是 `offline, last seen 1d ago`，
   Windows 宿主也 `offline, last seen 12h ago`。
-  → **这一轮在 WSL 回来之前只能写代码，不能出 parity 结论。**
+  2026-12-12 这台机器在线，文末数字就是这台 RTX 3050 的。跨到 air-1 的对照未验证。
 - air-1（A800-80GB × 8）通着，但**没有现成环境**（系统 python 无 torch、
   无 conda env、PATH 里无 nvcc），且它是 ATG 那边在用的机器。
   要在它上面做，等于另起一条基线。
@@ -75,7 +75,7 @@ ADR 0017 说"重写时窗口化 KV 一步到位，不做分桶过渡"。这一�
 
 ## 后果
 
-- 重写后的代码放在本仓库（`nanovllm_omni/models/minimind_omni/talker.py` 一类的新文件），
+- 重写后的模型仍在 `nanovllm_omni/models/minimind_omni/talker.py`（`MiniMindTalker`、`TalkerAttention`、`TalkerKVCache`、`load_talker`）。驱动在 `talker_torch.py` 的 `TorchTalkerRunner`，
   checkpoint 目录只剩权重 + vendor 参照实现（ADR 0020）。
 - **vendor 代码不删**——它是 P1/P2 的参照臂。运行时不加载它。
 - 这一轮的产出是"等价 + 可重复执行的闸门"，不是性能。性能是窗口化之后的事。
@@ -94,7 +94,7 @@ ADR 0017 说"重写时窗口化 KV 一步到位，不做分桶过渡"。这一�
 | 文件 | 内容 |
 |---|---|
 | `nanovllm_omni/models/minimind_omni/talker.py` | dense 等价重写：`RMSNorm` / `TalkerAttention` / `TalkerMLP` / `TalkerBlock` / `TalkerEmbedding` / `TalkerHead` / `MiniMindTalker`；`load_talker` 从 `pytorch_model.bin` 取 `talker.*`，去前缀后 `strict=True` 加载 |
-| `nanovllm_omni/models/minimind_omni/stage.py` | `TalkerStage` 默认 `talker_impl="rewritten"`；`extra["talker_impl"]="vendor"` 切回参照臂。驱动循环（采样、交错调度、repetition penalty、发射门、常驻 buffer）未改 |
+| `nanovllm_omni/models/minimind_omni/talker_stage.py` | `TalkerStage` 默认 `talker_impl="rewritten"`；`extra["talker_impl"]="vendor"` 切回参照臂。驱动循环（采样、交错调度、repetition penalty、发射门、常驻 buffer）未改 |
 | `tests/test_minimind_talker_parity.py` | P0（自洽）、P1（vendor vs rewritten 的 `audio_codes`）、P2（teacher-forced logits）三层常驻闸门 |
 
 重写逐行对照的 vendor 部件：
@@ -111,7 +111,7 @@ ADR 0017 说"重写时窗口化 KV 一步到位，不做分桶过渡"。这一�
 - `MiniMindOmni.forward` 的 talker 段：`embed_proj(bridge)*text_scale +
   codec_proj(embeds)*audio_scale`，以及 `spk_emb` 的 codebook-0 mask。
 - `stream_generate` 只取 `al[0, -1, :]`、`/0.2`、last-3 repetition penalty、
-  `topk(50)` + `multinomial`：这些留在 `stage.py` 驱动里，未重写。
+  `topk(50)` + `multinomial`：这些留在 `talker_torch.py` 的 `generate`。dense 批路径在 `talker_stage.py` 的 `advance` 里另有一份。
 
 有意的语义差异：
 
@@ -128,8 +128,8 @@ ADR 0017 说"重写时窗口化 KV 一步到位，不做分桶过渡"。这一�
 | 层 | 结果 |
 |---|---|
 | P0 | **MPS 通过**：同 payload + seed 42 跑两次，`audio_codes` 逐位相同，24 帧；WAV sha256 相同。**MPS 数字不是 parity 结论**（ADR 0014） |
-| P1 | **未跑**：WSL 仍 offline（本 ADR「验证环境」的阻塞条件），命令见测试 skip 信息 |
-| P2 | **未跑**：同上 |
+| P1 | **2026-12-12 mcigs-wsl：整组 4 passed / 0 skipped**。其中 P1 用例 PASSED，verdict EXACT，16 帧对 16 帧。早先的 IndexError 是 spy 挂在 __call__，不是判据错 |
+| P2 | **同一轮通过**。212 个位置，max 0.03125，mean 3.013e-05。闸门 max ≤ 0.125 且 mean ≤ 0.01 |
 
 P2 容差写死为 `max abs diff <= 0.125`、`mean abs diff <= 0.01`，即 ADR 0011 §4.2
 实测值（0.0625 / 0.0047）的 2 倍；该实测含 0.05% 的 bridge 输入差，本闸门两臂输入
@@ -170,7 +170,7 @@ prompt `你好，请用一句话介绍你自己。` / `max_tokens=24` / seed 42�
 | 位置 | 做了什么 |
 |---|---|
 | `talker.py` | `_LayerKVCache` / `TalkerKVCache`（每请求一份）；`_append_to_cache` 并入本步 k/v 后丢掉尾部 7 列；`_window_attention_mask` 显式掩码（窗口在 cache 末尾，`is_causal=True` 会挡掉缓存列）；`MiniMindTalker.forward` 的 RoPE 按 cache 长度取绝对偏移 |
-| `stage.py` | `extra["talker_kv"] = dense \| windowed`，**默认 dense**；windowed 与 vendor 实现互斥；`__call__` 按 `cache.length` 切窗口 |
+| `talker_stage.py` | `extra["talker_kv"] = dense \| windowed`，**默认 dense**；windowed 与 vendor 实现互斥；`__call__` 按 `cache.length` 切窗口 |
 | `tests/test_minimind_talker_windowed.py` | 模型级闸门（CPU fp32，逐窗口比对最后一位置的 8 个头的 logits）；cache 前缀长度的性质测试 |
 
 **实测**：fp32 CPU 上，每一步、每一层，窗口版与 dense 版在**同一个绝对列**上的
@@ -208,7 +208,7 @@ prompt `你好，请用一句话介绍你自己。` / `max_tokens=24` / seed 42�
 
 ### 未做 / 已知问题
 
-- P1 / P2 尚无 WSL 实测基线；测试已入库，命令写在 skip 信息里。
+- P1 / P2 的 WSL 基线见文末。复现用 `.venv/bin/python`，并设置 `MINIMIND_PARITY_MIMI_DIR=/home/mcig/mimi`。不要用 `uv run`。
 - `load_talker` 只读 `pytorch_model.bin`（当前 checkpoint 的形态）；vendor 参照臂
   仍保留 safetensors 回退。若 checkpoint 改成 safetensors-only，默认路径要补。
 - speaker embedding 路径保留了 vendor 语义，但它从未被赋值（ADR 0011 §5 的既有
@@ -216,15 +216,54 @@ prompt `你好，请用一句话介绍你自己。` / `max_tokens=24` / seed 42�
 - P0 的 bridge 是固定合成张量：thinker 的 fork attention 需要 CUDA/triton，MPS 上
   跑不了。P0 因此只验证 talker + code2wav 的确定性，不验证端到端 thinker 输出。
 
-## 阶段 3 实测占位（2026-12-12，mcigs-wsl）
+## 阶段 3 实测（2026-12-12，mcigs-wsl，RTX 3050 4GB）
 
-数字在 `docs/perf/cuda-multibatch-graph-2026-12-12.md` 的「Talker CUDA 轨」一节，
-不在这里重抄。结论：
+原始日志：`/tmp/stage3-wrap/pytest-p1p2.log`、`/tmp/stage3-wrap/measure.log`、`/tmp/stage3-wrap/pytest-dense-ref.log`。数字对应 `491a9cb`。出厂 yaml 三个 stage 的 `max_num_seqs` 都是 1，有效 cap = `min(max_capture_bs, max_num_seqs)`。表里的批化不是出厂行为。
 
-- P1 / P2 的 pytest 是 4 passed、0 skipped。P1 verdict 另一次脚本打印是 `EXACT`（16 对 16 帧）。
-  P2 比较位置 212，max `0.03125`，mean `3.013e-05`。
-- 窗口化 KV 的 CUDA fp16 logits 阈值**未定**。teacher-forced 5 次 max 都是 `0.0625`，
-  mean 在 `0.003344` 到 `0.004217`。不套用 P2 的 0.125 / 0.01。
-- 生成路径的码：5 个 seed 里 1 个 FAIL。窗口化 KV 先不开。
-- talker 批化：等长 CUDA fp16 的 5 次里 4 次不是逐字节。不等长被代码拒绝。
-  出厂 yaml 的 `max_num_seqs` 仍是 1。建议现在不批化，架构没改。
+### P1 / P2
+
+`MINIMIND_PARITY_MIMI_DIR=/home/mcig/mimi .venv/bin/python -m pytest tests/test_minimind_talker_parity.py -vv --tb=short -rA`
+
+`4 passed, 1 warning in 35.05s`。0 failed，0 skipped。
+
+| 用例 | 结果 |
+|---|---|
+| `test_audio_code_parity_verdict_uses_top_k_candidates` | passed |
+| `test_talker_and_code2wav_are_deterministic` | passed |
+| `test_rewritten_audio_codes_match_vendor` | passed，verdict `EXACT`，16 帧对 16 帧 |
+| `test_rewritten_audio_logits_match_vendor` | passed，212 个位置，max `0.03125`，mean `3.013e-05` |
+
+P1 是 greedy（`temperature=0`）。帧数不同一律 FAIL。`TOP_K_MATCH` 要双向互含，只看第一个分歧位，`step = frame_index + codebook_index + 1`，K=5。这些是代码实际判法。早先全量里的 P1 `IndexError` 是 spy 还挂在 `__call__`，dense 已改走 `finish`。判据没有改。
+
+这张表不是 `tests/test_talker_batch_parity.py`。那条是合成 bridge、CPU fp16、1 passed，不是 skip。
+
+### 窗口化 CUDA
+
+logits 阈值定为 max ≤ 0.125 且 mean ≤ 0.01。依据是 ADR 0011 §4.2 同机 3050、fp16、teacher-forced 实测 max 0.0625 / mean 0.0047，ADR 0022 取约 2 倍。这次 5 个 seed 的 max 都是 0.0625，mean min/median/max = `0.003344 / 0.003867 / 0.004217`。logits 在闸门内。码不由这组阈值推出。
+
+| seed | dense 帧 | windowed 帧 | 码判据 |
+|---:|---:|---:|---|
+| 42 | 24 | 24 | TOP_K_MATCH |
+| 7 | 0 | 0 | EXACT |
+| 1 | 11 | 21 | FAIL |
+| 11 | 9 | 24 | TOP_K_MATCH |
+| 99 | 0 | 0 | EXACT |
+
+allocated min/median/max：dense `216.16 / 216.34 / 216.62` MiB，windowed `318.53 / 318.67 / 318.69` MiB。reserved：226 对 336 MiB。
+
+窗口化 KV 不改行为就过不了码这一档。5 个 seed 里 0 次拿到非空且逐位相同。seed 7 和 99 的 EXACT 是两臂都 0 帧：`tests/test_minimind_talker_parity.py` 的 `audio_code_parity_verdict` 在两个序列相等时直接返回 EXACT，空列表也算。seed 1 是 11 帧对 21 帧，是窗口宽度 8 与 `can_emit_frame` 的行为分岔，阈值再宽也盖不住。logits 过闸门不等于码过闸门。
+
+### dense advance 对参考 generate
+
+`CUDA_VISIBLE_DEVICES= .venv/bin/python -m pytest tests/test_talker_dense_vs_reference.py -vv --tb=short -rA`
+
+`1 passed, 1 warning in 2.84s`。0 skipped。CPU fp32，一条 bridge，seed 0，12 步。dense `advance`、dense `generate`、windowed `generate` 三份 `audio_codes` 逐字节相同。这是第三档，方向是同一重写版的两条路径，不是 P1 的 vendor 对 rewritten。它盖不住上面 CUDA fp16 那张码表。
+
+### 批化
+
+等长 CUDA fp16、5 个 seed：serial wall min/median/max `184.2 / 354.4 / 546.6` ms，batch `103.6 / 281.1 / 338.2` ms。逐字节比较是 False、False、False、False、True，只有 seed 99 相同。这是硬冲突，不是收益取舍：fp16 归约顺序变了，ADR 0005 的闸门是逐字节，两者在 fp16 上互斥。不等长直接 `ValueError: talker batch rows have different sequence lengths: [8, 12]`，代码拒绝右补齐。架构没改。出厂 `max_num_seqs` 仍是 1。解法只有两条：把闸门放宽到 ADR 0011 的分层，或换对批不敏感的精度或 kernel。后者未验证。
+
+### 技术债（只登记）
+
+- `nanovllm_omni/engine/stage_runner.py:95` 与 `third_party/nano-vllm/nanovllm/engine/model_runner.py:142` 写死 `tcp://localhost:2333`，没有端口参数。测试里的端口探测是权宜。正解是 engine 接收端口。本阶段不改。
+- 入口的 8 ms 窗口是补丁。`nanovllm_omni/engine/executor.py:75` 的 `run_many` 全程持锁；`nanovllm_omni/serving/batch_gate.py:148` 同步等 `generate` 返回。drain 期间新请求进不了当前这一步。thinker / talker 的 stage 已经是每步 admit。要让 HTTP 也按 step 收请求，得改 `batch_gate.py` 的 submit / drain。这是下一阶段的候选，阶段 4 不做。

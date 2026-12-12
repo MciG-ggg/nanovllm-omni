@@ -114,12 +114,13 @@ ADR 0018 定了三步，顺序是「权重 mmap → 量化 → KV cache SSD」�
   sd_turbo 3097.6 MiB，smolvla 1217.6 MiB）。`smolvla` 的 803 MiB 差异**至今未解释**。
   证据：`docs/adr/0006-four-family-vram-2026-10-30.md:77`（明说「尚未解释」）
 
-- [ ] **BM-3 重新定图捕获策略**
-  `max_capture_bs` 默认 1，因为和更大尺寸一起捕获会换归约顺序，bridge 行差最后几位，
-  graph 与 eager 不再产生逐字节相同的音频。更大的模型需要不同的策略（分段捕获？）。
-  依赖：BM-2。
-  证据：`docs/adr/0012-batch-lifecycle.md` §6、`third_party/nano-vllm/nanovllm/config.py`
-  的 `max_capture_bs` 注释
+- [x] **BM-3 重新定图捕获策略**
+  归因是 dynamo cache，不是共 pool 换归约顺序。`torch._dynamo` 默认 `cache_size_limit=8`
+  在捕获更大桶时逐出了 bs=1 的 RMSNorm specialization。共 pool 保留。编译期临时把 cache 抬高，结束后恢复。
+  cap=8 的 join B（runs=7，commit `0c3adba`）min/median/max 是 106.53 / 111.88 / 120.67 ms，
+  低于「等 A 排空再跑 B」的推算。这需要 `max_num_seqs > 1`。出厂 yaml 三个 stage 都是 1，不是出厂行为。
+  证据：`docs/adr/0012-batched-requests-2026-10-31.md` 的「2026-12-12 复验更正」，
+  `docs/perf/cuda-multibatch-graph-2026-12-12.md`。`config.py` 的 `max_capture_bs` 默认仍是 1。
 
 ## 四、MLX 轨还没做完的
 
@@ -212,15 +213,14 @@ ADR 0018 定了三步，顺序是「权重 mmap → 量化 → KV cache SSD」�
   air-1（A800×8）是 CUDA 验证的唯一可用机器，有 rxk env（torch 2.8.0 + flash_attn
   2.8.3 + triton 3.4.0 + vllm 0.11.0），但没有项目目录也没有权重。
   需要 rsync 项目过去 + 从 air-2 中转权重（air-1 到 HF 直连不可达）。
-  **挡住了**：talker P1/P2 parity、窗口化 KV 的 stage 级验证、bs=8 重测、
+  **挡住了**：A800 上的窗口化对照、A800 上的 bs=8 重测、
   MLX vs CUDA 的 greedy 对比。
   证据：2026-11-09 的环境查证记录
 
-- [ ] **EN-2 WSL 上跑不了 talker parity（没有 flash_attn）**
-  fork 的 attention 顶层 `import triton` + `flash_attn_varlen_func`，WSL 上没有
-  flash_attn，fork 的 attention import 不了。装它要编译（CUDA 12.8 + py3.12），
-  4GB 卡上不现实。ADR 0014 又规定 parity 基线不能跨机器。
-  证据：2026-11-09 的环境查证记录
+- [x] **EN-2 WSL 上跑不了 talker parity（没有 flash_attn）** —— 过期（2026-12-12）
+  attention 走 SDPA fallback，不再因为没有 flash_attn 而 import 失败。
+  P1/P2 已在 mcigs-wsl 跑过：4 passed、0 failed、0 skipped，35.05s。
+  证据：ADR 0022 文末的表，`tests/test_minimind_talker_parity.py`。
 
 - [ ] **EN-3 文档里引用了 `/home/mcig/...` 这种 Linux 路径**
   `tests/test_optim_bench.py` 等测试在 Mac 上因为这个失败。全量 pytest 的失败集合里
@@ -266,3 +266,22 @@ CI 是唯一的跨机器闸门。之前它对 MLX 轨完全瞎着。
   → 建议在 AGENTS.md 或 CONTRIBUTING 里加一句「runner 标签会退役，改之前查一下当前可用的
   标签」，或者用 `macos-latest` 少踩坑（代价是不 pinning）。
   证据：docs.github.com 的 GitHub-hosted runners reference 那张表
+
+## 阶段 4 收口（2026-12-12）
+
+三个缺口：
+
+- P1/P2：已测。4 passed、0 skipped。见 ADR 0022。
+- 窗口化 KV：logits 阈值定为 max ≤ 0.125、mean ≤ 0.01。依据是 ADR 0011 §4.2 同机 3050 fp16 teacher-forced 实测 max 0.0625 / mean 0.0047。这次 5 个 seed 的 max 都是 0.0625，mean 在 0.003344 到 0.004217，落在闸门内。
+  码：5 个 seed 里 0 次拿到非空且逐位相同。seed 7 和 99 的 EXACT 是两臂都 0 帧。`audio_code_parity_verdict` 对两个空列表也返回 EXACT。seed 1 是 11 帧对 21 帧。
+- talker 批化：硬冲突，不是收益取舍。CUDA fp16 等长 5 个 seed 的逐字节比较是 False、False、False、False、True，只有 seed 99 相同。原因是 fp16 归约顺序变了，ADR 0005 的闸门是逐字节。不等长被代码拒绝。架构没改。解法只有两条：把闸门放宽到 ADR 0011 的分层，或换对批不敏感的精度或 kernel。后者未验证。
+
+未验证，不写 0：
+
+- HTTP 层整段 tok/s 的改前改后对照。
+- air-1 上的任何数字。本轮没有复核 air-1 有没有这份仓库。
+- 出厂 yaml 的 `max_num_seqs` 仍是 1。yaml 没改。
+
+技术债只登记：`tcp://localhost:2333` 在 `nanovllm_omni/engine/stage_runner.py` 与
+ `third_party/nano-vllm/nanovllm/engine/model_runner.py` 两处写死；
+ `batch_gate` 持锁加上 `engine.generate` 同步等，HTTP 还不是 step 级 admit。

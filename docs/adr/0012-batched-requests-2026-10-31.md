@@ -134,8 +134,7 @@ cap=1 的字节。`tests/test_minimind_graph_parity.py` 在默认 cap=1 下仍�
 
 - **图命中**（同 session A/B，14 轮）：cap=1 的 decode 步 `graph_hits` 全 0、缺桶 240；
   cap=8 是 `bs2=120 bs8=120`、缺桶 0。
-- **join B**（从到达算）p50：cap=1 269.31 ms → cap=8 111.88 ms；join 整段 293.51 →
-  131.64 ms；join / serial B 3.490× → 1.348×。
+- **join B**（从到达算）runs=7 的 min/median/max：cap=1 `243.40 / 269.31 / 289.76` ms，cap=8 `106.53 / 111.88 / 120.67` ms。join 整段 cap=1 `262.50 / 293.51 / 307.63`，cap=8 `123.31 / 131.64 / 138.95`。join / serial B 3.490× → 1.348×，需要 `max_num_seqs > 1`。median 就是原来的 p50。分布在 perf 文档，commit 是 `0c3adba`。
 - **bs=1 单请求稳态**：抬 cache 后 cap=8 不再比 cap=1 慢（中位数 311.9 对 362.9 ms，
   跨进程、区间重叠，不把差值当结论）。
 

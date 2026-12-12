@@ -129,3 +129,6 @@ Thumbs.db
 # Local test-run snapshots
 .baseline-pytest.txt
 .pytest-baseline.txt
+
+# Herdr scratch: delegated-task briefs, agent reports, question files.
+.herd/

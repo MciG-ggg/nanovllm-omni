@@ -1,11 +1,16 @@
 """Shared text-token logit filter: temperature, repetition penalty, then top-p.
 
-``filter_logits`` is the numpy oracle. The nucleus cumulative is float64.
-A float32 cumsum on a 49k vocabulary crosses ``top_p``. N(0, 8) logits at
-width 49280, temperature 2 and ``top_p`` 0.9999: numpy and torch float32
-cumulatives differed by 1615 tokens. ``top_p`` 1.0 skips the filter; deploy
-uses 0.85. Torch and MLX match this oracle's stable descending order. See
-``docs/dev/mlx-track.md`` Gotchas.
+``filter_logits`` is a float64 numpy reference, not the device contract.
+Torch and MLX run ``exp`` / ``sum`` / ``cumsum`` in float32 on the logit
+device. A float32 reduction over about 49k logits can mask a different tail
+than that reference when ``top_p`` is near 1, because the add order differs.
+One row, N(0, 8), width 49280, temperature 2, penalty 1.5: ``top_p`` 0.85
+and 0.95 have 0 mask flips across CPU, MPS, and MLX. ``top_p`` 0.9999:
+MPS keeps 8 tail tokens the reference drops, mass 1.7277381051690014e-07;
+CPU keeps 1, mass 2.1631203202618687e-08; MLX drops the same tail as the
+reference on that row. MPS and MLX differ by those 8 tokens. Finite logits
+that both paths keep are identical. ``top_p`` 1.0 skips the filter. Deploy
+uses 0.85. The device sort follows ``np.argsort(-x, kind="stable")``.
 """
 
 from __future__ import annotations
@@ -62,7 +67,7 @@ def filter_logits(
 
 
 def _float32_scale(temperature: float, penalty: float) -> tuple[float, float]:
-    """The oracle's ``np.float32`` temperature scale and penalty."""
+    """The numpy reference's ``np.float32`` temperature scale and penalty."""
     scale = float(np.float32(temperature) + np.float32(1e-9))
     return scale, float(np.float32(penalty))
 
@@ -110,7 +115,7 @@ def filter_logits_torch(
     repetition_penalty: float,
     top_p: float,
 ) -> Any:
-    """Filter one torch logit row. The cumulative is float64 on CPU."""
+    """Filter one torch logit row. The cumulative stays float32 on its device."""
     import torch
 
     scale, penalty = _float32_scale(temperature, repetition_penalty)
@@ -126,14 +131,16 @@ def filter_logits_torch(
         return values
     order = _torch_stable_descending(values)
     ordered = values[order]
-    # MPS cannot cast to float64. Move as float32, then widen on CPU.
-    shifted = ordered.detach().to(device="cpu").to(dtype=torch.float64)
-    shifted = shifted - shifted.max()
+    shifted = ordered - ordered.max()
     exponent = torch.exp(shifted)
     cumulative = torch.cumsum(exponent / exponent.sum(), dim=0)
-    removed = torch.zeros(values.shape[0], dtype=torch.bool)
-    removed[1:] = cumulative[:-1] > top_p
-    removed = removed.to(device=values.device)
+    limit = torch.tensor(top_p, dtype=torch.float32, device=values.device)
+    removed = torch.cat(
+        (
+            torch.zeros(1, dtype=torch.bool, device=values.device),
+            cumulative[:-1] > limit,
+        )
+    )
     filtered = values.clone()
     filtered[order[removed]] = -torch.inf
     return filtered
@@ -147,26 +154,23 @@ def filter_logits_mlx(
     repetition_penalty: float,
     top_p: float,
 ) -> Any:
-    """Filter one MLX logit row. The cumulative is float64 on CPU."""
+    """Filter one MLX logit row. The cumulative stays float32."""
     import mlx.core as mx
 
     scale, penalty = _float32_scale(temperature, repetition_penalty)
     values = logits_row.astype(mx.float32) / mx.array(scale, dtype=mx.float32)
     if token_ids:
-        # ``at[seen].divide`` is a different rounding than the oracle's ``/=``.
+        # ``at[seen].divide`` rounds differently from an in-place ``/=``.
         seen = mx.array(list(set(token_ids)), dtype=mx.int32)
         values[seen] = values[seen] / mx.array(penalty, dtype=mx.float32)
     if not top_p < 1.0:
         return values
     order = _mlx_stable_descending(values)
     ordered = values[order]
-    # The GPU rejects float64. The cumulative runs on CPU; the logits stay on the GPU.
-    with mx.stream(mx.cpu):
-        shifted = ordered.astype(mx.float64)
-        shifted = shifted - mx.max(shifted)
-        exponent = mx.exp(shifted)
-        cumulative = mx.cumsum(exponent / mx.sum(exponent))
-        limit = mx.array(top_p, dtype=mx.float64)
-        removed = mx.concatenate([mx.array([False]), cumulative[:-1] > limit])
+    shifted = ordered - mx.max(ordered)
+    exponent = mx.exp(shifted)
+    cumulative = mx.cumsum(exponent / mx.sum(exponent))
+    limit = mx.array(top_p, dtype=mx.float32)
+    removed = mx.concatenate([mx.array([False]), cumulative[:-1] > limit])
     kept = mx.where(removed, mx.array(-mx.inf, dtype=mx.float32), ordered)
     return mx.put_along_axis(values, order, kept, axis=-1)

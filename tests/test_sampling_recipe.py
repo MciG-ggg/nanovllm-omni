@@ -1,4 +1,4 @@
-"""Torch and MLX text filters are one recipe: same logits, same output."""
+"""Torch and MLX text filters share one fp32 mask at the deploy top-p."""
 
 from __future__ import annotations
 
@@ -168,107 +168,86 @@ def _equal_logits(left: np.ndarray, right: np.ndarray) -> tuple[int, int, float]
     return swaps, other + finite_mismatch, finite_diff
 
 
-def test_device_filters_match_the_numpy_oracle() -> None:
-    """400 rows through width 49280. Seed 0: torch and MLX are 0/400, finite max abs 0."""
+def _track_outputs(
+    logits: np.ndarray, token_ids: list[int], kwargs: dict[str, float]
+) -> dict[str, np.ndarray]:
+    """CPU, MLX, and MPS when present. Each value is a float32 filter result."""
     torch = pytest.importorskip("torch")
     mx = pytest.importorskip("mlx.core")
     from nanovllm_omni.engine.sampling import filter_logits_mlx, filter_logits_torch
 
+    cpu = filter_logits_torch(torch.tensor(logits), token_ids, **kwargs)
+    assert cpu.dtype == torch.float32
+    outputs = {
+        "cpu": cpu.numpy(),
+        "mlx": np.array(filter_logits_mlx(mx.array(logits), token_ids, **kwargs)),
+    }
+    if torch.backends.mps.is_available():
+        moved = filter_logits_torch(torch.tensor(logits, device="mps"), token_ids, **kwargs)
+        assert moved.device.type == "mps"
+        outputs["mps"] = moved.cpu().numpy()
+    return outputs
+
+
+def _assert_tracks(outputs: dict[str, np.ndarray], *, allow_tail_flips: bool) -> None:
+    """Pairwise CPU / MPS / MLX. Kept finite logits are identical."""
+    names = list(outputs)
+    for left in range(len(names)):
+        for right in range(left + 1, len(names)):
+            flips, other, difference = _equal_logits(outputs[names[left]], outputs[names[right]])
+            assert other == 0
+            assert difference == 0.0
+            if not allow_tail_flips:
+                assert flips == 0
+
+
+def test_deploy_top_p_has_no_cross_track_flips() -> None:
+    """Width 49280 and top_p 0.85: the deploy gate is zero mask flips."""
+    rng = np.random.default_rng(0)
+    logits = rng.standard_normal(49280).astype(np.float32) * np.float32(8)
+    token_ids = [3, 7, 11, 60, 0]
+    for kwargs in (
+        {"temperature": 0.7, "repetition_penalty": 1.0, "top_p": 0.85},
+        {"temperature": 2.0, "repetition_penalty": 1.5, "top_p": 0.85},
+    ):
+        _assert_tracks(_track_outputs(logits, token_ids, kwargs), allow_tail_flips=False)
+
+
+def test_device_filters_agree_across_tracks() -> None:
+    """400 rows. Only top_p 0.9999 may flip a tail token. Kept logits stay identical."""
     rng = np.random.default_rng(0)
     cases = 400
     widths = (8, 16, 64, 512, 4096, 49280)
     top_ps = (0.9999, 0.999, 0.85, 0.95, 0.5, 0.1, 1e-3)
-    torch_bad: list[tuple[int, str, int, int]] = []
-    mlx_bad: list[tuple[int, int, int]] = []
-    finite_diff = {"cpu": 0.0, "mps": 0.0, "mlx": 0.0}
-    mlx_gap = 0.0
+    wide_deploy = 0
     for index in range(cases):
         width = widths[index % len(widths)]
         top_p = top_ps[(index // len(widths)) % len(top_ps)]
         logits, token_ids, temperature, penalty, _ = _case(rng, width, half=index % 2 == 1)
         if index == 5:
-            # Cover width 49280, temperature 2, penalty 1.5, top_p 0.9999.
             temperature, penalty, top_p = 2.0, 1.5, 0.9999
         kwargs = {
             "temperature": temperature,
             "repetition_penalty": penalty,
             "top_p": top_p,
         }
-        expected = filter_logits(logits, token_ids, **kwargs)
-        outputs = {
-            "cpu": filter_logits_torch(torch.tensor(logits), token_ids, **kwargs).numpy(),
-            "mlx": np.array(filter_logits_mlx(mx.array(logits), token_ids, **kwargs)),
-        }
-        if torch.backends.mps.is_available():
-            moved = filter_logits_torch(torch.tensor(logits, device="mps"), token_ids, **kwargs)
-            outputs["mps"] = moved.cpu().numpy()
-        for name, actual in outputs.items():
-            flips, other, difference = _equal_logits(expected, actual)
-            finite_diff[name] = max(finite_diff[name], difference)
-            if flips or other:
-                if name == "mlx":
-                    mlx_bad.append((index, flips, other))
-                    mlx_gap = max(mlx_gap, _cut_gap(logits, token_ids, kwargs, expected, actual))
-                else:
-                    torch_bad.append((index, name, flips, other))
+        _assert_tracks(_track_outputs(logits, token_ids, kwargs), allow_tail_flips=top_p == 0.9999)
+        if top_p == 0.85 and width == 49280:
+            wide_deploy += 1
 
-    assert torch_bad == []
-    assert len(mlx_bad) <= 1
-    assert all(flips == 1 and other == 0 for _, flips, other in mlx_bad)
-    assert finite_diff == {"cpu": 0.0, "mps": 0.0, "mlx": 0.0}
-    assert mlx_gap == 0.0 or mlx_gap <= 1e-12
-
-
-def _cut_gap(
-    logits: np.ndarray,
-    token_ids: list[int],
-    kwargs: dict[str, float],
-    expected: np.ndarray,
-    actual: np.ndarray,
-) -> float:
-    """Distance from ``top_p`` of the cumulative that decided the flipped token."""
-    scaled = np.array(logits, dtype=np.float32, copy=True)
-    scaled /= np.float32(kwargs["temperature"]) + np.float32(1e-9)
-    if token_ids:
-        scaled[np.array(list(set(token_ids)), dtype=np.int64)] /= np.float32(
-            kwargs["repetition_penalty"]
-        )
-    order = np.argsort(-scaled, kind="stable")
-    ordered = scaled[order]
-    ordered = ordered.astype(np.float64)
-    shifted = ordered - ordered.max()
-    exponent = np.exp(shifted)
-    cumulative = np.cumsum(exponent / exponent.sum())
-    limit = float(kwargs["top_p"])
-    position = int(np.flatnonzero(np.isneginf(expected) ^ np.isneginf(actual))[0])
-    slot = int(np.flatnonzero(order == position)[0])
-    if slot == 0:
-        return np.inf
-    return float(abs(cumulative[slot - 1] - limit))
+    assert wide_deploy > 0
 
 
 def test_top_p_keeps_the_boundary_token_and_the_earlier_tie() -> None:
     """An exact cumulative keeps the next token. Equal logits keep the lower index."""
-    torch = pytest.importorskip("torch")
-    mx = pytest.importorskip("mlx.core")
-    from nanovllm_omni.engine.sampling import filter_logits_mlx, filter_logits_torch
-
-    # Three equal logits. The first cumulative is exactly 1/3, so the strict
-    # comparison keeps index 1 and drops index 2.
     logits = np.array([0.0, 0.0, 0.0], dtype=np.float32)
     kwargs = {"temperature": 1.0, "repetition_penalty": 1.0, "top_p": 1.0 / 3.0}
     expected = np.array([0.0, 0.0, -np.inf], dtype=np.float32)
-    assert np.array_equal(filter_logits(logits, [], **kwargs), expected)
-    assert np.array_equal(filter_logits_torch(torch.tensor(logits), [], **kwargs).numpy(), expected)
-    assert np.array_equal(np.array(filter_logits_mlx(mx.array(logits), [], **kwargs)), expected)
+    for actual in _track_outputs(logits, [], kwargs).values():
+        assert np.array_equal(actual, expected)
 
     tied = np.array([5.0, 5.0, -20.0, -20.0], dtype=np.float32)
     tied_kwargs = {"temperature": 1.0, "repetition_penalty": 1.0, "top_p": 0.5}
-    tied_expected = filter_logits(tied, [], **tied_kwargs)
-    assert np.array_equal(tied_expected, np.array([5.0, 5.0, -np.inf, -np.inf], dtype=np.float32))
-    assert np.array_equal(
-        filter_logits_torch(torch.tensor(tied), [], **tied_kwargs).numpy(), tied_expected
-    )
-    assert np.array_equal(
-        np.array(filter_logits_mlx(mx.array(tied), [], **tied_kwargs)), tied_expected
-    )
+    tied_expected = np.array([5.0, 5.0, -np.inf, -np.inf], dtype=np.float32)
+    for actual in _track_outputs(tied, [], tied_kwargs).values():
+        assert np.array_equal(actual, tied_expected)

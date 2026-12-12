@@ -108,6 +108,7 @@ docs/perf/**
 !docs/perf/**/
 !docs/perf/**/*.md
 !docs/perf/**/*.log
+!docs/perf/**/*.svg
 
 # OS
 Thumbs.db

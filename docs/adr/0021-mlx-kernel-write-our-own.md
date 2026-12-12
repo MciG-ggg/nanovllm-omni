@@ -104,6 +104,9 @@ an NVIDIA reference**."——**没有任何一处是拿 Apple Silicon 的输出�
   不是"速度等价"。
 - 本 ADR **不**处理 M5 NAX 路径（M2 Air 没有 tensor 单元）。
 - 本 ADR **不**改 ADR 0014 的双轨结论，也不改 ADR 0019 的分工。
+- 公开 CI 不跑要权重的 MLX 数值验证。minimind-3o 不是开源权重，不能进公开仓库。
+  没有 `~/models/minimind-3o` 或 SmolVLM 权重时，相关测试 skip。
+  CI 绿只说明逻辑闸门过了，不说明 thinker / talker / SmolVLM 的 logits 在 runner 上对过。
 
 ## 实施记录（2026-11-09）：三档判据落地，同 MLX 生态内的实测结论
 

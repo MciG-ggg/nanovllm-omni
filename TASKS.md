@@ -187,11 +187,10 @@ ADR 0018 定了三步，顺序是「权重 mmap → 量化 → KV cache SSD」�
 - [x] **DR-2 ADR 0013 的工作量表已过期** —— 已修（`0ce7896`）
   标了部分完成并指向 ADR 0025。
 
-- [ ] **DR-3 ADR 0012 的 bs=8 结论要在 MLX 轨重测**
-  ADR 0014 明说「ADR 0012 的『bs=8 是净亏』是 CUDA 轨的结论；MLX 轨上 talker 仍然
-  没有实现，所以 MLX 轨的 CB 数字要重新测，不能引用」。
-  talker 的 MLX 版已经补上（ADR 0023），这条现在可做了。
-  证据：`docs/adr/0014-dual-track-targets.md`「后果」
+- [x] **DR-3 ADR 0012 的 bs=8 结论要在 MLX 轨重测**
+  MLX thinker dense batch，bs=1/2/4/8，fp16，M2 Air。bs=8 的 decode wall 是 bs=1 的 1.44×，
+  tok/s 从 303 到 1683。这不是 CUDA 整段请求的结论。talker 仍是一次一条，整段未测。
+  表在 ADR 0012 末节。没有调 `sample()`。
 
 - [ ] **DR-4 ADR 0006 的 `smolvla` 803 MiB 差异未解释**
   ADR 0006 自己标了「尚未解释」。
@@ -254,14 +253,9 @@ CI 是唯一的跨机器闸门。之前它对 MLX 轨完全瞎着。
   其它三个 job 全绿）。修完 main 自 11 月 1 日起第一次全绿。
   证据：`.github/workflows/ci.yml:134`
 
-- [ ] **CI-3 MLX job 里 30 个测试仍然是 skip 的——runner 上没有权重**
-  进 CI 的是逻辑闸门（Metal kernel 的数值与性质、backend wiring、parity 判据、依赖分层）。
-  需要真权重的那些（talker / thinker / SmolVLM）仍然只在本地跑，CI 上是
-  `talker checkpoint not found in /Users/runner/models/minimind-3o`。
-  要么把转换后的 MLX 权重进 CI 缓存（但 minimind-3o 权重不是开源的，进不了公开仓库的 CI），
-  要么把「MLX 轨的数值验证只在有权重的地方跑」这条覆盖边界写进 ADR 0021/0023，别让人
-  以为 CI 覆盖了整条 MLX 轨。
-  证据：CI run 42818133982 的 skip 原因、`.github/workflows/ci.yml:163`
+- [x] **CI-3 MLX job 里 30 个测试仍然是 skip 的——runner 上没有权重**
+  不把 minimind-3o 塞进公开 CI。覆盖边界写进 ADR 0021 与 ADR 0023：
+  要权重的数值验证只在有权重的机器上跑。CI 绿不等于 logits 对过。
 
 - [ ] **CI-4 runner 标签会退役，写死在 workflow 里的东西要当会腐烂的东西看**
   `macos-14` 在 2026 年已经不可用（`The configuration 'macos-14-arm64-us-default' is not

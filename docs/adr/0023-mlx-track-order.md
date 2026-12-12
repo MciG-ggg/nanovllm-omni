@@ -332,3 +332,4 @@ ADR 0022 记的 teacher-forced 基线也是 0.0625。窗口版与 dense 版在�
 - 本 ADR **不**决定 kernel 如何编译加载——实现细节。源码位置见
   `nanovllm_omni/backend/mlx_kernel/`。
 - 本 ADR **不**改 ADR 0019 的分工：大块归 MLX 轨，本 ADR 定的正是 MLX 轨的内部顺序。
+- 公开 CI 不覆盖要权重的数值。见 ADR 0021。

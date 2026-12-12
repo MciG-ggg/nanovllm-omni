@@ -37,8 +37,8 @@ backend 抽象做完之后，两条路摆在面前：
   同一族两次测量差 803 MiB 没定位，原因是口径不同。跨机相减更不成立。
   每条性能结论必须写清：机器、backend、batch 形状、是否 graph/capture、采样配置、runs、warmup。
 - **一条轨道的进展不能默认另一条也成立。** ADR 0012 的「bs=8 是净亏」是 CUDA 轨的结论；
-  MLX 轨上 talker 仍然没有实现（vendor 的 `TalkerModule` 没有 MLX 版本），
-  所以 MLX 轨的 CB 数字要重新测，不能引用。
+  MLX thinker 的 dense batch 已重测（ADR 0012 末节），talker 仍是一次一条，整段请求未测。
+  不能引用 CUDA 的整段数字，也不能用 thinker 那张表代替整段。
 - **ADR 0013 的 backend 接缝是两条轨道的前提，不是其中一条的。** 它的价值在这里才兑现。
 
 ## 边界

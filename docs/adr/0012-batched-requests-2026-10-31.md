@@ -215,3 +215,27 @@ python tools/experiment.py --experiment minimind --only batch-graphed
 原始 CSV 在 `docs/perf/experiments/minimind/`（本地产物，不进 git），
 里面 `same_audio` 列两格都是 `8/8`——但读法见上面“一致性”一节：
 默认只有 6 个 prompt，bs=8 里有 2 个是重复的。
+
+## MLX thinker 重测（2026-12-12）
+
+上面「bs=8 是净亏」是 CUDA 整段请求。这里只测 MLX thinker 的 dense batch，
+不代替那段结论。talker 的 `generate` 仍是一条请求，code2wav 仍是 torch，整段未测。
+
+MacBook Air / Apple M2 / 16 GB。mlx 0.32.4、mlx-lm 0.32.2、torch 2.11.0。
+`MlxStageRunner`，`float16`，`BatchKVCache`，无图。
+prompt「你好。」2 token，同一个 prompt 重复成批。
+TTFT 是 `prepare_prefill` + `forward` + `mx.eval`。
+吞吐是同一条 greedy token 再 decode 32 步，`32 * bs / p50`。
+没有调 `sample()`，所以没有 `engine/sampling.py` 的 numpy 中转。
+每个 bs 先 warmup 一次。然后 5 轮，轮内顺序在 `1,2,4,8` 与 `8,4,2,1` 之间交替。
+`deploy` 的 `max_num_seqs` 仍是 1；这张表是 runner 直接组批。
+
+| bs | TTFT p50 | decode 32 p50 | tok/s |
+|---:|---:|---:|---:|
+| 1 | 4.643 ms | 105.602 ms | 303.03 |
+| 2 | 4.678 ms | 143.169 ms | 447.02 |
+| 4 | 5.289 ms | 148.434 ms | 862.34 |
+| 8 | 4.850 ms | 152.089 ms | 1683.23 |
+
+TTFT 几乎不随 bs 变，因为 prompt 只有 2 token。decode wall 从 106 ms 到 152 ms（1.44×），
+token 数是 8×。在这个 thinker 上，bs=8 不是净亏。不能拿这张表去减 CUDA 的整段数字。

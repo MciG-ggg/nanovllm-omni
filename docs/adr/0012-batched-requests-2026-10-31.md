@@ -219,16 +219,43 @@ python tools/experiment.py --experiment minimind --only batch-graphed
 ## MLX thinker 重测（2026-12-12）
 
 上面「bs=8 是净亏」是 CUDA 整段请求。这里只测 MLX thinker 的 dense batch，
-不代替那段结论。talker 的 `generate` 仍是一条请求，code2wav 仍是 torch，整段未测。
+不代替那段结论。talker 的 `generate` 仍是一条请求，code2wav 仍是 torch，整段未验证。
 
 MacBook Air / Apple M2 / 16 GB。mlx 0.32.4、mlx-lm 0.32.2、torch 2.11.0。
-`MlxStageRunner`，`float16`，`BatchKVCache`，无图。
-prompt「你好。」2 token，同一个 prompt 重复成批。
+`MlxStageRunner`，`float16`，cache 是 mlx-lm `BatchKVCache`，无图。
+没有调 `sample()`，所以没有 `engine/sampling.py` 的主机同步。
 TTFT 是 `prepare_prefill` + `forward` + `mx.eval`。
-吞吐是同一条 greedy token 再 decode 32 步，`32 * bs / p50`。
-没有调 `sample()`，所以没有 `engine/sampling.py` 的 numpy 中转。
-每个 bs 先 warmup 一次。然后 5 轮，轮内顺序在 `1,2,4,8` 与 `8,4,2,1` 之间交替。
-`deploy` 的 `max_num_seqs` 仍是 1；这张表是 runner 直接组批。
+吞吐 = `32 * bs / p50`。p50 = `sorted[n//2]`。
+`deploy` 的 `max_num_seqs` 仍是 1。这张表是 runner 直接组批。
+
+### 参差 prompt
+
+四条文本，thinker tokenizer 的实际长度是 2 / 5 / 11 / 18：
+「你好。」「介绍一下你自己。」「请用三句话说明什么是连续批处理。」
+「什么是 paged attention？它解决什么问题？请简短回答。」
+bs 大于 4 时按这个顺序循环。批内左补齐到最长行。
+TTFT 是宽度为 bs、长度为该批 `max_len` 的一条 dense prefill，不是各行平均长度的代价。
+bs=4 与 bs=8 的 `max_len` 都是 18。TTFT 仍随宽度上升。
+decode 每行用自己的 argmax，再跑 32 步。warmup 2。然后 5 轮，
+轮内顺序在 `1,2,4,8` 与 `8,4,2,1` 之间交替。
+
+| bs | 行长度 | max_len | TTFT p50 | decode 32 p50 | tok/s |
+|---:|---|---:|---:|---:|---:|
+| 1 | 2 | 2 | 4.061 ms | 97.596 ms | 327.88 |
+| 2 | 2, 5 | 5 | 4.386 ms | 141.727 ms | 451.57 |
+| 4 | 2, 5, 11, 18 | 18 | 7.592 ms | 158.345 ms | 808.36 |
+| 8 | 2, 5, 11, 18, 2, 5, 11, 18 | 18 | 11.171 ms | 173.757 ms | 1473.32 |
+
+命令：`.venv/bin/python -m nanovllm_omni.bench.mlx_batch thinker --shape ragged`。
+
+decode wall 从 97.596 ms 到 173.757 ms（1.78×），token 数是 8×。
+在这个 thinker 上，bs=8 仍不是净亏。不能拿这张表去减 CUDA 的整段数字。
+
+### 同一 prompt 重复（退化批，仅对照）
+
+prompt「你好。」2 token，同一个 prompt 重复成批。
+decode 是同一条 greedy token。每个 bs 先 warmup 一次。然后 5 轮交替。
+TTFT 几乎不随 bs 变，因为每行都是 2 token。这张表不能代表长度参差的 serving。
 
 | bs | TTFT p50 | decode 32 p50 | tok/s |
 |---:|---:|---:|---:|
@@ -238,6 +265,3 @@ TTFT 是 `prepare_prefill` + `forward` + `mx.eval`。
 | 8 | 4.057 ms | 132.870 ms | 1926.70 |
 
 命令：`.venv/bin/python -m nanovllm_omni.bench.mlx_batch thinker`。
-
-TTFT 几乎不随 bs 变，因为 prompt 只有 2 token。decode wall 从 89.334 ms 到 132.870 ms（1.49×），
-token 数是 8×。在这个 thinker 上，bs=8 不是净亏。不能拿这张表去减 CUDA 的整段数字。

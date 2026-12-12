@@ -251,26 +251,21 @@ class ThinkerStage(StageEngine):
         register_minimind_config()
         stage_kwargs = stage_kwargs_from_args(args)
         stage_kwargs["trust_remote_code"] = False
-        # ``Config.max_capture_bs`` caps which decode batch sizes get a
-        # CUDA graph. The fork captures them largest-first into one shared
-        # memory pool, and a batch size captured alongside bigger ones
-        # reduces in a different order than the eager path: the final
-        # logits still agree, but the bridge rows (intermediate hidden
-        # states) differ in the last bits, so graph and eager stop
-        # producing byte-identical audio.
+        # ``max_capture_bs`` selects which decode batch sizes get a CUDA
+        # graph. Default 1 is the ADR-0005 / ADR-0007 baseline pinned by
+        # tests/test_minimind_graph_parity.py. Deploy ``max_num_seqs`` is
+        # 1, and the fork mins this cap with it, so a higher default would
+        # still capture only bs=1.
         #
-        # Only the single-request graph is captured by default. That is the
-        # configuration ADR-0005 and ADR-0007 measured and
-        # ``tests/test_minimind_graph_parity.py`` pins, and it leaves the
-        # bs=1 path byte-identical to that baseline. A batch (bs > 1) has no
-        # graph and runs eager, which is slower per step than the graph but
-        # is the only way to decode the batch at all without changing the
-        # bs=1 arithmetic.
-        #
-        # ``extra["thinker_max_capture_bs"]`` raises the cap for a bench
-        # cell: graphed batches decode ~4x faster on the thinker, at the
-        # cost of the cross-bucket byte-identity above. The choice lives at
-        # the stage, out of DeployConfig (ADR-0005).
+        # ``extra["thinker_max_capture_bs"]`` raises the cap. The fork then
+        # captures 1, 2, 4 and 8 into one pool. The pool is not what moves
+        # the bs=1 bridge bytes: the default dynamo cache (8) evicts the
+        # bs=1 RMS reduction once the larger buckets are compiled.
+        # ModelRunner raises that cache when the effective cap is above 1.
+        # The choice stays on the stage, out of DeployConfig (ADR-0005).
+        # The effective cap is ``min(max_capture_bs, max_num_seqs)``, so
+        # ``deploy/minimind_omni.yaml``'s ``max_num_seqs: 1`` clamps it back
+        # to 1: raising ``thinker_max_capture_bs`` alone captures nothing.
         stage_kwargs["max_capture_bs"] = int(extra.get("thinker_max_capture_bs", 1))
         # Official eval_omni.py runs the released weights in fp16 (`.half()`).
         if stage_kwargs.get("dtype") is None:

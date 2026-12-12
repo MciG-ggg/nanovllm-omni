@@ -82,11 +82,14 @@ def test_thinker_eager_flag_selects_the_comparison_cell(
 def test_thinker_captures_only_the_single_request_graph(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Capturing more buckets changes the bs=1 graph's arithmetic.
+    """Raising the cap alone does not change the bs=1 bytes.
 
-    The fork captures every bucket into one shared memory pool, so a
-    bucket captured alongside bigger ones reduces in a different order and
-    the bridge rows stop matching the eager path (ADR-0012).
+    The fork captures 1/2/4/8 into one shared pool, but the pool is not
+    what moves the bytes: the default dynamo cache (8) evicts the bs=1
+    RMS reduction once the larger buckets compile. Raising
+    ``torch._dynamo.config.cache_size_limit`` (64 measured) makes the
+    cap=8 bs=1 output byte-identical to cap=1: same pool, same buckets,
+    only the cache differs (ADR-0012, 2026-12-12 复验更正).
     """
     kwargs = _captured_stage_kwargs(monkeypatch, {})
 

@@ -96,12 +96,51 @@ fork 的 `capture_cudagraph` 把各 batch 尺寸的图捕获进**同一个 memor
 先大后小。与更大的尺寸一起捕获的 bs=1 图会换归约顺序：最终 logits 仍一致
 （token 相同），但 bridge 行（中间 hidden state）差最后几位，于是 graph 与 eager
 不再产生逐字节相同的音频。
+（**2026-12-12 复验：这段的归因被证伪——池不是原因，dynamo cache 是。见本节末尾的
+「2026-12-12 复验更正」。**）
 
 因此 stage 默认 `max_capture_bs = 1`：**只捕获单请求的图**，bs>1 走 eager。
 这让 bs=1 路径与 ADR 0007 记录的配置逐字节一致。代价是 bs>1 没有图可用：
 eager 的每步 host 派发约为 graph 的 4 倍（ADR-0007：2250 ms vs 580 ms），
 所以那个配置下 thinker 批起来反而更贵（见“批处理确实摊开了”一节）。
 `extra["thinker_max_capture_bs"]` 可以抬高这个上限，bench 用它对比。
+**注意有效上限是 `min(max_capture_bs, max_num_seqs)`**：
+`deploy/minimind_omni.yaml` 的 `max_num_seqs: 1` 会把它压回 1，只抬
+`thinker_max_capture_bs` 而不动 `max_num_seqs` 不会多捕任何桶（2026-12-12 实测）。
+
+### 2026-12-12 复验更正：池不是原因，dynamo cache 是
+
+上面的归因被实测证伪。共用 memory pool **不**改变 bs=1 的字节。真正的原因是
+`torch._dynamo` 的默认 `cache_size_limit = 8`：捕获 8/4/2/1 会为每个 bucket 编一份
+新的 RMS specialization，编到更大的桶时把 bs=1 的那份逐出了；被逐出之后，bs=1 的
+图回放写出另一份 bridge。把 `cache_size_limit` 抬到 64（实测值）就不再逐出。
+
+三臂对照（同一条 prompt、seed=7、`max_tokens=16`、fp16、`max_num_seqs=8`，
+每臂独立进程，两张 thinker 装不进 4 GB）：
+
+| 臂 | 捕获的桶 | `cache_size_limit` | WAV sha256 |
+|---|---|---|---|
+| cap=1 | `[1]` | 8 | `085a55ed…c2d7c1` |
+| cap=8 | `[1, 2, 4, 8]` | 64 | `085a55ed…c2d7c1` |
+| cap=8，捕获前把 cache 压回 8 | `[1, 2, 4, 8]` | 8 | `4754ccab…a3dabd` |
+
+后两条臂共用同一个 pool、捕获同样的四个桶，唯一变量是 dynamo cache：抬到 64 就回到
+cap=1 的字节。`tests/test_minimind_graph_parity.py` 在默认 cap=1 下仍为绿。
+
+因此原计划的「bs=1 单独一个 pool、bs≥2 另一个 pool」（选项②）**在实施前取消**：
+单 pool 加把 `cache_size_limit` 抬到 ≥64 已经两全。
+
+同轮补测（`0c3adba` 加未提交的 BM-3 改动；RTX 3050 4GB，torch 2.11.0+cu130）：
+
+- **图命中**（同 session A/B，14 轮）：cap=1 的 decode 步 `graph_hits` 全 0、缺桶 240；
+  cap=8 是 `bs2=120 bs8=120`、缺桶 0。
+- **join B**（从到达算）p50：cap=1 269.31 ms → cap=8 111.88 ms；join 整段 293.51 →
+  131.64 ms；join / serial B 3.490× → 1.348×。
+- **bs=1 单请求稳态**：抬 cache 后 cap=8 不再比 cap=1 慢（中位数 311.9 对 362.9 ms，
+  跨进程、区间重叠，不把差值当结论）。
+
+`cache_size_limit = 64` 在别的模型形状上够不够、talker / code2wav 各自 stage 的多桶
+行为、单桶捕获失败路径、bs=1 的图命中率，都**未验证**。
 
 ## 实测
 

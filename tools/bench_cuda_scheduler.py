@@ -80,6 +80,14 @@ def _encode(tokenizer: Any, text: str) -> list[int]:
 
 
 def _build_runner(args: argparse.Namespace) -> tuple[Any, str]:
+    import torch
+
+    # ModelRunner raises this only after the first RMS compile. The
+    # capture warmup has already spent the default 8 slots by then, so
+    # raise it here, before the model is built.
+    if args.max_capture_bs > 1:
+        limit = torch._dynamo.config.cache_size_limit
+        torch._dynamo.config.cache_size_limit = max(limit, 64)
     from nanovllm_omni.backend.torch_backend import TorchBackend
     from nanovllm_omni.engine.stage_runner import _ensure_dist
     from nanovllm_omni.models.minimind_omni.hf_config import register_minimind_config
@@ -307,6 +315,25 @@ def _print_env(args: argparse.Namespace, runner: Any, model_path: str, load_s: f
     print(flush=True)
 
 
+def _print_graph_stats(runner: Any) -> None:
+    stats = runner.model_runner.graph_stats
+    failed = sorted(runner.model_runner.capture_failed)
+    print(
+        "graph_hits "
+        f"bs1={stats.get('bs1', 0)} bs2={stats.get('bs2', 0)} "
+        f"bs4={stats.get('bs4', 0)} bs8={stats.get('bs8', 0)}",
+        flush=True,
+    )
+    print(
+        "fallback "
+        f"prefill={stats.get('prefill', 0)} "
+        f"window={stats.get('window', 0)} "
+        f"missing={stats.get('missing', 0)}",
+        flush=True,
+    )
+    print(f"capture_failed {failed}", flush=True)
+
+
 def _drop_runner(runner: Any) -> None:
     # Drop the graphs and the NCCL group so the next cap can capture.
     import gc
@@ -420,8 +447,126 @@ def _run_cap(args: argparse.Namespace) -> None:
     print(f"peak_allocated_mib {torch.cuda.max_memory_allocated() / 2**20:.1f}")
     print(f"peak_reserved_mib {torch.cuda.max_memory_reserved() / 2**20:.1f}")
     print(f"allocated_mib {torch.cuda.memory_allocated() / 2**20:.1f}")
+    _print_graph_stats(runner)
     print(flush=True)
     _drop_runner(runner)
+
+
+def _run_ab(args: argparse.Namespace) -> None:
+    """Alternate cap=1 (A) and cap=8 (B) in one process."""
+    import torch
+
+    from nanovllm_omni.backend.torch_backend import TorchBackend
+    from nanovllm_omni.models.minimind_omni.stage import _load_tokenizer
+
+    levels = [int(part) for part in args.concurrency.split(",") if part]
+    caps = (1, 8)
+    model_path = TorchBackend(dtype="float16").model_path(
+        os.path.expanduser(args.model), role="thinker"
+    )
+    ids_a = _encode(_load_tokenizer(model_path), PROMPT_A)
+    print(
+        f"ab_rounds {args.ab_rounds} caps {list(caps)} concurrency {levels}",
+        flush=True,
+    )
+    print(
+        f"prompt_a_len {len(ids_a)} max_tokens {args.max_tokens} "
+        f"runs {args.runs} warmup {args.warmup}",
+        flush=True,
+    )
+    series: dict[tuple[int, int], list[float]] = {
+        (level, cap): [] for level in levels for cap in caps
+    }
+    pooled: dict[tuple[int, int], list[float]] = {
+        (level, cap): [] for level in levels for cap in caps
+    }
+    timeline: dict[int, list[str]] = {level: [] for level in levels}
+    for round_index in range(args.ab_rounds):
+        for cap in caps:
+            args.max_capture_bs = cap
+            label = "A" if cap == 1 else "B"
+            print(f"ab_round {round_index} {label} cap {cap}", flush=True)
+            load_start = time.perf_counter()
+            runner, built_path = _build_runner(args)
+            load_s = time.perf_counter() - load_start
+            if round_index == 0 and cap == 1:
+                _print_env(args, runner, built_path, load_s)
+            graphs = sorted(getattr(runner.model_runner, "graphs", {}) or {})
+            print(
+                f"ab_ready load_s={load_s:.1f} graphs={graphs} "
+                f"enforce_eager={runner.model_runner.enforce_eager} "
+                f"dynamo_cache={torch._dynamo.config.cache_size_limit}",
+                flush=True,
+            )
+            for level in levels:
+                print(f"shape concurrent_{level}", flush=True)
+                try:
+                    result = _bench_concurrent(
+                        runner,
+                        ids_a,
+                        level,
+                        args.max_tokens,
+                        args.runs,
+                        args.warmup,
+                    )
+                except torch.OutOfMemoryError as exc:
+                    print(f"concurrent_{level} FAILED OutOfMemoryError: {exc}", flush=True)
+                    torch.cuda.empty_cache()
+                    continue
+                p50 = statistics.median(result["tok_s"])
+                series[(level, cap)].append(p50)
+                pooled[(level, cap)].extend(result["tok_s"])
+                timeline[level].append(f"{label}={p50:.2f}")
+                print(f"concurrent_{level} tok_s {_stats(result['tok_s'])}", flush=True)
+                print(
+                    f"concurrent_{level}_tok_s_runs {_runs(result['tok_s'])}",
+                    flush=True,
+                )
+            _print_graph_stats(runner)
+            _drop_runner(runner)
+            time.sleep(1)
+    for level in levels:
+        print(f"ab_timeline n={level} {' '.join(timeline[level])}", flush=True)
+        for cap in caps:
+            label = "A" if cap == 1 else "B"
+            values = pooled[(level, cap)]
+            p50s = series[(level, cap)]
+            if not values:
+                print(f"ab_summary n={level} {label} cap={cap} no_samples", flush=True)
+                continue
+            print(
+                f"ab_summary n={level} {label} cap={cap} {_stats(values)}",
+                flush=True,
+            )
+            print(
+                f"ab_p50_series n={level} {label} cap={cap} {_runs(p50s)}",
+                flush=True,
+            )
+            if len(p50s) >= 14:
+                first = statistics.median(p50s[:7])
+                last = statistics.median(p50s[-7:])
+                delta = (last - first) / first * 100
+                print(
+                    f"ab_drift n={level} {label} cap={cap} "
+                    f"first7_median={first:.2f} last7_median={last:.2f} "
+                    f"delta_pct={delta:.2f}",
+                    flush=True,
+                )
+        a_values = pooled[(level, 1)]
+        b_values = pooled[(level, 8)]
+        if not a_values or not b_values:
+            continue
+        a_p50 = statistics.median(a_values)
+        b_p50 = statistics.median(b_values)
+        below = (b_p50 - a_p50) / b_p50 * 100
+        overlap = min(a_values) <= max(b_values) and min(b_values) <= max(a_values)
+        print(
+            f"ab_gap n={level} A_p50={a_p50:.2f} B_p50={b_p50:.2f} "
+            f"A_below_B_pct={below:.2f} overlap={overlap} "
+            f"A=[{min(a_values):.2f},{max(a_values):.2f}] "
+            f"B=[{min(b_values):.2f},{max(b_values):.2f}]",
+            flush=True,
+        )
 
 
 def main() -> None:
@@ -441,6 +586,12 @@ def main() -> None:
         help="comma-separated capture caps, run in one process; default is --max-capture-bs",
     )
     parser.add_argument("--concurrency", default="1,2,4,8")
+    parser.add_argument(
+        "--ab-rounds",
+        type=int,
+        default=0,
+        help="alternate cap 1 and cap 8 this many times each",
+    )
     args = parser.parse_args()
     levels = [int(part) for part in args.concurrency.split(",") if part]
     if any(level < 1 for level in levels):
@@ -450,6 +601,11 @@ def main() -> None:
     )
     if any(cap < 1 for cap in caps):
         raise SystemExit(f"capture caps must be positive, got {caps}")
+    if args.ab_rounds < 0:
+        raise SystemExit(f"ab rounds must be >= 0, got {args.ab_rounds}")
+    if args.ab_rounds:
+        _run_ab(args)
+        return
     for index, cap in enumerate(caps):
         args.max_capture_bs = cap
         _run_cap(args)

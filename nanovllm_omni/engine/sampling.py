@@ -1,4 +1,8 @@
-"""Shared text-token logit filter: temperature, repetition penalty, then top-p."""
+"""Shared text-token logit filter: temperature, repetition penalty, then top-p.
+
+``filter_logits`` is the numpy oracle. The torch and MLX paths stay on device and
+match its stable descending order. See ``docs/dev/mlx-track.md`` Gotchas.
+"""
 
 from __future__ import annotations
 
@@ -52,6 +56,47 @@ def filter_logits(
     return scaled
 
 
+def _float32_scale(temperature: float, penalty: float) -> tuple[float, float]:
+    """The oracle's ``np.float32`` temperature scale and penalty."""
+    scale = float(np.float32(temperature) + np.float32(1e-9))
+    return scale, float(np.float32(penalty))
+
+
+def _torch_stable_descending(values: Any) -> Any:
+    """Index order of ``np.argsort(-values, kind='stable')``.
+
+    ``+0`` and ``-0`` share one key, matching negation. A descending bit key
+    plus the original index fits in a signed int64 only after scaling by the
+    row length, so the sort stays stable.
+    """
+    import torch
+
+    width = values.shape[0]
+    canonical = torch.where(
+        values == 0, torch.zeros((), dtype=values.dtype, device=values.device), values
+    )
+    bits = canonical.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    sign = (bits & 0x80000000) != 0
+    sortable = torch.where(sign, bits ^ 0xFFFFFFFF, bits ^ 0x80000000)
+    descending = sortable ^ 0xFFFFFFFF
+    index = torch.arange(width, device=values.device, dtype=torch.int64)
+    return torch.argsort(descending * width + index)
+
+
+def _mlx_stable_descending(values: Any) -> Any:
+    """Index order of ``np.argsort(-values, kind='stable')``."""
+    import mlx.core as mx
+
+    width = values.shape[0]
+    canonical = mx.where(values == 0, mx.zeros((), dtype=values.dtype), values)
+    bits = canonical.view(mx.int32).astype(mx.int64) & mx.array(0xFFFFFFFF, dtype=mx.int64)
+    sign = (bits & 0x80000000) != 0
+    sortable = mx.where(sign, bits ^ 0xFFFFFFFF, bits ^ 0x80000000)
+    descending = sortable ^ 0xFFFFFFFF
+    index = mx.arange(width, dtype=mx.int64)
+    return mx.argsort(descending * width + index)
+
+
 def filter_logits_torch(
     logits_row: Any,
     token_ids: list[int],
@@ -60,18 +105,31 @@ def filter_logits_torch(
     repetition_penalty: float,
     top_p: float,
 ) -> Any:
-    """Filter one torch logit row and return it on that row's device."""
+    """Filter one torch logit row on its device."""
     import torch
 
-    values = logits_row.detach().to(dtype=torch.float32).cpu().numpy()
-    filtered = filter_logits(
-        values,
-        token_ids,
-        temperature=temperature,
-        repetition_penalty=repetition_penalty,
-        top_p=top_p,
-    )
-    return torch.from_numpy(filtered).to(device=logits_row.device)
+    scale, penalty = _float32_scale(temperature, repetition_penalty)
+    values = logits_row.detach().to(dtype=torch.float32)
+    values = values / torch.tensor(scale, dtype=torch.float32, device=values.device)
+    if token_ids:
+        seen = torch.tensor(list(set(token_ids)), dtype=torch.int64, device=values.device)
+        values = values.clone()
+        values[seen] = values[seen] / torch.tensor(
+            penalty, dtype=torch.float32, device=values.device
+        )
+    if not top_p < 1.0:
+        return values
+    order = _torch_stable_descending(values)
+    ordered = values[order]
+    shifted = ordered - ordered.max()
+    exponent = torch.exp(shifted)
+    cumulative = torch.cumsum(exponent / exponent.sum(), dim=0)
+    limit = torch.tensor(float(np.float32(top_p)), dtype=torch.float32, device=values.device)
+    removed = torch.zeros(values.shape[0], dtype=torch.bool, device=values.device)
+    removed[1:] = cumulative[:-1] > limit
+    filtered = values.clone()
+    filtered[order[removed]] = -torch.inf
+    return filtered
 
 
 def filter_logits_mlx(
@@ -82,15 +140,23 @@ def filter_logits_mlx(
     repetition_penalty: float,
     top_p: float,
 ) -> Any:
-    """Filter one MLX logit row and return a float32 ``mx.array``."""
+    """Filter one MLX logit row without copying it to the host."""
     import mlx.core as mx
 
-    values = np.array(logits_row.astype(mx.float32))
-    filtered = filter_logits(
-        values,
-        token_ids,
-        temperature=temperature,
-        repetition_penalty=repetition_penalty,
-        top_p=top_p,
-    )
-    return mx.array(filtered)
+    scale, penalty = _float32_scale(temperature, repetition_penalty)
+    values = logits_row.astype(mx.float32) / mx.array(scale, dtype=mx.float32)
+    if token_ids:
+        # ``at[seen].divide`` is a different rounding than the oracle's ``/=``.
+        seen = mx.array(list(set(token_ids)), dtype=mx.int32)
+        values[seen] = values[seen] / mx.array(penalty, dtype=mx.float32)
+    if not top_p < 1.0:
+        return values
+    order = _mlx_stable_descending(values)
+    ordered = values[order]
+    shifted = ordered - mx.max(ordered)
+    exponent = mx.exp(shifted)
+    cumulative = mx.cumsum(exponent / mx.sum(exponent))
+    limit = mx.array(np.float32(top_p))
+    removed = mx.concatenate([mx.array([False]), cumulative[:-1] > limit])
+    kept = mx.where(removed, mx.array(-mx.inf, dtype=mx.float32), ordered)
+    return mx.put_along_axis(values, order, kept, axis=-1)

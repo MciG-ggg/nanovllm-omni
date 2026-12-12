@@ -197,6 +197,7 @@ mx.fast.scaled_dot_product_attention(q, k, v, *, scale, mask=...)
 - **SmolVLM 的 bs=1 也走 mlx-vlm `BatchKVCache`。** 单行 `KVCache.make_mask` 在 prefill 返回
   字符串 `"causal"`，`BatchKVCache` 返回显式左补齐 mask；两条路径的 logits 不逐位相同。
 - **文本 forward 只 realize `language_model`。** `realize_once` 整个 VLM 会把视觉塔拷进 Metal。ADR 0029。
+- **top-p 的降序必须稳定。** torch / MLX 的默认排序在相等 logit 上不保证原序，掩码会变。设备路径用位序乘长度再加原下标，对齐 `np.argsort(..., kind="stable")`。
 - **`mlx_lm.models.base` 在 0.32.2 里没有 `Model` 类。** 模型类在各
   `mlx_lm.models.<arch>` 模块里；缓存类在 `mlx_lm.models.cache`。
 - **没有 varlen。** `mx.fast.scaled_dot_product_attention` 不接受 `cu_seqlens`。

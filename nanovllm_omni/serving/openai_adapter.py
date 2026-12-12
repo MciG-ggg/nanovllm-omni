@@ -13,13 +13,13 @@ import logging
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from time import time
 from typing import Any
-from uuid import uuid4
 
 from nanovllm_omni import Omni, SamplingParams
 from nanovllm_omni.config.params import OmniPromptType
 from nanovllm_omni.config.registry import load_deploy_config
+
+from .batch_gate import DEFAULT_BATCH_WINDOW_MS, DEFAULT_MAX_BATCH, BatchGate
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "deploy" / "minimind_omni.yaml"
 
@@ -67,7 +67,7 @@ def _extract_prompt(messages: list[dict[str, Any]]) -> tuple[str, bytes | None]:
                 url = (block.get("image_url") or {}).get("url", "")
                 if not isinstance(url, str) or not url.startswith("data:") or ";base64," not in url:
                     raise ValueError(
-                        "image_url must be a base64 data URI " '(e.g. "data:image/png;base64,...")'
+                        'image_url must be a base64 data URI (e.g. "data:image/png;base64,...")'
                     )
                 if image is not None:
                     raise ValueError("only one image_url block is supported")
@@ -82,45 +82,6 @@ def _extract_text(messages: list[dict[str, Any]]) -> str:
     """Back-compat: text parts only, ignore image blocks."""
     text, _ = _extract_prompt(messages)
     return text
-
-
-def _chat_completion(payload: dict[str, Any], model: str, prompt_tokens: int) -> dict[str, Any]:
-    """Shape one aligned Omni output's ``to_dict()`` payload into an OpenAI response.
-
-    ``payload`` is ``OmniRequestOutput.to_dict()``: multimodal bytes (audio)
-    arrive already base64-encoded, so this function only builds the
-    ChatCompletion envelope around them.
-    """
-    audio_b64 = payload["multimodal_output"]["audio"]
-    audio_meta = payload["multimodal_output"].get("audio_metadata", {})
-    sample_rate = audio_meta.get("sample_rate", 24000)
-    audio_format = audio_meta.get("format", "wav")
-    return {
-        "id": f"chatcmpl-{uuid4().hex[:24]}",
-        "object": "chat.completion",
-        "created": int(time()),
-        "model": model,
-        "choices": [
-            {
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": None,
-                    "audio": {
-                        "data": audio_b64,
-                        "format": audio_format,
-                        "sample_rate": sample_rate,
-                    },
-                },
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": {
-            "prompt_tokens": int(prompt_tokens),
-            "completion_tokens": 0,
-            "total_tokens": int(prompt_tokens),
-        },
-    }
 
 
 def _build_state(config_path: Path, model_id: str, mimi_id: str, device: str | None):
@@ -147,8 +108,24 @@ def _build_state(config_path: Path, model_id: str, mimi_id: str, device: str | N
     )
 
 
-def serve(state, host: str, port: int) -> None:
+def serve(
+    state,
+    host: str,
+    port: int,
+    *,
+    batch_window_ms: float = DEFAULT_BATCH_WINDOW_MS,
+    max_batch: int = DEFAULT_MAX_BATCH,
+    log_path: Path | None = None,
+) -> None:
     engine, sampling = state
+    default_model = getattr(engine, "model", "")
+    gate = BatchGate(
+        engine,
+        sampling,
+        window_ms=batch_window_ms,
+        max_batch=max_batch,
+        log_path=log_path,
+    )
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:  # silence stderr access log
@@ -183,21 +160,28 @@ def serve(state, host: str, port: int) -> None:
                 if not isinstance(messages, list) or not messages:
                     raise ValueError("messages must be a non-empty array")
                 text, image = _extract_prompt(messages)
-                model = body.get("model", engine.model)
+                model = body.get("model", default_model)
                 prompt: OmniPromptType = text
                 if image is not None:
                     prompt = {"prompt": text, "image": image}
-                output = engine.generate([prompt], sampling_params=sampling)[0]
-                payload = output.to_dict()
-                self._json(200, _chat_completion(payload, model, len(text.split())))
+                payload = gate.submit(prompt, model, len(text.split()))
+                self._json(200, payload)
             except (ValueError, TypeError) as exc:
                 self._json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
             except Exception as exc:  # HTTP boundary must return a 500 response.
                 _logger.exception("OpenAI adapter request failed")
                 self._json(500, {"error": {"message": str(exc), "type": "server_error"}})
 
-    print(f"Omni adapter on http://{host}:{port}/v1/chat/completions", file=sys.stderr)
-    ThreadingHTTPServer((host, port), Handler).serve_forever()
+    print(
+        f"Omni adapter on http://{host}:{port}/v1/chat/completions "
+        f"batch_window_ms={batch_window_ms} max_batch={max_batch}",
+        file=sys.stderr,
+    )
+    try:
+        ThreadingHTTPServer((host, port), Handler).serve_forever()
+    finally:
+        gate.close()
+        gate.write_histogram()
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -208,9 +192,19 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--batch-window-ms", type=float, default=DEFAULT_BATCH_WINDOW_MS)
+    parser.add_argument("--max-batch", type=int, default=DEFAULT_MAX_BATCH)
+    parser.add_argument("--log-path", type=Path, default=None)
     args = parser.parse_args(argv)
     state = _build_state(args.config, args.model_id, args.mimi_model_id, args.device)
-    serve(state, args.host, args.port)
+    serve(
+        state,
+        args.host,
+        args.port,
+        batch_window_ms=args.batch_window_ms,
+        max_batch=args.max_batch,
+        log_path=args.log_path,
+    )
 
 
 if __name__ == "__main__":

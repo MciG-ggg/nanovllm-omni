@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import pytest
 
-from nanovllm_omni.serving.openai_adapter import _chat_completion, _extract_text
+from nanovllm_omni.serving.openai_adapter import _extract_text
+from nanovllm_omni.serving.openai_responses import chat_completion as _chat_completion
 
 
 def test_chat_completion_reads_base64_audio_from_payload() -> None:

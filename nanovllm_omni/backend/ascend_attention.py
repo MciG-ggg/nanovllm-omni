@@ -1,25 +1,171 @@
-"""Ascend attention: contiguous KV plus ``torch_npu`` fused attention.
+"""Ascend attention: contiguous per-sequence KV plus ``torch_npu`` fused attention.
 
-Mirrors the fork ``Attention`` interface (``__init__`` / ``forward`` /
-``k_cache`` / ``v_cache``) so ``ThinkerAttention`` can take this class
-through ``attention_cls``. The fork still assigns its paged KV tensors
-onto this module; this class ignores them and keeps its own contiguous
-per-sequence cache -- milestone 1 is one sequence, no prefix cache.
-
-``torch_npu`` is imported inside ``forward`` so importing this module on
-a machine without Ascend does not fail.
+Milestone 2 (2026-12-12): multi-sequence prefill and decode on a contiguous
+per-sequence cache. CPU runs use SDPA; ``npu_fusion_attention`` needs a real
+card and is still unverified. Prefix cache and chunked prefill stay
+unsupported and raise explicitly.
 """
 
 from __future__ import annotations
+
+from collections import OrderedDict
 
 import torch
 from nanovllm.utils.context import get_context
 from torch import nn
 from torch.nn import functional
 
+_CAPACITY = {"max_num_seqs": 1, "max_model_len": 4096, "block_size": 256}
+_CONFIGURED: tuple[int, int, int] | None = None
+
+
+def configure(*, max_num_seqs: int, max_model_len: int, block_size: int) -> None:
+    """Set the cache budget for attention modules created afterwards.
+
+    The capacity is process-global: all Ascend attention layers in one model
+    must agree. A second configure with different values raises instead of
+    silently changing the meaning of an already-built layer.
+    """
+    global _CONFIGURED
+    if max_num_seqs < 1 or max_model_len < 1 or block_size < 1:
+        raise ValueError(
+            f"bad Ascend capacity: max_num_seqs={max_num_seqs} "
+            f"max_model_len={max_model_len} block_size={block_size}"
+        )
+    requested = (int(max_num_seqs), int(max_model_len), int(block_size))
+    if _CONFIGURED is not None and requested != _CONFIGURED:
+        raise RuntimeError(
+            "Ascend capacity is process-global; call reset_configuration() before "
+            f"changing it (configured {_CONFIGURED}, requested {requested})"
+        )
+    _CONFIGURED = requested
+    _CAPACITY.update(
+        max_num_seqs=requested[0],
+        max_model_len=requested[1],
+        block_size=requested[2],
+    )
+
+
+def reset_configuration() -> None:
+    """Restore the defaults; tests use this between cases."""
+    global _CONFIGURED
+    _CONFIGURED = None
+    _CAPACITY.update(max_num_seqs=1, max_model_len=4096, block_size=256)
+
+
+def _diffs(cu: torch.Tensor) -> list[int]:
+    values = [int(value) for value in cu.tolist()]
+    if len(values) < 2:
+        return []
+    return [values[i + 1] - values[i] for i in range(len(values) - 1)]
+
+
+def _repeat_kv(
+    k: torch.Tensor, v: torch.Tensor, num_heads: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    repeat = num_heads // k.shape[1]
+    if repeat == 1:
+        return k, v
+    return k.repeat_interleave(repeat, dim=1), v.repeat_interleave(repeat, dim=1)
+
+
+def _sdpa_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_lens: list[int],
+    kv_lens: list[int],
+    num_heads: int,
+    scale: float,
+) -> torch.Tensor:
+    """Causal SDPA per segment; segments never attend to each other."""
+    outputs = []
+    q_offset = 0
+    kv_offset = 0
+    for q_len, kv_len in zip(q_lens, kv_lens, strict=True):
+        q_seg = q[q_offset : q_offset + q_len].transpose(0, 1).unsqueeze(0)
+        k_seg = k[kv_offset : kv_offset + kv_len].transpose(0, 1).unsqueeze(0)
+        v_seg = v[kv_offset : kv_offset + kv_len].transpose(0, 1).unsqueeze(0)
+        k_seg, v_seg = _repeat_kv(k_seg, v_seg, num_heads)
+        out = functional.scaled_dot_product_attention(
+            q_seg, k_seg, v_seg, is_causal=True, scale=scale
+        )
+        outputs.append(out.squeeze(0).transpose(0, 1))
+        q_offset += q_len
+        kv_offset += kv_len
+    if not outputs:
+        return q.new_zeros((0, num_heads, q.shape[-1]))
+    return torch.cat(outputs, dim=0)
+
+
+def _sdpa_decode(
+    q: torch.Tensor,
+    entries: list[tuple[torch.Tensor, torch.Tensor]],
+    lengths: list[int],
+    num_heads: int,
+    scale: float,
+) -> torch.Tensor:
+    """One query per sequence; it sees the whole cached prefix (not causal)."""
+    outputs = []
+    for row, ((k_cache, v_cache), length) in enumerate(zip(entries, lengths, strict=True)):
+        q_row = q[row : row + 1].transpose(0, 1).unsqueeze(0)
+        k_row = k_cache[:length].transpose(0, 1).unsqueeze(0)
+        v_row = v_cache[:length].transpose(0, 1).unsqueeze(0)
+        k_row, v_row = _repeat_kv(k_row, v_row, num_heads)
+        out = functional.scaled_dot_product_attention(
+            q_row, k_row, v_row, is_causal=False, scale=scale
+        )
+        outputs.append(out.squeeze(0).transpose(0, 1))
+    if not outputs:
+        return q.new_zeros((0, num_heads, q.shape[-1]))
+    return torch.cat(outputs, dim=0)
+
+
+def _use_npu(q: torch.Tensor) -> bool:
+    if q.device.type != "npu":
+        return False
+    try:
+        import torch_npu  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _npu_fusion_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    num_heads: int,
+    scale: float,
+    q_lens: list[int],
+    kv_lens: list[int],
+    causal: bool,
+) -> torch.Tensor:
+    """TND varlen fused attention; q, k, v are packed ``[T, H, D]``.
+
+    ``sparse_mode=3`` assumes every segment has ``q_len == kv_len`` (a full
+    prefill). Chunked prefill has unequal lengths and needs a different mask
+    and parameter set; do not reuse this call unchanged.
+    """
+    import torch_npu
+
+    output = torch_npu.npu_fusion_attention(
+        q,
+        k,
+        v,
+        num_heads,
+        "TND",
+        scale=scale,
+        keep_prob=1.0,
+        actual_seq_qlen=q_lens,
+        actual_seq_kvlen=kv_lens,
+        sparse_mode=3 if causal else 0,
+    )
+    return output[0]
+
 
 class AscendAttention(nn.Module):
-    """Contiguous-KV attention for the Ascend track, one sequence at a time."""
+    """Contiguous per-sequence KV for the Ascend track."""
 
     def __init__(
         self,
@@ -34,85 +180,148 @@ class AscendAttention(nn.Module):
         self.scale = scale
         self.num_kv_heads = num_kv_heads
         self.k_cache = self.v_cache = torch.tensor([])
+        self._max_num_seqs = int(_CAPACITY["max_num_seqs"])
+        self._max_model_len = int(_CAPACITY["max_model_len"])
+        self._block_size = int(_CAPACITY["block_size"])
+        self._slot_caches: OrderedDict[int, tuple[torch.Tensor, torch.Tensor]] = OrderedDict()
+        self._packed_k: torch.Tensor | None = None
+        self._packed_v: torch.Tensor | None = None
+
+    def _cache_for(self, key: int, q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        # One contiguous cache per sequence, keyed by its first block id.
+        # The scheduler's block table remains the authority; the LRU bound
+        # is max_num_seqs, so an active sequence is never evicted.
+        entry = self._slot_caches.get(key)
+        if entry is not None:
+            self._slot_caches.move_to_end(key)
+            return entry
+        if len(self._slot_caches) >= self._max_num_seqs:
+            self._slot_caches.popitem(last=False)
+        k_cache = torch.zeros(
+            (self._max_model_len, self.num_kv_heads, self.head_dim),
+            dtype=q.dtype,
+            device=q.device,
+        )
+        v_cache = torch.zeros_like(k_cache)
+        entry = (k_cache, v_cache)
+        self._slot_caches[key] = entry
+        return entry
+
+    def _packed_for(self, q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        capacity = self._max_num_seqs * self._max_model_len
+        shape = (capacity, self.num_kv_heads, self.head_dim)
+        if (
+            self._packed_k is None
+            or self._packed_k.shape != shape
+            or self._packed_k.dtype != q.dtype
+            or self._packed_k.device != q.device
+        ):
+            self._packed_k = torch.empty(shape, dtype=q.dtype, device=q.device)
+            self._packed_v = torch.empty(shape, dtype=q.dtype, device=q.device)
+        return self._packed_k, self._packed_v
+
+    def _prefill(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, context) -> torch.Tensor:
+        if context.block_tables is not None:
+            raise NotImplementedError("prefix cache / chunked prefill is not wired on Ascend yet")
+        cu_q = context.cu_seqlens_q
+        cu_k = context.cu_seqlens_k
+        if cu_q is None or cu_k is None:
+            raise ValueError("AscendAttention prefill needs cu_seqlens_q/k")
+        q_lens = _diffs(cu_q)
+        kv_lens = _diffs(cu_k)
+        if q_lens != kv_lens:
+            raise NotImplementedError("chunked prefill is not wired on Ascend")
+
+        # Warmup has no block table, so slot_mapping is empty. Recapture
+        # clears k_cache/v_cache and must not overwrite live sequence slots.
+        slots = context.slot_mapping
+        stateless = (
+            slots is None
+            or slots.numel() == 0
+            or (self.k_cache.numel() == 0 and bool(self._slot_caches))
+        )
+        if not stateless:
+            offset = 0
+            for length in q_lens:
+                slot = int(slots[offset].item())
+                if slot % self._block_size != 0:
+                    raise NotImplementedError("chunked prefill is not wired on Ascend")
+                key = slot // self._block_size
+                k_cache, v_cache = self._cache_for(key, q)
+                if length > self._max_model_len:
+                    raise ValueError(
+                        f"sequence length {length} exceeds max_model_len {self._max_model_len}"
+                    )
+                k_cache[:length].copy_(k[offset : offset + length])
+                v_cache[:length].copy_(v[offset : offset + length])
+                offset += length
+            last_key = next(reversed(self._slot_caches))
+            self.k_cache, self.v_cache = self._slot_caches[last_key]
+
+        if _use_npu(q):
+            return _npu_fusion_attention(
+                q, k, v, self.num_heads, self.scale, q_lens, kv_lens, causal=True
+            )
+        return _sdpa_prefill(q, k, v, q_lens, kv_lens, self.num_heads, self.scale)
+
+    def _decode(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, context) -> torch.Tensor:
+        if self.k_cache.numel() == 0 and bool(self._slot_caches):
+            raise RuntimeError("stateless decode is not supported")
+        block_tables = context.block_tables
+        context_lens = context.context_lens
+        if block_tables is None or context_lens is None:
+            raise ValueError("AscendAttention decode needs block_tables and context_lens")
+        lengths = [int(value) for value in context_lens.tolist()]
+        if len(lengths) != q.shape[0]:
+            raise ValueError(f"context_lens {len(lengths)} != batch {q.shape[0]}")
+
+        entries = []
+        for row, length in enumerate(lengths):
+            # Known blocking debt: this is one device->host sync per decode
+            # step, per layer, per row (8 layers x 8 seqs = 64 per step on the
+            # default config). It must move to a host-side slot id computed in
+            # prepare_decode before real-card timing; correctness is unaffected.
+            key = int(block_tables[row, 0].item())
+            entry = self._slot_caches.get(key)
+            if entry is None:
+                raise RuntimeError(f"decode for block {key} without a prefill")
+            self._slot_caches.move_to_end(key)
+            k_cache, v_cache = entry
+            if length > self._max_model_len:
+                raise ValueError(
+                    f"sequence length {length} exceeds max_model_len {self._max_model_len}"
+                )
+            k_cache[length - 1].copy_(k[row])
+            v_cache[length - 1].copy_(v[row])
+            entries.append(entry)
+        if entries:
+            self.k_cache, self.v_cache = entries[0]
+
+        if _use_npu(q):
+            total = sum(lengths)
+            packed_k, packed_v = self._packed_for(q)
+            offset = 0
+            for (k_cache, v_cache), length in zip(entries, lengths, strict=True):
+                packed_k[offset : offset + length].copy_(k_cache[:length])
+                packed_v[offset : offset + length].copy_(v_cache[:length])
+                offset += length
+            return _npu_fusion_attention(
+                q,
+                packed_k[:total],
+                packed_v[:total],
+                self.num_heads,
+                self.scale,
+                [1] * len(lengths),
+                lengths,
+                causal=False,
+            )
+        return _sdpa_decode(q, entries, lengths, self.num_heads, self.scale)
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         context = get_context()
         if context.is_prefill:
-            if context.block_tables is not None:
-                raise NotImplementedError(
-                    "prefix cache / chunked prefill is not wired on Ascend yet"
-                )
-            if context.cu_seqlens_q is None or context.cu_seqlens_q.numel() > 2:
-                raise NotImplementedError("AscendAttention is single-sequence until milestone 2")
-            # Fresh prefill: the chunk is the whole sequence.
-            self.k_cache, self.v_cache = k, v
-            causal = True
-        else:
-            if context.context_lens is None or context.context_lens.numel() > 1:
-                raise NotImplementedError("AscendAttention is single-sequence until milestone 2")
-            if self.k_cache.numel() == 0:
-                raise RuntimeError("decode step ran before any prefill")
-            # Simplest correct append. A preallocated buffer is the first
-            # thing to replace once the card is available.
-            self.k_cache = torch.cat([self.k_cache, k], dim=0)
-            self.v_cache = torch.cat([self.v_cache, v], dim=0)
-            # The single query is the last position, so every cached key is
-            # visible; a causal mask here would align top-left and hide them.
-            causal = False
-
-        try:
-            import torch_npu  # noqa: F401
-        except ImportError:
-            return _sdpa(q, self.k_cache, self.v_cache, self.num_heads, self.scale, causal)
-        return _npu_fusion_attention(
-            q, self.k_cache, self.v_cache, self.num_heads, self.scale, causal
-        )
+            return self._prefill(q, k, v, context)
+        return self._decode(q, k, v, context)
 
 
-def _npu_fusion_attention(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    num_heads: int,
-    scale: float,
-    causal: bool,
-) -> torch.Tensor:
-    """TND varlen fused attention; q, k, v are ``[T, H, D]`` / ``[T, H_kv, D]``."""
-    import torch_npu
-
-    output = torch_npu.npu_fusion_attention(
-        q,
-        k,
-        v,
-        num_heads,
-        "TND",
-        scale=scale,
-        keep_prob=1.0,
-        actual_seq_qlen=[q.shape[0]],
-        actual_seq_kvlen=[k.shape[0]],
-        sparse_mode=3 if causal else 0,
-    )
-    return output[0]
-
-
-def _sdpa(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    num_heads: int,
-    scale: float,
-    causal: bool,
-) -> torch.Tensor:
-    """SDPA fallback for prefill (causal) and decode (full attention)."""
-    q4 = q.transpose(0, 1).unsqueeze(0)
-    k4 = k.transpose(0, 1).unsqueeze(0)
-    v4 = v.transpose(0, 1).unsqueeze(0)
-    repeat = num_heads // k.shape[1]
-    if repeat != 1:
-        k4 = k4.repeat_interleave(repeat, dim=1)
-        v4 = v4.repeat_interleave(repeat, dim=1)
-    out = functional.scaled_dot_product_attention(q4, k4, v4, is_causal=causal, scale=scale)
-    return out.squeeze(0).transpose(0, 1)
-
-
-__all__ = ["AscendAttention"]
+__all__ = ["AscendAttention", "configure", "reset_configuration"]

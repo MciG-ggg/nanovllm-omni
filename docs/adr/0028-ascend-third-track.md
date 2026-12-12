@@ -91,17 +91,20 @@ ADR 0014 把轨道数定在两条：3050（CUDA）与 Mac（MLX）。两条都�
 
 ADR 0028 的两段式里程碑，代码只落了第一段（bs=1）。
 
-- **`capabilities.varlen` 原先声明 `True` 是假契约**：`ascend_attention.py:45-46`（多序列 prefill）与 `:51-52`（多序列 decode）都直接 `NotImplementedError`。2026-12-12 改成 `varlen=False`，等里程碑 2 落地再翻回。
+- **`capabilities.varlen` 原先声明 `True` 是假契约**：旧实现的多序列 prefill/decode 都直接 `NotImplementedError`。2026-12-12 先改成 `varlen=False`；同日里程碑 2 代码落地（多序列 prefill/decode、预分配 per-sequence cache、CPU SDPA 对照测试 `tests/test_ascend_multiseq.py` 8 passed），但真卡未验证，`varlen` 仍保持 `False`。
 - **前缀缓存不支持，CUDA 轨支持，能力不对等**：`ascend_attention.py:41-43` 对 `block_tables` 直接 `NotImplementedError("prefix cache / chunked prefill is not wired on Ascend yet")`。CUDA 轨 2026-12-12 实测同 session 内 `can_allocate=2`、cached 512/768 token（`docs/perf/cuda-pareto-2026-12-12.md`）。Ascend 这条路上这条能力是 0，不能把 CUDA 的前缀缓存结论搬过来。
 - **paged KV 双份显存**：`model_runner.py:234-244` 仍按 `num_blocks` 分配 paged KV，`AscendAttention:36` 完全不用，自己维护连续缓存。ADR 原文已列为「未验证」；上卡确认可接受或改为跳过。
 - **`import triton` 不是当前 Ascend 路径的硬阻塞**：2026-12-12 在 Mac 上用 `sys.modules['triton']=None` 模拟缺失，`nanovllm_omni.backend`、`engine.stage_runner`、`models.minimind_omni.stage`、`backend.ascend_attention`、`bench.env` 全部 import 成功；断点只在 `nanovllm.layers.attention` 和 `nanovllm.models.qwen3`。当前 Ascend 注入 `attention_cls=AscendAttention`，不走 fork attention，也不 import qwen3。风险是条件性的：将来若有代码 import qwen3 或退回 fork Attention，才会炸。
-- **里程碑 2 还差**：多序列 prefill 的 `actual_seq_qlen` 按 `cu_seqlens_q` 差分、多序列 decode 按 `context_lens` 分段、连续 KV 从 `torch.cat` 换成预分配 buffer、`block_tables` 行为、paged KV 双份显存、stage 层多序列打通。
+- **里程碑 2 已落地（CPU 验证）**：`ascend_attention.py` 的多序列 prefill 按 `cu_seqlens_q/k` 差分填 `actual_seq_qlen/kvlen`；多序列 decode 按 `context_lens` 分段，连续 KV 改为预分配 per-sequence cache（LRU，上限 `max_num_seqs`）；packed K/V 复用一个预分配 buffer；单序列/多序列、因果性、buffer 复用、`block_size in (1, 4)` 的 keying 一致性、单序列回归都在 `tests/test_ascend_multiseq.py` 用 SDPA 对照通过。真卡行为（`npu_fusion_attention` 的 varlen/GQA/sparse_mode）仍未验证；prefix cache 仍不支持；paged KV 双份显存仍待处理；stage 层多序列打通未在真机跑过。
+- **里程碑 2 已知性能阻塞（真机实验前必须修）**：`_decode` 里 `key = int(block_tables[row, 0].item())` 是每个 decode 步、每层、每行一次 device→host 同步。默认 8 层 × 8 序列 = 每步 64 次同步，在 NPU 上会把 TPOT 打穿。正确性不受影响。修法：在 `prepare_decode` 时由 host 侧算出 slot key，通过 `Context` 传入 attention，不再读设备张量。
+- **`configure()` 是进程级全局**：所有 Ascend attention 层共享一份 `(max_num_seqs, max_model_len, block_size)`。同一进程第二次用不同值调 `configure()` 会抛 `RuntimeError`，测试须先 `reset_configuration()`。当前只有一个 thinker；阶段 3 之后若 talker 也走 Ascend，需要按 runner 或按 stage 隔离，不能再共用全局。
+- **`sparse_mode=3` 的前置条件**：TND fused attention 用 `sparse_mode=3` 只在每段 `q_len == kv_len`（完整 prefill）时成立。里程碑 3 若接 chunked prefill（`q_len != kv_len`），这条不再正确，必须换 mask/参数并重新验证。
 
 ## 未验证
 
 每条前面标类别：已部分落地 / 已确认未修 / 已确认（非阻塞当前路径）/ 未验证。
 
-- **已部分落地**：`torch_npu.npu_fusion_attention` 在 910B 上的 varlen 参数与 decode 单 query 行为；GQA 头数是否原生支持（否则要 `repeat_interleave`）；`sparse_mode=3` 在 TND prefill 的因果语义是否与 fork 的 SDPA 一致。`ascend_attention.py:91-93` 已经写了 `actual_seq_qlen/kvlen` 与 `sparse_mode`，但当前恒喂单段；真卡行为未验证。
+- **已落地（CPU 验证）**：`npu_fusion_attention` 的 varlen 参数已按 `cu_seqlens_q/k` 差分填，多序列 prefill/decode 的 SDPA 对照见 `tests/test_ascend_multiseq.py`（8 passed）。**未验证**：910B 上同一组参数的实际行为、decode 单 query、GQA 头数是否原生支持（否则要 `repeat_interleave`）、`sparse_mode=3` 在 TND prefill 的因果语义是否与 fork 的 SDPA 一致。
 - **已确认未修**：fork 的 `allocate_paged_kv_cache` 仍会给 `AscendAttention` 赋 paged 张量；本类忽略并自建连续缓存，但显存被占了一份，上卡确认可接受或改为跳过。
 - **未验证**：CANN / `torch_npu` 的具体可用版本与镜像。
 - **未验证**：`torch.npu.Event` / `synchronize` / `max_memory_allocated` 是否与 CUDA API 一一对应。
@@ -109,3 +112,15 @@ ADR 0028 的两段式里程碑，代码只落了第一段（bs=1）。
 - **已确认（非阻塞当前路径）**：`import triton` 不是当前 Ascend 路径的阻塞。2026-12-12 在 Mac 上用 `sys.modules['triton']=None` 模拟缺失实测，`nanovllm_omni.backend` / `engine.stage_runner` / `models.minimind_omni.stage` / `backend.ascend_attention` / `bench.env` 全部 import 成功；断点只在 `nanovllm.layers.attention` 与 `nanovllm.models.qwen3`，当前接线两条都不走。
 - **未验证**：NPU 环境里 triton-ascend 是否可用（探针第 C13 项），未在真卡上跑。
 - **未验证**：NPU 轨是否需要 token 级判据；MLX 的三档判据是否适用。
+
+## 回归记录口径
+
+写进文档的全量回归数字必须带环境说明，否则不同环境的 skip 数会被误读成回归。
+
+- **离线与否会改 skip 数**：`tests/test_generate_signature.py` 的 `Omni("minimind_o")` 会走
+  `transformers.from_pretrained` 联网拉 config。联网可用时该用例如常执行，skip 为 20；
+  加 `HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1` 后它变成 skip，skip 为 27。
+- **2026-12-12 里程碑 2 的基线对比（均在离线环境）**：`897ba3d` 为
+  `10 failed, 336 passed, 27 skipped`；改动后为 `10 failed, 344 passed, 27 skipped`，
+  失败集合逐条相同，+8 全部来自新测试。
+- 报告格式统一写 `passed / failed / skipped`，并注明是否离线、是否 `--tb=no`。

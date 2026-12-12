@@ -33,11 +33,11 @@ class AscendBackend:
 
     @property
     def capabilities(self) -> BackendCapabilities:
-        # Milestone 1 is single-sequence: AscendAttention raises on multi-row
-        # prefill/decode and on block_tables. Until milestone 2 lands, varlen
-        # must stay False so no caller tries to batch. Prefix cache is not
-        # wired on Ascend either (the CUDA track hits it inside one session).
-        # Graph capture is not planned.
+        # Milestone 2 code landed on 2026-12-12: multi-sequence prefill/decode
+        # and a preallocated per-sequence cache, validated on CPU through the
+        # SDPA fallback. varlen stays False until a real-card run validates the
+        # NPU path. Prefix cache is still not wired on Ascend (the CUDA track
+        # hits it inside one session). Graph capture is not planned.
         return BackendCapabilities(varlen=False, graph=False, max_batch=None)
 
     def make_config(self, model_path: str, **kwargs: Any) -> Any:
@@ -59,10 +59,17 @@ class AscendBackend:
         import torch_npu  # noqa: F401
 
         from ..engine.stage_runner import StageRunner
-        from .ascend_attention import AscendAttention
+        from .ascend_attention import AscendAttention, configure
 
         # CUDA graph capture is CUDA-only; the stage defaults it on.
         config.enforce_eager = True
+        # AscendAttention keeps per-sequence contiguous caches; give it the
+        # same budget the runner derives num_blocks from.
+        configure(
+            max_num_seqs=config.max_num_seqs,
+            max_model_len=config.max_model_len,
+            block_size=config.kvcache_block_size,
+        )
         bound = functools.partial(model_class, attention_cls=AscendAttention)
         return StageRunner(model_class=bound, config=config, device=self.device)
 

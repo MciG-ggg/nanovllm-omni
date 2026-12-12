@@ -196,6 +196,7 @@ mx.fast.scaled_dot_product_attention(q, k, v, *, scale, mask=...)
   `make_mask` 屏蔽。换成普通 `KVCache` 会让每条序列的位置都从补齐后的长度起算。
 - **SmolVLM 的 bs=1 也走 mlx-vlm `BatchKVCache`。** 单行 `KVCache.make_mask` 在 prefill 返回
   字符串 `"causal"`，`BatchKVCache` 返回显式左补齐 mask；两条路径的 logits 不逐位相同。
+- **文本 forward 只 realize `language_model`。** `realize_once` 整个 VLM 会把视觉塔拷进 Metal。ADR 0029。
 - **`mlx_lm.models.base` 在 0.32.2 里没有 `Model` 类。** 模型类在各
   `mlx_lm.models.<arch>` 模块里；缓存类在 `mlx_lm.models.cache`。
 - **没有 varlen。** `mx.fast.scaled_dot_product_attention` 不接受 `cu_seqlens`。
@@ -227,9 +228,11 @@ decode 是同一条 greedy token 再跑 32 步（`prepare_decode` + `forward` + 
 
 | bs | TTFT p50 | decode p50 | tok/s |
 |---:|---:|---:|---:|
-| 1 | 19.891 ms | 440.511 ms | 72.64 |
-| 2 | 21.327 ms | 658.311 ms | 97.22 |
-| 4 | 26.755 ms | 673.084 ms | 190.17 |
+| 1 | 22.056 ms | 487.646 ms | 65.62 |
+| 2 | 23.322 ms | 676.515 ms | 94.60 |
+| 4 | 27.198 ms | 677.028 ms | 189.06 |
+
+命令：`.venv/bin/python -m nanovllm_omni.bench.mlx_batch smolvlm`。
 
 greedy argmax 与单行一致（同一句重复，以及长度 11/9/12 的参差批）。
 logits 不逐位：bs=2 的 prefill 是 0，decode max\|diff\|=0.0234375；

@@ -81,7 +81,8 @@ class MlxVlmStageRunner(MlxRunnerBase):
         """Run one dense step; returns the last-position logits ``[B, vocab]``."""
         from ...serving.weights import realize_once
 
-        realize_once(self._model)
+        # ``Model.parameters()`` includes the vision tower, which this step does not read (ADR 0029).
+        realize_once(self._model.language_model)
         if is_prefill:
             num_rows = int(input_ids.shape[0])
             if num_rows != len(self._left_padding):

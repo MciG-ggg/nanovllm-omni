@@ -67,7 +67,8 @@ ADR 0018 定了三步，顺序是「权重 mmap → 量化 → KV cache SSD」�
 - [x] **OF-1 权重 mmap + 按需分页**
   `nanovllm_omni/serving/weights.py` 用 `lazy=True` / `mx.load` 加载。
   `realize_once` 在第一次 forward 把读到的参数拷进 Metal。`engine/` 没改。
-  没被读到的参数（SmolVLM 文本 forward 的视觉塔）留在映射里。
+  文本步只 `realize_once(language_model)`。`realize_once` 整个 Model 会把视觉塔实现掉
+  （文本 prefill 后 active 979.6 MiB，全量参数 967.9 MiB）。改完之后 active 792.0 MiB。
   整网都读的 thinker：加载后 RSS 少约一个文件，第一次 prefill 更慢，之后 RSS 与 eager 持平。
   fork 的 `load_model` 仍 `copy_`。数字：ADR 0029。
 

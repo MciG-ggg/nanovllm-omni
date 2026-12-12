@@ -14,7 +14,9 @@ ADR 0018 的第一步是别把整个权重复制进 RAM。`mlx_lm` / `mlx-vlm` �
 
 加载放在 `nanovllm_omni/serving/weights.py`。`load_mlx_lm` / `load_mlx_vlm` 传
 `lazy=True`，`load_mapped_weights` 只做 `mx.load`。`realize_once` 在第一次
-`forward` 里把参数拷进 Metal。`engine/` 不动。fork 的 `load_model` 仍是
+`forward` 里把**传给它的那个模块**的参数拷进 Metal。VLM 文本步传
+`language_model`，不传整个 `Model`（`Model.parameters()` 含视觉塔）。
+标记写在模块的 `_params_realized` 上，不用 `id`。`engine/` 不动。fork 的 `load_model` 仍是
 `param.data.copy_`，那条路径从 `engine/` 的 `ModelRunner` 进来，这次不改。
 
 ## 实测（2026-12-12）
@@ -43,23 +45,38 @@ decode 的 320 与 356 不分开归因：runner 多一个 bridge wrapper，5 次
 
 ### SmolVLM，`~/models/smolvlm-500m-instruct`，文件 968.0 MiB
 
-两边都是 `mlx_vlm.utils.load`，只差 `lazy`。文本 4 token，不跑视觉塔。
+下面这张表是 `mlx_vlm.utils.load`，直接调 `language_model`，**不经过 runner**。
+文本 4 token，不跑视觉塔。
 
 | | 加载后 RSS | 加载后 active | 第一次 prefill | 第二次 prefill | 文本 prefill 后 RSS | 文本 prefill 后 active |
 |---|---:|---:|---:|---:|---:|---:|
 | eager | 1531696 KiB | 1016014216 | 139.5 ms | 21.7 ms | 1539232 KiB | 1016014232 |
 | lazy | 538384 KiB | 1032 | 75.0 ms | 21.7 ms | 1349744 KiB | 819571864 |
 
-加载后 RSS 少 969.6 MiB。文本 forward 不读视觉塔，所以那部分一直不进 Metal
-（active 少约 187 MiB）。第二次 prefill 两边都是 21.7 ms。
+加载后 RSS 少 969.6 MiB。这条路径的文本 forward 不读视觉塔，active 少约 187 MiB。
+第二次 prefill 两边都是 21.7 ms。
 32 步 decode 的 tok/s 不能用：eager 77.69，紧接着 lazy 70.93，再单独复跑 eager 掉到 59.91。
 M2 Air 没有风扇，这是热降频，不是这次改动的吞吐差。
 同一条文本 prefill 的 argmax 都是 49189，`logit[0] = -8.6875`。
 
+`MlxVlmStageRunner.forward` 曾经 `realize_once(self._model)`。文本 4 token prefill 之后
+`mx.get_active_memory()` 是 979.6 MiB，全量参数是 967.9 MiB。视觉塔被一起实现了。
+那 187 MiB 不能当成 serving 路径的结论。
+
+文本步改为 `realize_once(self._model.language_model)` 之后，同一条入口：
+
+```bash
+.venv/bin/python -m nanovllm_omni.bench.mlx_batch vlm-mem
+```
+
+`after_forward_active_mib 792.0`，`param_mib 967.9`。差 175.9 MiB，视觉塔留在映射里。
+logits 与 `lazy=False` 再 `set_dtype(float16)` 的 `language_model` 逐位相同
+（`tests/test_weight_mmap.py`）。
+
 ## 后果
 
 - 没被 forward 读到的参数留在文件映射里。读到的参数在第一次 forward 拷进 Metal，之后常驻。
-- 整网都会读到的模型，TTFT 变差，稳态 RSS 不降。只读一部分的模型，没读到的那部分不占 allocator。
+- 整网都会读到的模型，TTFT 变差，稳态 RSS 不降。VLM 文本步只读 `language_model`，视觉塔不占 allocator。
 - torch / fork 那条 `copy_` 还在。这条的 RSS 未测。
 
 ## 边界

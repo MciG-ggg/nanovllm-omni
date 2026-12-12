@@ -232,10 +232,12 @@ TTFT 是 `prepare_prefill` + `forward` + `mx.eval`。
 
 | bs | TTFT p50 | decode 32 p50 | tok/s |
 |---:|---:|---:|---:|
-| 1 | 4.643 ms | 105.602 ms | 303.03 |
-| 2 | 4.678 ms | 143.169 ms | 447.02 |
-| 4 | 5.289 ms | 148.434 ms | 862.34 |
-| 8 | 4.850 ms | 152.089 ms | 1683.23 |
+| 1 | 3.654 ms | 89.334 ms | 358.21 |
+| 2 | 3.630 ms | 126.181 ms | 507.21 |
+| 4 | 3.794 ms | 129.264 ms | 990.22 |
+| 8 | 4.057 ms | 132.870 ms | 1926.70 |
 
-TTFT 几乎不随 bs 变，因为 prompt 只有 2 token。decode wall 从 106 ms 到 152 ms（1.44×），
+命令：`.venv/bin/python -m nanovllm_omni.bench.mlx_batch thinker`。
+
+TTFT 几乎不随 bs 变，因为 prompt 只有 2 token。decode wall 从 89.334 ms 到 132.870 ms（1.49×），
 token 数是 8×。在这个 thinker 上，bs=8 不是净亏。不能拿这张表去减 CUDA 的整段数字。

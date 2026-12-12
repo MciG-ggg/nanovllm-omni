@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-_realized: set[int] = set()
-
 
 def load_mlx_lm(path: str) -> tuple[Any, Any]:
     """An ``mlx_lm`` model whose parameters are still the file mapping."""
@@ -29,14 +27,14 @@ def load_mapped_weights(path: str) -> dict[str, Any]:
 
 
 def realize_once(model: Any) -> None:
-    """Copy mapped parameters into Metal on the first call for this model."""
-    if id(model) in _realized:
+    """Copy this module's parameters into Metal on the first call."""
+    # ``id`` is reused after collection, and a process-global set never shrinks.
+    if getattr(model, "_params_realized", False):
         return
-    # ``tests/test_mlx_backend.py`` stubs the model. A real module has this.
     parameters = getattr(model, "parameters", None)
     if parameters is None:
         return
     import mlx.core as mx
 
     mx.eval(parameters())
-    _realized.add(id(model))
+    model._params_realized = True

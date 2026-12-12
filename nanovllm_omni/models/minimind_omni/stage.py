@@ -35,10 +35,11 @@ nano-vllm is installed as an editable package via ``uv``
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from nanovllm_omni.backend import get_backend
-from nanovllm_omni.engine.stage_engine import StageEngine
+from nanovllm_omni.engine.batched_stage import BatchedStage
 from nanovllm_omni.engine.stage_runner import _ensure_dist, stage_kwargs_from_args
 from nanovllm_omni.models.minimind_omni.hf_config import register_minimind_config
 from nanovllm_omni.models.minimind_omni.stage_runner import ThinkerDecodeSession
@@ -226,7 +227,17 @@ def _format_prompt(tokenizer: Any, prompt: str, open_thinking: bool) -> str:
     )
 
 
-class ThinkerStage(StageEngine):
+@dataclass
+class _ThinkerRow:
+    """One admitted thinker request, waiting on the shared session."""
+
+    request_id: str
+    prepared: Any
+    tokenizer: Any
+    decoded: Any = None
+
+
+class ThinkerStage(BatchedStage):
     """Stage 0 — MiniMind thinker AR decode via fork ``ModelRunner``.
 
     The factory ``_thinker_stage`` (in ``thinker.py``) constructs this
@@ -238,7 +249,10 @@ class ThinkerStage(StageEngine):
     """
 
     def __init__(self, deploy: Any, args: Any, model_class: Any = None) -> None:
-        super().__init__()
+        # The fork scheduler enforces this cap. ``step`` still admits every
+        # queued request so a newcomer joins the live batch.
+        cap = getattr(args, "max_num_seqs", None)
+        super().__init__(512 if cap is None else int(cap))
         self.deploy = deploy
         self.args = args
         extra = dict(getattr(args, "extra", None) or {})
@@ -316,42 +330,91 @@ class ThinkerStage(StageEngine):
         """Decode one prompt end to end (direct-call form of ``step``)."""
         return self._decode([payload], [sampling])[0]
 
-    def has_pending(self) -> bool:
-        """Queued requests plus the session's running sequences."""
-        return bool(self._pending) or (self._session is not None and self._session.has_work())
-
     def step(self) -> list[tuple[str, Any]]:
-        """Advance the decode by one scheduler round.
+        """One scheduler round, after every queued request is admitted.
 
-        Returns only the requests that finished in this round. Requests
-        queued since the last round are moved into the session first; the
-        fork scheduler prefills them ahead of the running decode, so a
-        newcomer joins the live batch instead of waiting for it to drain.
+        ``BatchedStage.step`` would leave the surplus above ``max_num_seqs``
+        in ``_pending``. The fork scheduler already applies that cap, and a
+        request left outside the session misses the prefill that joins a
+        running batch. Admit all, then one ``forward``.
         """
-        if not self.has_pending():
+        if not self._pending and not self._active:
             return []
+        held = self.max_num_seqs
+        self.max_num_seqs = len(self._active) + len(self._pending)
+        try:
+            finished = super().step()
+        finally:
+            self.max_num_seqs = held
+        if self._session is not None and not self._session.has_work():
+            self._session = None
+        return finished
+
+    def begin(self, request: Any) -> _ThinkerRow:
+        """Prepare one request and add it to the shared decode session."""
         tokenizer = self._get_tokenizer()
         if self._session is None:
             self._session = self._new_session(tokenizer)
-        while self._pending:
-            request = self._pending.popleft()
-            self._session.add(
-                self._prepare_decode(request.payload, request.sampling, tokenizer),
-                request.request_id,
-            )
-        finished = self._session.step()
-        if not self._session.has_work():
-            self._session = None
-        return [
-            (request_id, self._stage_output(request, decoded, tokenizer))
-            for request_id, request, decoded in finished
-        ]
+        prepared = self._prepare_decode(request.payload, request.sampling, tokenizer)
+        self._session.add(prepared, request.request_id)
+        return _ThinkerRow(request.request_id, prepared, tokenizer)
+
+    def build_batch(self, states: list[Any]) -> Any:
+        """The batch is the session. Per-request rows stay on each state."""
+        if not states:
+            raise RuntimeError("thinker forward with an empty batch")
+        if self._session is None:
+            raise RuntimeError("thinker forward with no decode session")
+        return self._session
+
+    def forward(self, batch: Any) -> Any:
+        """One ``ThinkerDecodeSession.step``: schedule, run, collect bridge."""
+        return batch.step()
+
+    def advance(self, states: list[Any], result: Any) -> list[str]:
+        """Attach each finished decode to its row; return those ids."""
+        by_id = {request_id: decoded for request_id, _request, decoded in result}
+        finished: list[str] = []
+        for state in states:
+            decoded = by_id.pop(state.request_id, None)
+            if decoded is None:
+                continue
+            state.decoded = decoded
+            finished.append(state.request_id)
+        if by_id:
+            raise RuntimeError(f"thinker finished unknown requests: {sorted(by_id)}")
+        return finished
+
+    def finish(self, state: Any) -> Any:
+        """ThinkerStageOutput for one request that finished this round."""
+        return self._stage_output(state.prepared, state.decoded, state.tokenizer)
+
+    def state_slice(self, request_id: str) -> Any:
+        """Bridge rows collected so far for ``request_id``.
+
+        Length is the rows captured across steps. A prefill step appends
+        ``num_scheduled_tokens`` rows and a decode step appends one
+        (``ThinkerDecodeSession._collect_bridge_torch``).
+        """
+        session = self._session
+        if session is None:
+            raise KeyError(request_id)
+        for sequence, rid in session._request_ids.items():
+            if rid != request_id:
+                continue
+            bridge = session._states[sequence].bridge_hidden
+            if bridge is None:
+                raise KeyError(request_id)
+            return bridge
+        raise KeyError(request_id)
 
     def drop_pending(self) -> list[str]:
         """Forget queued and in-flight requests; returns their ids."""
         request_ids = super().drop_pending()
         if self._session is not None:
-            request_ids.extend(self._session.active_request_ids())
+            for request_id in self._session.active_request_ids():
+                if request_id not in request_ids:
+                    request_ids.append(request_id)
             self._session = None
         return request_ids
 

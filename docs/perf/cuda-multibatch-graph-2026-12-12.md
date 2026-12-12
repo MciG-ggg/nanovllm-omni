@@ -6,6 +6,8 @@
 
 默认 `thinker_max_capture_bs` 仍是 1。deploy 的 `max_num_seqs` 是 1，fork 会把捕获上限和它对齐，所以默认改成 8 也只捕获 bs=1。抬高上限是 bench 开关，不是新的默认。
 
+上面的 join / tok/s 收益需要 `max_num_seqs > 1`，出厂 yaml 是 1。bench 运行时把 thinker 的 `max_num_seqs` 顶到 8，不是出厂配置。yaml 没有改。talker 真权重路径的批化 parity、HTTP 层整段 tok/s 的前后对照，未验证。
+
 ## 测量条件
 
 | 项 | 值 |
@@ -168,3 +170,92 @@ stage 1 的 cap=1 表：n=1 tok/s 177.65、TTFT p50 12.76；n=2 tok/s 118.03、T
 三格都还在同一量级，方向不变。bs=2 的 decode 仍是 cap=1 约 16 ms、cap=8 约 5 ms。n=2 的 tok/s 仍是 cap=8 高于 cap=1（267.18 对 113.90，上表是 253.37 对 107.05）。
 
 join B 的 cap=8 是 116.94，上表是 111.88。cap=1 是 326.11，上表是 269.31，高出 21%，也高出上表那次的 max 289.76。复跑的 join B / serial B 是 3.739，上表是 3.490。serial B 这次 p50 是 87.23（80.36 / 100.34），上表是 77.16。等 A 排空的推算这次是 cap=1 161.35 ms、cap=8 154.12 ms，仍是算式，不是另一次测量。cap=8 的 join B 仍低于这个推算。
+
+## Talker CUDA 轨（2026-12-12，HEAD 工作树，commit `86a5c31` 加未提交改动）
+
+机器：WSL2，RTX 3050 4GB Laptop GPU，torch 2.11.0+cu130，无 flash_attn。
+权重 `~/models/minimind-3o`，Mimi `/home/mcig/mimi`。`HF_HUB_OFFLINE=1`。
+解释器 `.venv/bin/python`。脚本不进仓库：`/tmp/stage3-wrap/measure_t8_t9.py`，
+日志 `/tmp/stage3-wrap/measure.log`。pytest 日志 `/tmp/stage3-wrap/pytest-p1p2.log`。
+
+出厂 `deploy/minimind_omni.yaml` 三个 stage 的 `max_num_seqs` 都是 1。
+有效 cap = `min(max_capture_bs, max_num_seqs)`。上面 thinker 的 cap=8 收益
+（图命中、join、吞吐）需要 `max_num_seqs > 1`，是 bench 开关，不是出厂行为。
+yaml 没有改。
+
+### ADR 0022 P1 / P2
+
+命令：`MINIMIND_PARITY_MIMI_DIR=/home/mcig/mimi .venv/bin/python -m pytest tests/test_minimind_talker_parity.py -vv --tb=short -rA`。
+结果：**4 passed，0 failed，0 skipped，35.05s**。
+
+| 用例 | 结果 | 判据出处 |
+|---|---|---|
+| `test_audio_code_parity_verdict_uses_top_k_candidates` | passed | 代码实际：合成 logits，EXACT / TOP_K_MATCH / FAIL |
+| `test_talker_and_code2wav_are_deterministic` | passed | 代码实际：同 seed 两遍 `torch.equal`，WAV sha256 相同 |
+| `test_rewritten_audio_codes_match_vendor` | passed | ADR 0022 三档；代码实际另加：帧数对不齐直接 FAIL，只看第一个分歧位，`step = frame_index + codebook_index + 1`，K=5，双向互含 |
+| `test_rewritten_audio_logits_match_vendor` | passed | ADR 0022：max ≤ 0.125 且 mean ≤ 0.01，比较位置数 > 0 |
+
+P1 是 greedy（`temperature=0`）。同一次脚本另打印：vendor 16 帧、rewritten 16 帧、verdict=`EXACT`。
+P2 同一次打印：比较位置 212，max abs diff `0.03125`，mean abs diff `3.013e-05`。
+
+这套 gate 和重构回归闸门不是同一件事。回归闸门是 `tests/test_talker_batch_parity.py`：
+合成 bridge、CPU fp16、dense KV，bs=2 并发对两条顺序跑逐字节相同。
+Chief 已跑过：**1 passed，不是 skip**。
+
+### 窗口化 KV，CUDA fp16，阈值未定
+
+teacher-forced，dense 对 windowed，5 个 seed（42、7、1、11、99），每 seed 16 步。
+logits max abs diff 五次都是 `0.0625`。mean abs diff min / median / max =
+`0.003344 / 0.003867 / 0.004217`。
+
+P2 的 0.125 / 0.01 是给 `lm_head` 形状差校准的，不套到这个窗口上。
+这组 mean 比 CPU fp32 闸门（`tests/test_minimind_talker_windowed.py` 的 1e-3 / 1e-4）大约 40 倍。
+阈值先不写死。
+
+生成路径，同 5 个 seed，`num_steps=32`，temperature 0.2，repetition penalty 1.05。
+码用 ADR 0022 三档（代码实际的帧数规则同样适用）：
+
+| seed | 帧数 dense / windowed | 判据 |
+|---:|---|---|
+| 42 | 24 / 24 | TOP_K_MATCH |
+| 7 | 0 / 0 | EXACT |
+| 1 | 11 / 21 | FAIL |
+| 11 | 9 / 24 | TOP_K_MATCH |
+| 99 | 0 / 0 | EXACT |
+
+5 个里 1 个 FAIL，2 个是空输出的 EXACT。窗口化 KV 在 CUDA fp16 上没有过码的一致性。
+
+显存是 `max_memory_allocated` / `max_memory_reserved`，含权重：
+
+| 臂 | allocated min / median / max | reserved |
+|---|---|---|
+| dense | 216.16 / 216.34 / 216.62 MiB | 226 MiB |
+| windowed | 318.53 / 318.67 / 318.69 MiB | 336 MiB |
+
+windowed 比 dense 多约 102 MiB allocated、110 MiB reserved。
+wall 和 steps/s 被提前停止的 0 帧样本拉开，不拿来比吞吐。
+只看两边都发出帧的 seed 42：dense 425.6 ms（75.19 steps/s），windowed 521.5 ms（61.36 steps/s）。
+这一格 windowed 更慢，n=1，不能当曲线。
+
+### talker 批化，只给建议，没改架构
+
+CUDA fp16，dense，`max_num_seqs=8`（bench 开关，不是出厂 yaml）。
+两条等长请求，5 个 seed。serial 是两次单跑 wall 相加，batch 是一次入队两条。
+
+| seed | serial ms | batch ms | 逐字节相同 |
+|---:|---:|---:|---|
+| 42 | 546.6 | 310.6 | 否 |
+| 7 | 354.4 | 281.1 | 否 |
+| 1 | 353.0 | 272.4 | 否 |
+| 11 | 468.0 | 338.2 | 否 |
+| 99 | 184.2 | 103.6 | 是 |
+
+serial min / median / max = 184.2 / 354.4 / 546.6 ms。
+batch min / median / max = 103.6 / 281.1 / 338.2 ms。
+5 次里 4 次字节不同。`batch_size_histogram` 出现过 2，说明两条进了同一步。
+不等长直接 `ValueError: talker batch rows have different sequence lengths: [8, 12]`，
+代码拒绝右补齐，因为 RoPE 和 mask 会跟着动。
+
+建议：现在不批化。出厂 `max_num_seqs=1` 本来也不生效；等长才进同一 batch；
+真权重路径的字节 parity 这 5 次里 4 次不成立。窗口化 KV 同样先别开：
+CUDA fp16 上多约 102 MiB，码一致性 5 次里 1 次 FAIL，logits 阈值还没定。

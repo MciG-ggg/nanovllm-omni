@@ -215,3 +215,16 @@ prompt `你好，请用一句话介绍你自己。` / `max_tokens=24` / seed 42�
   缺口，本轮不变）。
 - P0 的 bridge 是固定合成张量：thinker 的 fork attention 需要 CUDA/triton，MPS 上
   跑不了。P0 因此只验证 talker + code2wav 的确定性，不验证端到端 thinker 输出。
+
+## 阶段 3 实测占位（2026-12-12，mcigs-wsl）
+
+数字在 `docs/perf/cuda-multibatch-graph-2026-12-12.md` 的「Talker CUDA 轨」一节，
+不在这里重抄。结论：
+
+- P1 / P2 的 pytest 是 4 passed、0 skipped。P1 verdict 另一次脚本打印是 `EXACT`（16 对 16 帧）。
+  P2 比较位置 212，max `0.03125`，mean `3.013e-05`。
+- 窗口化 KV 的 CUDA fp16 logits 阈值**未定**。teacher-forced 5 次 max 都是 `0.0625`，
+  mean 在 `0.003344` 到 `0.004217`。不套用 P2 的 0.125 / 0.01。
+- 生成路径的码：5 个 seed 里 1 个 FAIL。窗口化 KV 先不开。
+- talker 批化：等长 CUDA fp16 的 5 次里 4 次不是逐字节。不等长被代码拒绝。
+  出厂 yaml 的 `max_num_seqs` 仍是 1。建议现在不批化，架构没改。

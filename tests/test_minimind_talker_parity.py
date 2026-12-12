@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -40,7 +41,13 @@ from nanovllm_omni.models.minimind_omni.stage_processors import (  # noqa: E402
 from nanovllm_omni.models.minimind_omni.talker_stage import TalkerStage  # noqa: E402
 
 MODEL = os.environ.get("MINIMIND_PARITY_MODEL_DIR", os.path.expanduser("~/models/minimind-3o"))
-MIMI = os.environ.get("MINIMIND_PARITY_MIMI_DIR", os.path.expanduser("~/models/mimi"))
+# Explicit override wins. Otherwise probe both layouts: WSL keeps Mimi at
+# /home/mcig/mimi, while the historical default is ~/models/mimi.
+if "MINIMIND_PARITY_MIMI_DIR" in os.environ:
+    MIMI_TRIED = (os.environ["MINIMIND_PARITY_MIMI_DIR"],)
+else:
+    MIMI_TRIED = (os.path.expanduser("~/models/mimi"), "/home/mcig/mimi")
+MIMI = next((path for path in MIMI_TRIED if path and os.path.isdir(path)), None)
 PROMPT = "你好，请用一句话介绍你自己。"
 SEED = 42
 NUM_STEPS = 32
@@ -62,7 +69,8 @@ _WSL_HINT = (
     "lives (ADR 0014: do not compare across machines):\n"
     "  ssh mcigs-wsl && cd ~/Projects/nanovllm-omni\n"
     "  export PYTHONPATH=$PWD:$PWD/third_party/nano-vllm KMP_DUPLICATE_LIB_OK=TRUE\n"
-    "  uv run python -m pytest tests/test_minimind_talker_parity.py -m smoke -v"
+    "  export MINIMIND_PARITY_MIMI_DIR=/home/mcig/mimi\n"
+    "  .venv/bin/python -m pytest tests/test_minimind_talker_parity.py -m smoke -v"
 )
 
 _CHILD = f"""
@@ -78,11 +86,19 @@ from nanovllm_omni.models.minimind_omni.talker_stage import TalkerStage
 codes = []
 topk_candidates = []
 original = TalkerStage.__call__
+original_finish = TalkerStage.finish
 original_logits = TorchTalkerRunner._logits
 
 
 def _spy(self, payload, sampling):
     output = original(self, payload, sampling)
+    codes.append(output.audio_codes.tolist())
+    return output
+
+
+def _spy_finish(self, state):
+    # Dense batching returns audio codes from finish, not __call__.
+    output = original_finish(self, state)
     codes.append(output.audio_codes.tolist())
     return output
 
@@ -96,6 +112,7 @@ def _capture_logits(self, bridge, audio_codes, spk_emb, cache):
 
 
 TalkerStage.__call__ = _spy
+TalkerStage.finish = _spy_finish
 TorchTalkerRunner._logits = _capture_logits
 omni = Omni(
     {MODEL!r},
@@ -171,16 +188,64 @@ def _payload(num_steps: int = NUM_STEPS) -> TalkerInputPayload:
     )
 
 
+_RENDEZVOUS_PORT = 2333
+_RENDEZVOUS_WHERE = (
+    "nanovllm_omni/engine/stage_runner.py:95 and "
+    "third_party/nano-vllm/nanovllm/engine/model_runner.py:142 "
+    "hardcode tcp://localhost:2333 with no override"
+)
+
+
+def _listen_commands(port: int) -> list[str]:
+    # Command lines listening on port. Empty when nobody is listening.
+    probe = subprocess.run(["ss", "-ltnp"], capture_output=True, text=True)
+    if probe.returncode != 0:
+        return [f"ss -ltnp exited {probe.returncode}: {probe.stderr.strip()}"]
+    commands: list[str] = []
+    for line in probe.stdout.splitlines():
+        if f":{port}" not in line:
+            continue
+        pids = re.findall(r"pid=(\d+)", line)
+        if not pids:
+            commands.append(line.strip())
+            continue
+        for pid in pids:
+            cmdline_path = f"/proc/{pid}/cmdline"
+            if not os.path.isfile(cmdline_path):
+                commands.append(f"pid {pid}: command line unreadable | {line.strip()}")
+                continue
+            with open(cmdline_path, "rb") as handle:
+                command = handle.read().replace(b"\0", b" ").decode(errors="replace").strip()
+            commands.append(f"pid {pid}: {command}")
+    return commands
+
+
+def _require_rendezvous_port_free() -> None:
+    # Fail, not skip. The port is a literal this test is not allowed to edit.
+    holders = _listen_commands(_RENDEZVOUS_PORT)
+    if not holders:
+        return
+    pytest.fail(
+        f"port {_RENDEZVOUS_PORT} is in use. {_RENDEZVOUS_WHERE}." + chr(10) + chr(10).join(holders)
+    )
+
+
 def _run_pipeline(
     impl: str,
 ) -> tuple[list[list[int]], list[list[list[int]]]]:
+    _require_rendezvous_port_free()
     result = subprocess.run(
         [sys.executable, "-c", _CHILD, impl],
         capture_output=True,
         text=True,
         env=dict(os.environ, HF_HUB_OFFLINE="1"),
     )
-    assert result.returncode == 0, result.stderr[-2000:]
+    detail = result.stderr[-2000:]
+    if result.returncode != 0 and "EADDRINUSE" in result.stderr:
+        holders = _listen_commands(_RENDEZVOUS_PORT)
+        who = chr(10).join(holders) if holders else "(no LISTEN socket on that port now)"
+        detail = detail + chr(10) + f"port {_RENDEZVOUS_PORT} after the failure:" + chr(10) + who
+    assert result.returncode == 0, detail
     captured = json.loads(result.stdout.strip().splitlines()[-1])
     return captured["codes"], captured["topk"]
 
@@ -254,8 +319,8 @@ def test_talker_and_code2wav_are_deterministic() -> None:
         pytest.skip("P0 needs CUDA or MPS")
     if not os.path.isdir(MODEL):
         pytest.skip(f"MiniMind weights not found: {MODEL}")
-    if not os.path.isdir(MIMI):
-        pytest.skip(f"Mimi weights not found: {MIMI}")
+    if MIMI is None:
+        pytest.skip(f"Mimi weights not found. Tried: {', '.join(MIMI_TRIED)}")
 
     payload = _payload()
     stage = TalkerStage(SimpleNamespace(), _args(device))
@@ -278,8 +343,10 @@ def test_talker_and_code2wav_are_deterministic() -> None:
 def test_rewritten_audio_codes_match_vendor() -> None:
     if not torch.cuda.is_available():
         pytest.skip(_WSL_HINT)
-    if not os.path.isdir(MODEL) or not os.path.isdir(MIMI):
-        pytest.skip(f"MiniMind/Mimi weights not found: {MODEL}, {MIMI}")
+    if not os.path.isdir(MODEL) or MIMI is None:
+        pytest.skip(
+            f"MiniMind/Mimi weights not found: {MODEL}; Mimi tried: {', '.join(MIMI_TRIED)}"
+        )
 
     vendor_codes, vendor_topk = _run_pipeline("vendor")
     rewritten_codes, rewritten_topk = _run_pipeline("rewritten")

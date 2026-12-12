@@ -27,6 +27,8 @@ HTTP 线程不再调用 engine。请求进队列，一个 drain 线程在窗口�
 | stage_ms | `custom_output["stage_ms"]` 的批内平均。一个 stage 的 residency 是从它接到请求到它交出去，不是单次 forward |
 | running | 这次 `generate` 的条数。`generate` 返回前读不到 scheduler 的 running 队列。scheduler 自己的 waiting / running 在 `sched` 行 |
 
+**2026-12-12 2e 之后的口径变化**：HTTP 日志改成每完成请求一行。`batch_size` 是这一 step **完成**的请求数，不再是该步的批大小；批组成看 `sched` 行。`running` 是该请求完成后仍在飞的数量。收尾行从 `batch_size_histogram` 改为 `concurrency_histogram`，统计的是完成时的并发度。上面这张表和下面的阶段 5 数字都是旧口径（`batch_size` = 一次 `generate` 的条数），不能和新日志直接对比。
+
 命令：
 
 ```bash

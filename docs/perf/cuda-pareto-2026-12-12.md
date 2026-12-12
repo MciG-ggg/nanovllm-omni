@@ -240,3 +240,11 @@ commit `c55de6f`，子模块 `c19ec99`。768 token，`max_tokens=2`，所以 pre
 
 更早一次全量，ThinkerStage 改前和改后，进度条都是 333 passed / 11 failed / 19 skipped，11 个名字逐条相同。这次少了 `tests/test_minimind_talker_parity.py::test_rewritten_audio_codes_match_vendor`。passed 和 skipped 也不是 333 / 19。不把这两次说成同一组。
 Mac 上 `/Users/mcig/models/pytest-baseline.log` 是 8 个 FAILED，里面有 `test_thinker_graph_matches_eager`，这次的 10 个里没有它。不是同一组。本轮没有在 Mac 上重跑全量。
+
+## 混批执行（2026-12-12，2b）
+
+调度与执行已统一到一条 paged-varlen 路径：`schedule()` 的同一批可含 prefill chunk 与 decode，`ModelRunner.prepare_mixed` 先把本步所有 token 写入 paged KV（`slot_mapping`），attention 只用 `cu_seqlens_q/k` 分段计算，不再有 `prepare_prefill` / `prepare_decode` 二选一。
+
+- **混批步走 eager**：现有 full CUDA Graph 只服务「纯 decode 且命中捕获桶」。纯 decode 仍走 `prepare_decode` + 图回放；只要批里有一个 prefill 行，整步走 eager。既有记录：图回放 decode 5–12 ms，eager 15–23 ms。本轮没有复测这两个数，也没有做 benchmark；混批步的 decode 会落回 eager 区间。piecewise graph（`FULL_AND_PIECEWISE`）是后续步骤，本轮不做。
+- **flash 路径未验证**：`flash_attn_varlen_func` + `block_table` + `causal=True` 在 `q_len < kv_len` 时的因果对齐取决于 flash-attn 实现。WSL 未安装 flash_attn，实际跑的是 SDPA 回退；该回退的 offset mask 已在 CPU fp32 与「整条前缀因果后取行」对齐。真卡上必须补一条混批 vs 逐条参考的验证，列入真卡必验清单。
+- SDPA 回退的 mask 按段构造：`arange(kv_len) <= (kv_len - q_len + arange(q_len))[:, None]`。torch 2.11 的 `is_causal=True` 是左上对齐，chunk 位于前缀中间时会丢掉已缓存前缀，不能用。

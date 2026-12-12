@@ -41,17 +41,33 @@ class _FakeOutput:
 
 
 class _FakeEngine:
-    """Minimal engine exposing only what the adapter's handler touches."""
+    """Minimal step engine: admit on submit, finish on the next step."""
 
     def __init__(self, model: str = "minimind-o") -> None:
         self.model = model
         self.last_prompts: list | None = None
         self.last_sampling: object | None = None
+        self._lock = threading.Lock()
+        self._pending: dict[str, str] = {}
+        self._next = 0
 
-    def generate(self, prompts, sampling_params=None):
-        self.last_prompts = prompts
+    def submit(self, prompt, sampling_params=None) -> str:
+        with self._lock:
+            request_id = f"r{self._next}"
+            self._next += 1
+            self._pending[request_id] = prompt
+        self.last_prompts = [prompt]
         self.last_sampling = sampling_params
-        return [_FakeOutput()]
+        return request_id
+
+    def has_unfinished(self) -> bool:
+        with self._lock:
+            return bool(self._pending)
+
+    def step(self) -> list[tuple[str, _FakeOutput]]:
+        with self._lock:
+            pending, self._pending = self._pending, {}
+        return [(request_id, _FakeOutput()) for request_id in pending]
 
 
 @dataclass

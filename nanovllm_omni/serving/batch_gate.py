@@ -1,11 +1,20 @@
-"""HTTP request queue drained by one thread that owns the engine."""
+"""Per-request admission for the step-driven engine.
+
+``submit`` admits a request straight into the pipeline engine and waits on
+its own Future. One drain thread owns ``step()`` and resolves completed
+requests; there is no gate-level "batch" to collect.
+
+The optional window delays the next step after a new arrival. The default
+is 0: a request is admitted by the next step, matching vLLM's engine loop.
+"""
 
 from __future__ import annotations
 
 import json
-import queue
 import threading
+import time
 from collections import Counter
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
@@ -15,25 +24,19 @@ from nanovllm_omni.config.params import OmniPromptType, SamplingParams
 
 from .openai_responses import chat_completion
 
-# One thinker decode step is a few milliseconds. 8 ms is long enough for a
-# second request that is already on the socket to land in the same
-# ``generate`` call, and short enough that an idle request does not sit
-# for a full step. 8 matches the CUDA-graph buckets 1/2/4/8.
-DEFAULT_BATCH_WINDOW_MS = 8.0
+DEFAULT_BATCH_WINDOW_MS = 0.0
 DEFAULT_MAX_BATCH = 8
 
 
 @dataclass
 class QueuedRequest:
-    """One parsed request waiting for the drain thread."""
+    """One HTTP request, from admission to its Future result."""
 
     prompt: OmniPromptType
     model: str
     prompt_tokens: int
     enqueued_at: float
-    done: threading.Event
-    result: dict[str, Any] | None = None
-    error: BaseException | None = None
+    admitted_at: float | None = None
 
 
 def _stage_means(rows: list[dict]) -> str:
@@ -47,7 +50,7 @@ def _stage_means(rows: list[dict]) -> str:
 
 
 class BatchGate:
-    """HTTP threads enqueue; one drain thread owns ``engine.generate``."""
+    """HTTP threads submit; one drain thread steps the engine."""
 
     def __init__(
         self,
@@ -65,35 +68,63 @@ class BatchGate:
         self._engine = engine
         self._sampling = sampling
         self._window_s = window_ms / 1000.0
-        self._max_batch = max_batch
-        self._queue: queue.Queue[QueuedRequest | None] = queue.Queue()
+        # Legacy cap: at most this many requests are in flight at once.
+        # A step's size is the scheduler's ``max_num_seqs``, not this value.
+        self._slots = threading.BoundedSemaphore(max_batch)
+        self._lock = threading.Lock()
+        self._pending: dict[str, tuple[QueuedRequest, Future[dict[str, Any]]]] = {}
+        self._first_pending_at: float | None = None
         self._log_path = log_path
         self._log_lock = threading.Lock()
         self._step_idx = 0
         self._histogram: Counter[int] = Counter()
         self._stop = threading.Event()
+        self._wake = threading.Event()
         self._thread = threading.Thread(target=self._drain, name="omni-drain", daemon=True)
         self._thread.start()
 
     def submit(self, prompt: OmniPromptType, model: str, prompt_tokens: int) -> dict[str, Any]:
-        """Enqueue one request and wait for its ChatCompletion body."""
-        item = QueuedRequest(prompt, model, prompt_tokens, perf_counter(), threading.Event())
-        self._queue.put(item)
-        item.done.wait()
-        if item.error is not None:
-            raise item.error
-        assert item.result is not None
-        return item.result
+        """Admit one request and wait for its ChatCompletion body."""
+        item = QueuedRequest(prompt, model, prompt_tokens, perf_counter())
+        future: Future[dict[str, Any]] = Future()
+        self._slots.acquire()
+        try:
+            request_id = self._engine.submit(prompt, self._sampling)
+        except BaseException:
+            self._slots.release()
+            raise
+        item.admitted_at = perf_counter()
+        with self._lock:
+            self._pending[request_id] = (item, future)
+            if self._first_pending_at is None:
+                self._first_pending_at = perf_counter()
+            stopped = self._stop.is_set()
+        if stopped:
+            with self._lock:
+                self._pending.pop(request_id, None)
+            self._slots.release()
+            raise RuntimeError("batch gate closed")
+        self._wake.set()
+        return future.result()
 
     def close(self) -> None:
         """Stop the drain thread. In-flight requests fail instead of hanging."""
         self._stop.set()
-        self._queue.put(None)
+        self._fail_pending(RuntimeError("batch gate closed"))
+        self._wake.set()
         self._thread.join(timeout=5)
 
     def histogram(self) -> dict[int, int]:
-        """How many ``generate`` calls ran at each batch size."""
+        """Completed requests per in-flight concurrency, not per step size."""
+        return self.concurrency_histogram()
+
+    def concurrency_histogram(self) -> dict[int, int]:
+        """How many completed requests saw each in-flight concurrency."""
         return dict(sorted(self._histogram.items()))
+
+    def write_histogram(self) -> None:
+        """One closing line, same stream as the per-request records."""
+        self._write("concurrency_histogram " + json.dumps(self.concurrency_histogram()))
 
     def _write(self, line: str) -> None:
         print(line, flush=True)
@@ -102,101 +133,94 @@ class BatchGate:
         with self._log_lock, self._log_path.open("a", encoding="utf-8") as handle:
             handle.write(line + "\n")
 
-    def _take(self, block_s: float) -> QueuedRequest | None:
-        """Pop one request. A stop sentinel returns None and latches stop."""
-        try:
-            nxt = self._queue.get_nowait() if block_s <= 0 else self._queue.get(timeout=block_s)
-        except queue.Empty:
-            return None
-        if nxt is None:
-            self._stop.set()
-            return None
-        return nxt
-
-    def _collect(self, first: QueuedRequest) -> list[QueuedRequest]:
-        """Batch the idle-drain backlog, then wait out the open window."""
-        # Window starts at drain-idle; see nanovllm_omni/serving/README.md.
-        batch = [first]
-        while len(batch) < self._max_batch:
-            nxt = self._take(0)
-            if nxt is None:
-                break
-            batch.append(nxt)
-        deadline = perf_counter() + self._window_s
-        while len(batch) < self._max_batch and not self._stop.is_set():
-            timeout = deadline - perf_counter()
-            if timeout <= 0:
-                break
-            nxt = self._take(timeout)
-            if nxt is None:
-                break
-            batch.append(nxt)
-        return batch
-
     def _drain(self) -> None:
         while not self._stop.is_set():
-            item = self._queue.get()
-            if item is None:
-                break
-            self._run(self._collect(item))
+            if not self._engine.has_unfinished():
+                with self._lock:
+                    self._first_pending_at = None
+                self._wake.wait(0.05)
+                self._wake.clear()
+                continue
+            if self._window_s > 0:
+                with self._lock:
+                    since = self._first_pending_at
+                if since is not None:
+                    remaining = self._window_s - (perf_counter() - since)
+                    if remaining > 0:
+                        time.sleep(remaining)
+                        continue
+            try:
+                finished = self._engine.step()
+            except BaseException as exc:
+                self._fail_pending(exc)
+                continue
+            for request_id, output in finished:
+                self._finish(request_id, output, len(finished))
+            if not finished:
+                time.sleep(0.001)
 
-    def _run(self, batch: list[QueuedRequest]) -> None:
-        started = perf_counter()
-        admit_wait_ms = (started - batch[0].enqueued_at) * 1000.0
-        waiting = self._queue.qsize()
+    def _finish(self, request_id: str, output: Any, finished_count: int) -> None:
+        with self._lock:
+            entry = self._pending.pop(request_id, None)
+            in_flight = len(self._pending)
+            self._first_pending_at = None
+        if entry is None:
+            return
+        item, future = entry
+        stage: dict[str, float] = {}
         try:
-            outputs = self._engine.generate(
-                [item.prompt for item in batch], sampling_params=self._sampling
-            )
+            payload = output.to_dict()
+            custom = payload.get("custom_output") or {}
+            body = chat_completion(payload, item.model, item.prompt_tokens)
+            stage = custom.get("stage_ms") or {}
         except BaseException as exc:
-            for item in batch:
-                item.error = exc
-                item.done.set()
-            self._record(len(batch), waiting, (perf_counter() - started) * 1000.0, admit_wait_ms)
-            return
-        elapsed_ms = (perf_counter() - started) * 1000.0
-        if len(outputs) != len(batch):
-            error = RuntimeError(f"engine returned {len(outputs)} outputs for {len(batch)} prompts")
-            for item in batch:
-                item.error = error
-                item.done.set()
+            future.set_exception(exc)
         else:
-            stage_rows = []
-            for item, output in zip(batch, outputs, strict=True):
-                try:
-                    payload = output.to_dict()
-                    custom = payload.get("custom_output") or {}
-                    stage_rows.append(custom.get("stage_ms") or {})
-                    item.result = chat_completion(payload, item.model, item.prompt_tokens)
-                except BaseException as exc:
-                    item.error = exc
-                item.done.set()
-            self._record(len(batch), waiting, elapsed_ms, admit_wait_ms, _stage_means(stage_rows))
-            return
-        self._record(len(batch), waiting, elapsed_ms, admit_wait_ms, "")
+            future.set_result(body)
+        finally:
+            self._slots.release()
+        admit_wait_ms = (
+            0.0 if item.admitted_at is None else (item.admitted_at - item.enqueued_at) * 1000.0
+        )
+        self._record(
+            request_id,
+            item,
+            finished_count,
+            in_flight,
+            admit_wait_ms,
+            _stage_means([stage]),
+        )
+
+    def _fail_pending(self, exc: BaseException) -> None:
+        with self._lock:
+            pending, self._pending = self._pending, {}
+            self._first_pending_at = None
+        for _item, future in pending.values():
+            future.set_exception(exc)
+            self._slots.release()
 
     def _record(
         self,
-        batch_size: int,
-        waiting: int,
-        ttft_ms: float,
+        request_id: str,
+        item: QueuedRequest,
+        finished_count: int,
+        in_flight: int,
         admit_wait_ms: float,
         stage_ms: str = "",
     ) -> None:
-        # ``running`` is this call. ``generate`` does not return until the
-        # batch finishes, so the gate has no scheduler queue to read.
-        # ``ttft_ms`` is that same wait: this server does not stream, so the
-        # first byte it can write is the finished body.
+        # ``ttft_ms`` is submission-to-body: this server does not stream, so
+        # the first byte it can write is the finished body. ``batch_size``
+        # is the number of requests *completed* in this step, not the step's
+        # batch size (the ``sched`` lines carry that). ``running`` is the
+        # requests still in flight right after this completion.
         self._step_idx += 1
-        self._histogram[batch_size] += 1
+        self._histogram[in_flight] += 1
+        ttft_ms = (perf_counter() - item.enqueued_at) * 1000.0
         line = (
-            f"step_idx={self._step_idx} batch_size={batch_size} waiting={waiting} "
-            f"running={batch_size} ttft_ms={ttft_ms:.3f} admit_wait_ms={admit_wait_ms:.3f}"
+            f"step_idx={self._step_idx} request={request_id} "
+            f"batch_size={finished_count} waiting=0 running={in_flight} "
+            f"ttft_ms={ttft_ms:.3f} admit_wait_ms={admit_wait_ms:.3f}"
         )
         if stage_ms:
             line = f"{line} {stage_ms}"
         self._write(line)
-
-    def write_histogram(self) -> None:
-        """One closing line, same stream as the per-step records."""
-        self._write("batch_size_histogram " + json.dumps(self.histogram()))

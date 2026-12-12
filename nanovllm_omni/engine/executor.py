@@ -4,9 +4,10 @@ Dispatches synchronous runner calls to a thread pool executor so that
 multiple HTTP requests or ``AsyncOmni`` consumers can share a single GPU.
 ``max_concurrent=1`` by default (single GPU).
 
-``run_many`` is the batched entry: it puts every request in flight before
-draining, which is what lets one stage see several requests in one step.
-Draining one request at a time (``run``) can never batch.
+``submit_request`` / ``step_once`` expose the engine loop to the HTTP
+layer: a request is admitted immediately and a single step advances
+every request in flight. ``run_many`` is the batched convenience: it
+puts every request in flight, then drains with one step at a time.
 
 Design basis: 10-round grill session Q3 = (i). Sanity layer for HTTP and
 AsyncOmni; the underlying model loading is synchronous.
@@ -44,9 +45,14 @@ class PipelineExecutor:
             thread_name_prefix="pipeline-runner",
         )
         # The runner keeps mutable in-flight state and is not reentrant, so
-        # every entry point takes this lock. ``max_concurrent`` bounds how
-        # many callers may queue, not how many run at once.
+        # every entry point takes this lock. It is held per call, not across
+        # a whole drain: requests submitted between steps are admitted by
+        # the next step. ``max_concurrent`` bounds how many callers may
+        # queue, not how many run at once.
         self._lock = threading.Lock()
+        # Completions are buffered so the thread that owns a request can
+        # collect it even when another caller's step finished it.
+        self._completed: dict[str, Any] = {}
 
     def close(self) -> None:
         self._executor.shutdown(wait=False)
@@ -57,8 +63,50 @@ class PipelineExecutor:
         sampling: SamplingParams | None = None,
     ) -> tuple[Any, dict[str, float]]:
         """Run one request on the calling thread (``Omni`` path)."""
+        request_id = self.submit_request(prompt, sampling)
+        while True:
+            item = self.take_completed(request_id)
+            if item is not None:
+                return item.payload, item.stage_ms
+            self.step_once()
+            item = self.take_completed(request_id)
+            if item is not None:
+                return item.payload, item.stage_ms
+            if not self.has_unfinished():
+                raise RuntimeError(f"request {request_id!r} never finished")
+
+    def submit_request(
+        self,
+        prompt: Any,
+        sampling: SamplingParams | None = None,
+    ) -> str:
+        """Admit one request; returns its id. Safe to call between steps."""
         with self._lock:
-            return self._runner.run(prompt, sampling)
+            return self._runner.add_request(prompt, sampling)
+
+    def step_once(self) -> list[Any]:
+        """Advance the engine by one step; only one stepper at a time."""
+        with self._lock:
+            if not self._runner.has_unfinished():
+                return []
+            finished = self._runner.step()
+            for item in finished:
+                self._completed[item.request_id] = item
+            return finished
+
+    def take_completed(self, request_id: str) -> Any | None:
+        with self._lock:
+            return self._completed.pop(request_id, None)
+
+    def drain_completed(self) -> list[Any]:
+        with self._lock:
+            items = list(self._completed.values())
+            self._completed.clear()
+            return items
+
+    def has_unfinished(self) -> bool:
+        with self._lock:
+            return self._runner.has_unfinished()
 
     def run_many(
         self,
@@ -72,19 +120,35 @@ class PipelineExecutor:
         flight raises, the ones already queued are retired rather than
         left to be drained and discarded by the next caller.
         """
-        with self._lock:
-            request_ids: list[str] = []
-            try:
-                for prompt, sampling in zip(prompts, samplings, strict=True):
-                    request_ids.append(self._runner.add_request(prompt, sampling))
-            except BaseException:
+        request_ids: list[str] = []
+        try:
+            for prompt, sampling in zip(prompts, samplings, strict=True):
+                request_ids.append(self.submit_request(prompt, sampling))
+        except BaseException:
+            with self._lock:
                 self._runner.retire_all()
-                raise
-            results: dict[str, tuple[Any, dict[str, float]]] = {}
-            while self._runner.has_unfinished():
-                for finished in self._runner.step():
-                    results[finished.request_id] = (finished.payload, finished.stage_ms)
-            return [results[request_id] for request_id in request_ids]
+            raise
+        results: dict[str, tuple[Any, dict[str, float]]] = {}
+        while len(results) < len(request_ids):
+            for request_id in request_ids:
+                if request_id in results:
+                    continue
+                item = self.take_completed(request_id)
+                if item is not None:
+                    results[request_id] = (item.payload, item.stage_ms)
+            if len(results) == len(request_ids):
+                break
+            self.step_once()
+            for request_id in request_ids:
+                if request_id in results:
+                    continue
+                item = self.take_completed(request_id)
+                if item is not None:
+                    results[request_id] = (item.payload, item.stage_ms)
+            if len(results) < len(request_ids) and not self.has_unfinished():
+                missing = [rid for rid in request_ids if rid not in results]
+                raise RuntimeError(f"requests never finished: {missing}")
+        return [results[request_id] for request_id in request_ids]
 
     async def submit(
         self,

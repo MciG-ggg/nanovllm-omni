@@ -64,6 +64,28 @@ def _make_output(
 
 
 class Omni(OmniBase):
+    def submit(self, prompt: OmniPromptType, sampling_params: SamplingParams | None = None) -> str:
+        """Admit one request without waiting; returns its id.
+
+        The HTTP layer owns a drain loop that calls :meth:`step`; this is
+        the per-request half of that loop.
+        """
+        text, sampling_params = _merge_modal(sampling_params, prompt)
+        return self._ensure_executor().submit_request(text, sampling_params)
+
+    def step(self) -> list[tuple[str, OmniRequestOutput]]:
+        """Advance every in-flight request one step; return completions."""
+        final_output_type = self._final_output_type()
+        executor = self._ensure_executor()
+        executor.step_once()
+        return [
+            (item.request_id, _make_output(item.payload, item.stage_ms, final_output_type))
+            for item in executor.drain_completed()
+        ]
+
+    def has_unfinished(self) -> bool:
+        return self._ensure_executor().has_unfinished()
+
     def _one(
         self,
         prompt: OmniPromptType,

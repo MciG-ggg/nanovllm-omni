@@ -10,9 +10,13 @@ from __future__ import annotations
 import torch
 from nanovllm.engine.model_runner import ModelRunner
 from nanovllm.engine.sequence import Sequence
-from nanovllm.layers.attention import _gather_paged_kv_prefill, _sdpa_varlen_prefill
+from nanovllm.layers.attention import (
+    Attention,
+    _gather_paged_kv_prefill,
+    _sdpa_varlen_prefill,
+)
 from nanovllm.sampling_params import SamplingParams
-from nanovllm.utils.context import get_context, reset_context
+from nanovllm.utils.context import get_context, reset_context, set_context
 
 HEADS = 4
 KV_HEADS = 2
@@ -269,6 +273,156 @@ def test_prepare_step_routes_mixed_and_pure_decode():
 
     warmup = [_sequence(4, cached=0, scheduled=4, block_table=[])]
     assert runner.prepare_step(warmup) == ("prefill", "prefill", True)
+
+
+def _count_cpu_calls(monkeypatch) -> dict[str, int]:
+    calls = {"n": 0}
+    original = torch.Tensor.cpu
+
+    def counted(self, *args, **kwargs):
+        calls["n"] += 1
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "cpu", counted)
+    return calls
+
+
+def test_prepare_mixed_caches_host_seqlens_without_d2h(monkeypatch):
+    calls = _count_cpu_calls(monkeypatch)
+    runner = _runner()
+    seqs = [
+        _sequence(9, cached=5, scheduled=3, block_table=[1, 4]),
+        _sequence(6, cached=3, scheduled=1, block_table=[2]),
+        _sequence(8, cached=2, scheduled=2, block_table=[6]),
+    ]
+
+    runner.prepare_mixed(seqs)
+    context = get_context()
+
+    assert context.cu_seqlens_q_host == [0, 3, 4, 6]
+    assert context.cu_seqlens_k_host == [0, 8, 12, 16]
+    assert calls["n"] == 0
+    reset_context()
+
+
+def test_prepare_prefill_caches_host_seqlens_without_d2h(monkeypatch):
+    calls = _count_cpu_calls(monkeypatch)
+    runner = _runner()
+    seqs = [
+        _sequence(4, cached=0, scheduled=4, block_table=[]),
+        _sequence(3, cached=0, scheduled=3, block_table=[]),
+    ]
+
+    runner.prepare_prefill(seqs)
+    context = get_context()
+
+    assert context.cu_seqlens_q_host == [0, 4, 7]
+    assert context.cu_seqlens_k_host == [0, 4, 7]
+    assert context.block_tables is None
+    assert calls["n"] == 0
+    reset_context()
+
+
+def test_sdpa_host_lists_match_tensor_boundaries(monkeypatch):
+    torch.manual_seed(31)
+    q = torch.randn(4, HEADS, HEAD_DIM)
+    k = torch.randn(6, KV_HEADS, HEAD_DIM)
+    v = torch.randn(6, KV_HEADS, HEAD_DIM)
+    cu_q = [0, 2, 4]
+    cu_k = [0, 3, 6]
+
+    calls = _count_cpu_calls(monkeypatch)
+    from_lists = _sdpa_varlen_prefill(q, k, v, cu_q, cu_k, SCALE, HEADS, KV_HEADS)
+    assert calls["n"] == 0
+
+    from_tensors = _sdpa_varlen_prefill(
+        q,
+        k,
+        v,
+        torch.tensor(cu_q, dtype=torch.int32),
+        torch.tensor(cu_k, dtype=torch.int32),
+        SCALE,
+        HEADS,
+        KV_HEADS,
+    )
+    assert calls["n"] == 2
+    assert torch.equal(from_lists, from_tensors)
+
+
+def test_gather_paged_prefill_host_list_makes_no_cpu_calls(monkeypatch):
+    k_cache, v_cache = _cache(4)
+    block_tables = torch.tensor([[0, 1]], dtype=torch.int32)
+
+    calls = _count_cpu_calls(monkeypatch)
+    from_list = _gather_paged_kv_prefill(k_cache, v_cache, block_tables, [0, 6], BLOCK_SIZE)
+    assert calls["n"] == 0
+
+    from_tensor = _gather_paged_kv_prefill(
+        k_cache, v_cache, block_tables, torch.tensor([0, 6], dtype=torch.int32), BLOCK_SIZE
+    )
+    assert calls["n"] == 1
+    assert torch.equal(from_list[0], from_tensor[0])
+    assert torch.equal(from_list[1], from_tensor[1])
+
+
+def test_attention_prefill_reads_host_boundaries(monkeypatch):
+    torch.manual_seed(41)
+    q = torch.randn(4, HEADS, HEAD_DIM)
+    k = torch.randn(4, KV_HEADS, HEAD_DIM)
+    v = torch.randn(4, KV_HEADS, HEAD_DIM)
+    cu = [0, 2, 4]
+    set_context(
+        True,
+        torch.tensor(cu, dtype=torch.int32),
+        torch.tensor(cu, dtype=torch.int32),
+        2,
+        2,
+        None,
+        None,
+        None,
+        cu_seqlens_q_host=cu,
+        cu_seqlens_k_host=cu,
+    )
+    attention = Attention(HEADS, HEAD_DIM, SCALE, KV_HEADS)
+
+    calls = _count_cpu_calls(monkeypatch)
+    output = attention(q, k, v)
+    assert calls["n"] == 0
+    assert output.shape == (4, HEADS, HEAD_DIM)
+    reset_context()
+
+
+def test_attention_paged_prefill_reads_host_boundaries(monkeypatch):
+    import nanovllm.layers.attention as attention_mod
+
+    monkeypatch.setattr(attention_mod, "store_kvcache", lambda *args, **kwargs: None)
+    k_cache, v_cache = _cache(4)
+    block_tables = torch.tensor([[0, 1]], dtype=torch.int32)
+    torch.manual_seed(51)
+    q = torch.randn(4, HEADS, HEAD_DIM)
+    k = torch.randn(4, KV_HEADS, HEAD_DIM)
+    v = torch.randn(4, KV_HEADS, HEAD_DIM)
+    set_context(
+        True,
+        torch.tensor([0, 2, 4], dtype=torch.int32),
+        torch.tensor([0, 2, 6], dtype=torch.int32),
+        2,
+        6,
+        torch.zeros(4, dtype=torch.int32),
+        None,
+        block_tables,
+        cu_seqlens_q_host=[0, 2, 4],
+        cu_seqlens_k_host=[0, 2, 6],
+    )
+    attention = Attention(HEADS, HEAD_DIM, SCALE, KV_HEADS)
+    attention.k_cache = k_cache
+    attention.v_cache = v_cache
+
+    calls = _count_cpu_calls(monkeypatch)
+    output = attention(q, k, v)
+    assert calls["n"] == 0
+    assert output.shape == (4, HEADS, HEAD_DIM)
+    reset_context()
 
 
 def test_a_decode_marked_row_with_several_tokens_is_not_pure_decode():

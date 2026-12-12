@@ -189,9 +189,10 @@ ADR 0018 定了三步，顺序是「权重 mmap → 量化 → KV cache SSD」�
   标了部分完成并指向 ADR 0025。
 
 - [x] **DR-3 ADR 0012 的 bs=8 结论要在 MLX 轨重测**
-  MLX thinker dense batch，bs=1/2/4/8，fp16，M2 Air。bs=8 的 decode wall 是 bs=1 的 1.44×，
-  tok/s 从 303 到 1683。这不是 CUDA 整段请求的结论。talker 仍是一次一条，整段未测。
-  表在 ADR 0012 末节。没有调 `sample()`。
+  MLX thinker 参差 prompt，bs=1/2/4/8，fp16，M2 Air。行长 2/5/11/18。
+  bs=8 的 decode wall 是 bs=1 的 1.78×，tok/s 从 327.88 到 1473.32。
+  同一句重复的旧表留作退化批对照。这不是 CUDA 整段请求的结论。
+  talker 仍是一次一条，整段未验证。表在 ADR 0012 末节。没有调 `sample()`。
 
 - [ ] **DR-4 ADR 0006 的 `smolvla` 803 MiB 差异未解释**
   ADR 0006 自己标了「尚未解释」。

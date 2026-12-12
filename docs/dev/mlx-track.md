@@ -221,11 +221,39 @@ mx.fast.scaled_dot_product_attention(q, k, v, *, scale, mask=...)
 
 机器 MacBook Air / Apple M2 / 16 GB。mlx 0.32.4、mlx-vlm 0.7.12、torch 2.11.0。
 权重 `~/models/smolvlm-500m-instruct`，`float16`，cache 是 mlx-vlm `BatchKVCache`。
-输入是文本 `Say hello.`（11 个 prompt token）。没有图。没有调 `sample()`，
-所以这里没有 `engine/sampling.py` 的 numpy 中转。warmup 2，runs 5，取 p50。
+没有图。没有调 `sample()`，所以这里没有 `engine/sampling.py` 的主机同步。
 TTFT 是 `prepare_prefill` + `forward` + `mx.eval`。
-decode 是同一条 greedy token 再跑 32 步（`prepare_decode` + `forward` + `mx.eval` +
-`argmax`），吞吐 = `32 * bs / p50`。
+吞吐 = `32 * bs / p50`。p50 = `sorted[n//2]`。
+`SmolVLMStage.__call__` 仍然一次一条请求。`max_num_seqs` 默认仍是 1。
+这张表是 runner 直接组批。talker 与 code2wav 的整段未验证。
+
+### 参差 prompt
+
+四条文本经 chat template 之后的实际长度是 14 / 22 / 37 / 46，
+不是原始字符数的估计。文本与 thinker 那张表相同。
+bs 大于 4 时按这个顺序循环。批内左补齐到最长行。
+TTFT 是宽度为 bs、长度为该批 `max_len` 的一条 dense prefill，不是各行平均长度的代价。
+bs=4 与 bs=8 的 `max_len` 都是 46。60.153 ms 到 105.010 ms 是宽度，不是更长的 prompt。
+decode 每行用自己的 argmax，再跑 32 步。warmup 2。然后 5 轮，
+轮内顺序在 `1,2,4,8` 与 `8,4,2,1` 之间交替。
+
+| bs | 行长度 | max_len | TTFT p50 | decode 32 p50 | tok/s |
+|---:|---|---:|---:|---:|---:|
+| 1 | 14 | 14 | 19.325 ms | 383.392 ms | 83.47 |
+| 2 | 14, 22 | 22 | 27.264 ms | 601.617 ms | 106.38 |
+| 4 | 14, 22, 37, 46 | 46 | 60.153 ms | 629.632 ms | 203.29 |
+| 8 | 14, 22, 37, 46, 14, 22, 37, 46 | 46 | 105.010 ms | 728.695 ms | 351.31 |
+
+命令：`.venv/bin/python -m nanovllm_omni.bench.mlx_batch smolvlm --shape ragged`。
+
+decode wall 从 383.392 ms 到 728.695 ms（1.90×），token 数是 8×。
+这只是文本解码。整段请求未验证。
+
+### 同一 prompt 重复（退化批，仅对照）
+
+输入是文本 `Say hello.`（11 个 prompt token），同一个 prompt 重复成批。
+decode 是同一条 greedy token。warmup 2，然后按 `1,2,4` 顺序跑 5 轮。
+每行都是 11 token，所以 TTFT 几乎不随 bs 变。这张表不能代表长度参差的 serving。
 
 | bs | TTFT p50 | decode p50 | tok/s |
 |---:|---:|---:|---:|
@@ -238,4 +266,3 @@ decode 是同一条 greedy token 再跑 32 步（`prepare_decode` + `forward` + 
 greedy argmax 与单行一致（同一句重复，以及长度 11/9/12 的参差批）。
 logits 不逐位：bs=2 的 prefill 是 0，decode max\|diff\|=0.0234375；
 bs=4 的 prefill 与 decode 都是 0.03125。参差 prefill 最大 0.0410，decode 最大 0.0430。
-`SmolVLMStage.__call__` 仍然一次一条请求；`max_num_seqs` 默认仍是 1。

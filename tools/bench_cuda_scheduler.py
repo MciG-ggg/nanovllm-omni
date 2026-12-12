@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""Bench ThinkerDecodeSession continuous batching on the CUDA track."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import platform
+import statistics
+import subprocess
+import sys
+import time
+from typing import Any
+
+PROMPT_A = "你好，请用一句话介绍你自己。"
+PROMPT_B = "用一句话介绍北京。"
+# Fork SamplingParams forbids temperature=0; ADR 0026 clamps greedy to 1e-5.
+_GREEDY = 1e-5
+
+
+def _git_commit() -> str:
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        return (
+            subprocess.check_output(
+                ["git", "rev-parse", "--short", "HEAD"],
+                cwd=root,
+                stderr=subprocess.DEVNULL,
+            )
+            .decode()
+            .strip()
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    """Linear percentile. Rank is (n - 1) * pct, same as numpy default."""
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (len(ordered) - 1) * pct
+    low = int(rank)
+    high = min(low + 1, len(ordered) - 1)
+    weight = rank - low
+    return ordered[low] * (1.0 - weight) + ordered[high] * weight
+
+
+def _stats(values: list[float]) -> str:
+    return (
+        f"p50={statistics.median(values):.2f} "
+        f"min={min(values):.2f} max={max(values):.2f} n={len(values)}"
+    )
+
+
+def _runs(values: list[float]) -> str:
+    return " ".join(f"{value:.2f}" for value in values)
+
+
+def _request(token_ids: list[int], max_tokens: int) -> Any:
+    from nanovllm_omni.models.minimind_omni.stage_runner import ThinkerDecode
+
+    return ThinkerDecode(
+        token_ids=token_ids,
+        max_tokens=max_tokens,
+        temperature=_GREEDY,
+        repetition_penalty=1.05,
+        top_p=1.0,
+    )
+
+
+def _encode(tokenizer: Any, text: str) -> list[int]:
+    from nanovllm_omni.models.minimind_omni.stage import _format_prompt
+
+    prompt = _format_prompt(tokenizer, text, open_thinking=False)
+    token_ids = list(tokenizer.encode(prompt, add_special_tokens=False))
+    if not token_ids:
+        raise SystemExit(f"chat template produced no tokens for {text!r}")
+    return token_ids
+
+
+def _build_runner(args: argparse.Namespace) -> tuple[Any, str]:
+    from nanovllm_omni.backend.torch_backend import TorchBackend
+    from nanovllm_omni.engine.stage_runner import _ensure_dist
+    from nanovllm_omni.models.minimind_omni.hf_config import register_minimind_config
+    from nanovllm_omni.models.minimind_omni.thinker import MiniMindThinker
+
+    register_minimind_config()
+    _ensure_dist()
+    backend = TorchBackend(dtype="float16")
+    model_path = backend.model_path(os.path.expanduser(args.model), role="thinker")
+    config = backend.make_config(
+        model_path,
+        dtype="float16",
+        max_num_seqs=args.max_num_seqs,
+        max_num_batched_tokens=args.max_num_batched_tokens,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        max_capture_bs=args.max_capture_bs,
+        trust_remote_code=False,
+    )
+    # bs=1 keeps the CUDA graph. bs>=2 stays eager because capture stops at 1.
+    config.enforce_eager = False
+    runner = backend.make_stage_runner(MiniMindThinker, config)
+    return runner, model_path
+
+
+def _new_session(runner: Any) -> Any:
+    from nanovllm_omni.models.minimind_omni.stage_runner import ThinkerDecodeSession
+
+    # eos_id stays the constructor default. ADR 0026's "13 steps left" is
+    # max_tokens=16 minus the 3 steps already run, so this bench does not
+    # pass the tokenizer eos and does not cut the step budget short.
+    return ThinkerDecodeSession(runner, backend="torch")
+
+
+def _sync() -> None:
+    import torch
+
+    torch.cuda.synchronize()
+
+
+def _generated_lengths(session: Any) -> dict[str, int]:
+    return {
+        session._request_ids[sequence]: len(state.generated)
+        for sequence, state in session._states.items()
+    }
+
+
+def _first_tokens(session: Any, start: float, seen: dict[str, float]) -> None:
+    # step() only returns finished requests. The first token is appended
+    # during prefill and is visible on the session state after step returns.
+    now = time.perf_counter()
+    for sequence, state in session._states.items():
+        request_id = session._request_ids[sequence]
+        if request_id not in seen and state.generated:
+            seen[request_id] = (now - start) * 1000
+
+
+def _step(session: Any) -> tuple[list, float]:
+    # step() syncs CUDA before the forward, so this interval is the step.
+    start = time.perf_counter()
+    finished = session.step()
+    return finished, (time.perf_counter() - start) * 1000
+
+
+def _bench_serial(
+    runner: Any, request: Any, runs: int, warmup: int
+) -> tuple[list[float], list[int], list[float], list[float]]:
+    walls: list[float] = []
+    lengths: list[int] = []
+    steps: list[float] = []
+    decode_steps: list[float] = []
+    for index in range(warmup + runs):
+        _sync()
+        start = time.perf_counter()
+        session = _new_session(runner)
+        session.add(request, "s")
+        run_steps: list[float] = []
+        while session.has_work():
+            _finished, step_ms = _step(session)
+            run_steps.append(step_ms)
+        wall = (time.perf_counter() - start) * 1000
+        length = _generated_lengths(session)["s"]
+        if index < warmup:
+            continue
+        walls.append(wall)
+        lengths.append(length)
+        steps.extend(run_steps)
+        decode_steps.extend(run_steps[1:])
+    return walls, lengths, steps, decode_steps
+
+
+def _bench_join(
+    runner: Any,
+    request_a: Any,
+    request_b: Any,
+    runs: int,
+    warmup: int,
+    join_after: int,
+) -> dict[str, list[float]]:
+    b_latency: list[float] = []
+    walls: list[float] = []
+    a_lengths: list[float] = []
+    b_lengths: list[float] = []
+    for index in range(warmup + runs):
+        _sync()
+        start = time.perf_counter()
+        session = _new_session(runner)
+        session.add(request_a, "a")
+        for _ in range(join_after):
+            if not session.has_work():
+                raise SystemExit("A finished before the join point")
+            _finished, _step_ms = _step(session)
+        arrived = time.perf_counter()
+        session.add(request_b, "b")
+        b_done = None
+        while session.has_work():
+            finished, _step_ms = _step(session)
+            for request_id, _, _ in finished:
+                if request_id == "b":
+                    b_done = time.perf_counter()
+        if b_done is None:
+            raise SystemExit("B did not finish")
+        lengths = _generated_lengths(session)
+        if index < warmup:
+            continue
+        b_latency.append((b_done - arrived) * 1000)
+        walls.append((time.perf_counter() - start) * 1000)
+        a_lengths.append(float(lengths["a"]))
+        b_lengths.append(float(lengths["b"]))
+    return {"b": b_latency, "wall": walls, "a_len": a_lengths, "b_len": b_lengths}
+
+
+def _bench_concurrent(
+    runner: Any,
+    token_ids: list[int],
+    concurrency: int,
+    max_tokens: int,
+    runs: int,
+    warmup: int,
+) -> dict[str, list[float]]:
+    walls: list[float] = []
+    tok_s: list[float] = []
+    ttfts: list[float] = []
+    lengths: list[float] = []
+    steps: list[float] = []
+    decode_steps: list[float] = []
+    requests = [_request(token_ids, max_tokens) for _ in range(concurrency)]
+    for index in range(warmup + runs):
+        session = _new_session(runner)
+        _sync()
+        start = time.perf_counter()
+        for slot, request in enumerate(requests):
+            session.add(request, str(slot))
+        seen: dict[str, float] = {}
+        run_steps: list[float] = []
+        while session.has_work():
+            _finished, step_ms = _step(session)
+            run_steps.append(step_ms)
+            _first_tokens(session, start, seen)
+        wall_ms = (time.perf_counter() - start) * 1000
+        if len(seen) != concurrency:
+            missing = concurrency - len(seen)
+            raise SystemExit(f"n={concurrency} missing first token on {missing} requests")
+        generated = _generated_lengths(session)
+        if index < warmup:
+            continue
+        total_tokens = sum(generated[str(slot)] for slot in range(concurrency))
+        walls.append(wall_ms)
+        tok_s.append(total_tokens / (wall_ms / 1000))
+        ttfts.extend(seen[str(slot)] for slot in range(concurrency))
+        lengths.extend(float(generated[str(slot)]) for slot in range(concurrency))
+        steps.extend(run_steps)
+        decode_steps.extend(run_steps[1:])
+    return {
+        "wall": walls,
+        "tok_s": tok_s,
+        "ttft": ttfts,
+        "lengths": lengths,
+        "step": steps,
+        "decode_step": decode_steps,
+    }
+
+
+def _print_env(args: argparse.Namespace, runner: Any, model_path: str, load_s: float) -> None:
+    import torch
+    from nanovllm.layers import attention as attention
+
+    import nanovllm_omni
+
+    config = runner.config
+    print(f"machine       {platform.platform()}")
+    print(f"python        {sys.version.split()[0]} {sys.executable}")
+    print(f"package       {nanovllm_omni.__file__}")
+    print(f"torch         {torch.__version__}")
+    print(f"gpu           {torch.cuda.get_device_name(0)}")
+    print(f"flash_attn    {attention._HAS_FLASH_ATTN}")
+    print(f"commit        {_git_commit()}")
+    print(f"model         {os.path.expanduser(args.model)}")
+    print(f"thinker_dir   {model_path}")
+    print(f"dtype         {config.hf_config.dtype}")
+    print(f"load_s        {load_s:.1f}")
+    print(f"max_capture_bs {config.max_capture_bs}")
+    print(f"enforce_eager {config.enforce_eager}")
+    graphs = sorted(getattr(runner.model_runner, "graphs", {}) or {})
+    print(f"graphs        {graphs}")
+    print(f"dynamo_cache  {torch._dynamo.config.cache_size_limit}")
+    print(f"steady_allocated_mib {torch.cuda.memory_allocated() / 2**20:.1f}")
+    print(f"steady_reserved_mib {torch.cuda.memory_reserved() / 2**20:.1f}")
+    print(f"max_num_seqs  {config.max_num_seqs}")
+    print(f"max_num_batched_tokens {config.max_num_batched_tokens}")
+    print(f"gpu_memory_utilization {config.gpu_memory_utilization}")
+    print(f"max_model_len {config.max_model_len}")
+    print(f"kvcache_blocks {config.num_kvcache_blocks} x {config.kvcache_block_size}")
+    print(f"config_eos    {config.eos}")
+    print(f"runs/warmup   {args.runs}/{args.warmup}")
+    print(
+        "sampling      "
+        f"temperature={_GREEDY} repetition_penalty=1.05 top_p=1.0 "
+        f"max_tokens={args.max_tokens}"
+    )
+    print(
+        "timing        wall is perf_counter around the session; "
+        "tok/s = generated tokens / wall; "
+        "ttft is submit-to-first-token"
+    )
+    print(flush=True)
+
+
+def _drop_runner(runner: Any) -> None:
+    # Drop the graphs and the NCCL group so the next cap can capture.
+    import gc
+
+    import torch
+    import torch.distributed as dist
+
+    model_runner = runner.model_runner
+    if not model_runner.enforce_eager:
+        del model_runner.graphs, model_runner.graph_pool
+    del runner
+    gc.collect()
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    if dist.is_initialized():
+        dist.destroy_process_group()
+
+
+def _run_cap(args: argparse.Namespace) -> None:
+    import torch
+
+    print(f"cap {args.max_capture_bs}", flush=True)
+    print("loading thinker", flush=True)
+    load_start = time.perf_counter()
+    runner, model_path = _build_runner(args)
+    load_s = time.perf_counter() - load_start
+    _print_env(args, runner, model_path, load_s)
+
+    from nanovllm_omni.models.minimind_omni.stage import _load_tokenizer
+
+    tokenizer = _load_tokenizer(model_path)
+    ids_a = _encode(tokenizer, PROMPT_A)
+    ids_b = _encode(tokenizer, PROMPT_B)
+    print(f"prompt_a_text {PROMPT_A}")
+    print(f"prompt_b_text {PROMPT_B}")
+    print(f"prompt_a_len  {len(ids_a)}")
+    print(f"prompt_b_len  {len(ids_b)}")
+    print(flush=True)
+
+    request_a = _request(ids_a, args.max_tokens)
+    request_b = _request(ids_b, args.max_tokens)
+
+    print("shape serial_a", flush=True)
+    serial_a, serial_a_len, serial_a_steps, serial_a_decode = _bench_serial(
+        runner, request_a, args.runs, args.warmup
+    )
+    print(f"serial_a      {_stats(serial_a)} tokens={serial_a_len}")
+    print(f"serial_a_runs {_runs(serial_a)}")
+    print(f"serial_a_step {_stats(serial_a_steps)}")
+    print(f"serial_a_decode_step {_stats(serial_a_decode)}")
+
+    print("shape serial_b", flush=True)
+    serial_b, serial_b_len, serial_b_steps, serial_b_decode = _bench_serial(
+        runner, request_b, args.runs, args.warmup
+    )
+    print(f"serial_b      {_stats(serial_b)} tokens={serial_b_len}")
+    print(f"serial_b_runs {_runs(serial_b)}")
+    print(f"serial_b_step {_stats(serial_b_steps)}")
+    print(f"serial_b_decode_step {_stats(serial_b_decode)}")
+
+    print("shape join", flush=True)
+    join = _bench_join(runner, request_a, request_b, args.runs, args.warmup, args.join_after)
+    print(f"join_b        {_stats(join['b'])} tokens={ [int(v) for v in join['b_len']] }")
+    print(f"join_b_runs   {_runs(join['b'])}")
+    print(f"join_wall     {_stats(join['wall'])} a_tokens={[int(v) for v in join['a_len']]}")
+    print(f"join_wall_runs {_runs(join['wall'])}")
+    ratio = statistics.median(join["b"]) / statistics.median(serial_b)
+    print(f"join_over_serial_b {ratio:.3f}")
+    # A has max_tokens - join_after steps left. Spread serial A's wall
+    # evenly across its steps, then add serial B. This is the ADR 0026
+    # "wait for A to drain" figure. It is a formula, not a measurement.
+    remaining = args.max_tokens - args.join_after
+    drain_ms = (remaining / args.max_tokens) * statistics.median(serial_a)
+    drain_ms += statistics.median(serial_b)
+    print(
+        f"drain_wait_estimated_ms {drain_ms:.2f} "
+        f"formula=(max_tokens-join_after)/max_tokens*serial_a_p50+serial_b_p50 "
+        f"note=derived_not_measured"
+    )
+    print(flush=True)
+
+    print("concurrency   n copies of prompt A, submitted together", flush=True)
+    levels = [int(part) for part in args.concurrency.split(",") if part]
+    for level in levels:
+        print(f"shape concurrent_{level}", flush=True)
+        try:
+            result = _bench_concurrent(
+                runner, ids_a, level, args.max_tokens, args.runs, args.warmup
+            )
+        except torch.OutOfMemoryError as exc:
+            print(f"concurrent_{level} FAILED OutOfMemoryError: {exc}")
+            torch.cuda.empty_cache()
+            continue
+        print(
+            f"concurrent_{level} wall {_stats(result['wall'])} " f"tok_s {_stats(result['tok_s'])}"
+        )
+        print(
+            f"concurrent_{level}_ttft p50={statistics.median(result['ttft']):.2f} "
+            f"p99={_percentile(result['ttft'], 0.99):.2f} "
+            f"min={min(result['ttft']):.2f} max={max(result['ttft']):.2f} "
+            f"n={len(result['ttft'])}"
+        )
+        print(f"concurrent_{level}_step {_stats(result['step'])}")
+        print(f"concurrent_{level}_decode_step {_stats(result['decode_step'])}")
+        print(f"concurrent_{level}_wall_runs {_runs(result['wall'])}")
+        print(f"concurrent_{level}_tok_s_runs {_runs(result['tok_s'])}")
+        print(f"concurrent_{level}_ttft_runs {_runs(result['ttft'])}")
+        print(f"concurrent_{level}_tokens {[int(v) for v in result['lengths']]}")
+        print(flush=True)
+
+    print(f"peak_allocated_mib {torch.cuda.max_memory_allocated() / 2**20:.1f}")
+    print(f"peak_reserved_mib {torch.cuda.max_memory_reserved() / 2**20:.1f}")
+    print(f"allocated_mib {torch.cuda.memory_allocated() / 2**20:.1f}")
+    print(flush=True)
+    _drop_runner(runner)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", default=os.path.expanduser("~/models/minimind-3o"))
+    parser.add_argument("--max-tokens", type=int, default=16)
+    parser.add_argument("--join-after", type=int, default=3)
+    parser.add_argument("--warmup", type=int, default=1)
+    parser.add_argument("--runs", type=int, default=7)
+    parser.add_argument("--max-num-seqs", type=int, default=8)
+    parser.add_argument("--max-num-batched-tokens", type=int, default=512)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.6)
+    parser.add_argument("--max-capture-bs", type=int, default=1)
+    parser.add_argument(
+        "--caps",
+        default="",
+        help="comma-separated capture caps, run in one process; default is --max-capture-bs",
+    )
+    parser.add_argument("--concurrency", default="1,2,4,8")
+    args = parser.parse_args()
+    levels = [int(part) for part in args.concurrency.split(",") if part]
+    if any(level < 1 for level in levels):
+        raise SystemExit(f"concurrency must be positive, got {levels}")
+    caps = (
+        [int(part) for part in args.caps.split(",") if part] if args.caps else [args.max_capture_bs]
+    )
+    if any(cap < 1 for cap in caps):
+        raise SystemExit(f"capture caps must be positive, got {caps}")
+    for index, cap in enumerate(caps):
+        args.max_capture_bs = cap
+        _run_cap(args)
+        if index + 1 < len(caps):
+            time.sleep(1)
+
+
+if __name__ == "__main__":
+    main()

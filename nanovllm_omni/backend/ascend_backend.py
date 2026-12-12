@@ -33,10 +33,12 @@ class AscendBackend:
 
     @property
     def capabilities(self) -> BackendCapabilities:
-        # npu_fusion_attention takes actual_seq_qlen/kvlen, so one forward
-        # can carry ragged sequences once milestone 2 lands. Graph capture
-        # is not planned yet.
-        return BackendCapabilities(varlen=True, graph=False, max_batch=None)
+        # Milestone 1 is single-sequence: AscendAttention raises on multi-row
+        # prefill/decode and on block_tables. Until milestone 2 lands, varlen
+        # must stay False so no caller tries to batch. Prefix cache is not
+        # wired on Ascend either (the CUDA track hits it inside one session).
+        # Graph capture is not planned.
+        return BackendCapabilities(varlen=False, graph=False, max_batch=None)
 
     def make_config(self, model_path: str, **kwargs: Any) -> Any:
         """Build the fork ``Config`` for one stage."""

@@ -26,7 +26,7 @@ def test_ascend_capabilities() -> None:
     assert backend.name == "ascend"
     assert backend.device == "npu"
     assert backend.dtype == "bfloat16"
-    assert backend.capabilities.varlen is True
+    assert backend.capabilities.varlen is False
     assert backend.capabilities.graph is False
     assert backend.capabilities.max_batch is None
 

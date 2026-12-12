@@ -87,18 +87,25 @@ ADR 0014 把轨道数定在两条：3050（CUDA）与 Mac（MLX）。两条都�
 - **不跨机相减**（ADR 0014）：3050 与 910B 的数字只并列；精度也不同
   （fp16 vs bf16），结果文档要写明。
 
+## 实现差距（2026-12-12 复核）
+
+ADR 0028 的两段式里程碑，代码只落了第一段（bs=1）。
+
+- **`capabilities.varlen` 原先声明 `True` 是假契约**：`ascend_attention.py:45-46`（多序列 prefill）与 `:51-52`（多序列 decode）都直接 `NotImplementedError`。2026-12-12 改成 `varlen=False`，等里程碑 2 落地再翻回。
+- **前缀缓存不支持，CUDA 轨支持，能力不对等**：`ascend_attention.py:41-43` 对 `block_tables` 直接 `NotImplementedError("prefix cache / chunked prefill is not wired on Ascend yet")`。CUDA 轨 2026-12-12 实测同 session 内 `can_allocate=2`、cached 512/768 token（`docs/perf/cuda-pareto-2026-12-12.md`）。Ascend 这条路上这条能力是 0，不能把 CUDA 的前缀缓存结论搬过来。
+- **paged KV 双份显存**：`model_runner.py:234-244` 仍按 `num_blocks` 分配 paged KV，`AscendAttention:36` 完全不用，自己维护连续缓存。ADR 原文已列为「未验证」；上卡确认可接受或改为跳过。
+- **`import triton` 不是当前 Ascend 路径的硬阻塞**：2026-12-12 在 Mac 上用 `sys.modules['triton']=None` 模拟缺失，`nanovllm_omni.backend`、`engine.stage_runner`、`models.minimind_omni.stage`、`backend.ascend_attention`、`bench.env` 全部 import 成功；断点只在 `nanovllm.layers.attention` 和 `nanovllm.models.qwen3`。当前 Ascend 注入 `attention_cls=AscendAttention`，不走 fork attention，也不 import qwen3。风险是条件性的：将来若有代码 import qwen3 或退回 fork Attention，才会炸。
+- **里程碑 2 还差**：多序列 prefill 的 `actual_seq_qlen` 按 `cu_seqlens_q` 差分、多序列 decode 按 `context_lens` 分段、连续 KV 从 `torch.cat` 换成预分配 buffer、`block_tables` 行为、paged KV 双份显存、stage 层多序列打通。
+
 ## 未验证
 
-- `torch_npu.npu_fusion_attention` 在 910B 上的 varlen 参数与 decode 单 query
-  行为；GQA 头数是否原生支持（否则要 `repeat_interleave`）；`sparse_mode=3`
-  在 TND prefill 的因果语义是否与 fork 的 SDPA 一致。
-- fork 的 `allocate_paged_kv_cache` 仍会给 `AscendAttention` 赋 paged 张量；
-  本类忽略并自建连续缓存，但显存被占了一份，上卡确认可接受或改为跳过。
-- CANN / `torch_npu` 的具体可用版本与镜像。
-- `torch.npu.Event` / `synchronize` / `max_memory_allocated` 是否与 CUDA API
-  一一对应。
-- 连续 KV 相对 paged 在 NPU 上的实测差异：上游只给了「padded page 回退」的
-  方向，没有我们的尺寸。
-- `import triton` 在 NPU 环境是否可用（triton-ascend）；不可用时 fork 的
-  模块级 import 是否需要 try/except。
-- NPU 轨是否需要 token 级判据；MLX 的三档判据是否适用。
+每条前面标类别：已部分落地 / 已确认未修 / 已确认（非阻塞当前路径）/ 未验证。
+
+- **已部分落地**：`torch_npu.npu_fusion_attention` 在 910B 上的 varlen 参数与 decode 单 query 行为；GQA 头数是否原生支持（否则要 `repeat_interleave`）；`sparse_mode=3` 在 TND prefill 的因果语义是否与 fork 的 SDPA 一致。`ascend_attention.py:91-93` 已经写了 `actual_seq_qlen/kvlen` 与 `sparse_mode`，但当前恒喂单段；真卡行为未验证。
+- **已确认未修**：fork 的 `allocate_paged_kv_cache` 仍会给 `AscendAttention` 赋 paged 张量；本类忽略并自建连续缓存，但显存被占了一份，上卡确认可接受或改为跳过。
+- **未验证**：CANN / `torch_npu` 的具体可用版本与镜像。
+- **未验证**：`torch.npu.Event` / `synchronize` / `max_memory_allocated` 是否与 CUDA API 一一对应。
+- **未验证**：连续 KV 相对 paged 在 NPU 上的实测差异：上游只给了「padded page 回退」的方向，没有我们的尺寸。
+- **已确认（非阻塞当前路径）**：`import triton` 不是当前 Ascend 路径的阻塞。2026-12-12 在 Mac 上用 `sys.modules['triton']=None` 模拟缺失实测，`nanovllm_omni.backend` / `engine.stage_runner` / `models.minimind_omni.stage` / `backend.ascend_attention` / `bench.env` 全部 import 成功；断点只在 `nanovllm.layers.attention` 与 `nanovllm.models.qwen3`，当前接线两条都不走。
+- **未验证**：NPU 环境里 triton-ascend 是否可用（探针第 C13 项），未在真卡上跑。
+- **未验证**：NPU 轨是否需要 token 级判据；MLX 的三档判据是否适用。

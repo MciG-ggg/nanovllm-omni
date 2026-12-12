@@ -17,6 +17,7 @@ the part that has to hold on a machine without mlx.
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -61,7 +62,7 @@ def test_capabilities_are_the_mlx_vlm_ones() -> None:
 
     assert capabilities.varlen is False
     assert capabilities.graph is True
-    assert capabilities.max_batch == 1
+    assert capabilities.max_batch is None
 
 
 def test_a_cuda_device_request_lands_on_the_mlx_gpu() -> None:
@@ -81,6 +82,8 @@ def test_prefill_returns_one_full_vocabulary_logit_row(stage) -> None:
     mx = pytest.importorskip("mlx.core")
 
     input_ids, pixel_values = stage.vlm.encode("Say hello.", [])
+    stage.stage_runner._cache = None
+    stage.stage_runner._left_padding = [0]
 
     logits = stage.stage_runner.forward(input_ids, None, True)
 
@@ -111,3 +114,46 @@ def test_greedy_decode_describes_a_solid_red_image(stage) -> None:
 
     assert text.strip()
     assert "red" in text.lower()
+
+
+def test_batched_greedy_token_matches_the_solo_row(stage) -> None:
+    """Greedy argmax matches a solo row. fp16 SDPA is not bit-exact once batched."""
+    mx = pytest.importorskip("mlx.core")
+
+    prompts = [
+        stage.vlm.encode(text, [])[0][0].tolist()
+        for text in ("Say hello.", "Hi", "Count to three.")
+    ]
+    runner = stage.stage_runner
+
+    def prefill_and_decode(token_lists: list[list[int]]):
+        runner._cache = None
+        sequences = [
+            SimpleNamespace(token_ids=list(tokens), last_token=None) for tokens in token_lists
+        ]
+        prefill_ids, prefill_positions = runner.prepare_prefill(sequences)
+        prefill_logits = runner.forward(prefill_ids, prefill_positions, True)
+        mx.eval(prefill_logits)
+        chosen = [int(mx.argmax(prefill_logits[row]).item()) for row in range(len(sequences))]
+        for sequence, token in zip(sequences, chosen, strict=True):
+            sequence.token_ids.append(token)
+            sequence.last_token = token
+        decode_ids, decode_positions = runner.prepare_decode(sequences)
+        decode_logits = runner.forward(decode_ids, decode_positions, False)
+        mx.eval(decode_logits)
+        return prefill_logits, decode_logits
+
+    def argmax_row(logits, row: int) -> int:
+        return int(mx.argmax(logits[row]).item())
+
+    solo = [prefill_and_decode([prompt]) for prompt in prompts]
+    for batch in (2, 4):
+        prefill_logits, decode_logits = prefill_and_decode(prompts[:1] * batch)
+        for row in range(batch):
+            assert argmax_row(prefill_logits, row) == argmax_row(solo[0][0], 0)
+            assert argmax_row(decode_logits, row) == argmax_row(solo[0][1], 0)
+
+    ragged_prefill, ragged_decode = prefill_and_decode(prompts)
+    for row, (prefill_logits, decode_logits) in enumerate(solo):
+        assert argmax_row(ragged_prefill, row) == argmax_row(prefill_logits, 0)
+        assert argmax_row(ragged_decode, row) == argmax_row(decode_logits, 0)

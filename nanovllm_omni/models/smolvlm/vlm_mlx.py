@@ -48,12 +48,7 @@ class MlxVlmConfig:
 
 
 class MlxVlmStageRunner(MlxRunnerBase):
-    """Runs SmolVLM AR steps on mlx-vlm's MLX model.
-
-    One sequence per forward: the merged image embedding is built for a
-    single prompt and MLX's KV cache is dense, so a ragged batch has
-    nowhere to go.
-    """
+    """Dense left-padded SmolVLM steps. Mask path: ``docs/dev/mlx-track.md`` Gotchas."""
 
     def __init__(self, model_class: type, config: MlxVlmConfig) -> None:
         import mlx.core as mx
@@ -75,16 +70,6 @@ class MlxVlmStageRunner(MlxRunnerBase):
         # ``MlxVlmSupport.seed`` seeds the process-global MLX stream.
         self._owns_sample_key = False
 
-    def prepare_prefill(self, seqs: list[Any]) -> tuple[Any, Any]:
-        """Prompt ids for the one sequence, plus its positions."""
-        _only(seqs)
-        return super().prepare_prefill(seqs)
-
-    def prepare_decode(self, seqs: list[Any]) -> tuple[Any, Any]:
-        """The last token of the sequence, plus its position."""
-        _only(seqs)
-        return super().prepare_decode(seqs)
-
     def forward(
         self,
         input_ids: Any,
@@ -92,24 +77,39 @@ class MlxVlmStageRunner(MlxRunnerBase):
         is_prefill: bool,
         inputs_embeds: Any | None = None,
     ) -> Any:
-        """Run the text decoder for one step; returns the last-position logits."""
+        """Run one dense step; returns the last-position logits ``[B, vocab]``."""
         if is_prefill:
-            from mlx_vlm.models.cache import make_prompt_cache
+            num_rows = int(input_ids.shape[0])
+            if num_rows != len(self._left_padding):
+                raise ValueError(
+                    f"input_ids has {num_rows} rows, but left_padding has "
+                    f"length {len(self._left_padding)}"
+                )
+            from mlx_vlm.models.cache import BatchKVCache
 
-            self._cache = make_prompt_cache(self._model.language_model)
-        elif self._cache is None:
-            # A decode step without a prefill would feed one token into an
-            # empty cache and return plausible-looking garbage.
+            new_cache = [
+                BatchKVCache(self._left_padding)
+                for _ in range(len(self._model.language_model.layers))
+            ]
+            outputs = self._language_forward(input_ids, inputs_embeds, new_cache)
+            self._cache = new_cache
+            return outputs.logits[:, -1, :]
+        if self._cache is None:
             raise RuntimeError("the MLX VLM backend needs a prefill before its first decode step")
-        if inputs_embeds is not None:
-            embeds = (
-                self._mx.expand_dims(inputs_embeds, 0) if inputs_embeds.ndim == 2 else inputs_embeds
-            )
-            outputs = self._model.language_model(input_ids, inputs_embeds=embeds, cache=self._cache)
-        else:
-            outputs = self._model.language_model(input_ids, cache=self._cache)
-        # MLX's cache carries the RoPE offset, so ``positions`` is not consumed.
+        outputs = self._language_forward(input_ids, inputs_embeds, self._cache)
         return outputs.logits[:, -1, :]
+
+    def _language_forward(self, input_ids: Any, inputs_embeds: Any | None, cache: Any) -> Any:
+        """The text decoder. Rank-2 embeds are one unpadded sequence."""
+        if inputs_embeds is None:
+            return self._model.language_model(input_ids, cache=cache)
+        if inputs_embeds.ndim == 2:
+            if int(input_ids.shape[0]) != 1:
+                raise ValueError(
+                    "a rank-2 inputs_embeds is one sequence; pass [B, T, H] for a batch"
+                )
+            inputs_embeds = self._mx.expand_dims(inputs_embeds, 0)
+        return self._model.language_model(input_ids, inputs_embeds=inputs_embeds, cache=cache)
 
 
 class MlxVlmSupport:
@@ -162,13 +162,6 @@ class MlxVlmSupport:
         return features.reshape(-1, features.shape[-1])
 
 
-def _only(seqs: list[Any]) -> Any:
-    """The one sequence this runner carries; MLX has no ragged batch here."""
-    if len(seqs) != 1:
-        raise ValueError(f"the MLX VLM runner runs one sequence per forward, got {len(seqs)}")
-    return seqs[0]
-
-
 @dataclass(frozen=True)
 class MlxVlmBackend:
     """MLX-VLM on Apple Silicon."""
@@ -187,7 +180,9 @@ class MlxVlmBackend:
         return BackendCapabilities(
             varlen=False,
             graph=True,
-            max_batch=1,
+            # ADR 0025 left this at 1. A dense batch is the whole point of
+            # the runner now; the stage still defaults to one sequence.
+            max_batch=None,
             dense_kv=True,
         )
 

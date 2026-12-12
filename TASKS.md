@@ -135,18 +135,19 @@ ADR 0018 定了三步，顺序是「权重 mmap → 量化 → KV cache SSD」�
   ADR 0027：decode 侧都没有划算的证据，prefill 侧先不做。
   证据：`docs/adr/0023-mlx-track-order.md`「未做」
 
-- [ ] **MX-3 `MlxVlmBackend` 只能单序列，要能批**
-  `max_batch=1`（`nanovllm_omni/models/smolvlm/vlm_mlx.py:220`），单序列没有调度可言。
-  ADR 0025 边界里明确「不改 `MlxVlmBackend`」。
-  依赖：CB-3（要有 join 机制）。
-  证据：`nanovllm_omni/models/smolvlm/vlm_mlx.py:220`
+- [x] **MX-3 `MlxVlmBackend` 只能单序列，要能批**
+  `max_batch` 从 1 改成 `None`。prefill 用 mlx-vlm 的 `BatchKVCache`（含 bs=1）。
+  这是越过 ADR 0025 「不改 `MlxVlmBackend`」的一步：单序列出不了 Mac 轨的批数字。
+  `deploy` 的 `max_num_seqs` 仍是 1，`SmolVLMStage.__call__` 仍是一条请求。
+  greedy argmax 与单行一致；logits 不逐位（fp16 SDPA，bs=4 prefill max\|diff\|=0.03125）。
+  数字：`docs/dev/mlx-track.md`。证据：`tests/test_mlx_vlm.py`。
 
 - [x] **MX-4 抽 `MlxRunnerBase`，消掉两个 MLX runner 的重复**
   同名方法是 10 个，不是 14。公共部分在 `backend/mlx_runner_base.py`：
   `prepare_prefill` / `prepare_decode` / `prepare_sample` / `sample` /
   `set_context` / `reset_context` / `bridge_hidden` / `model`。
   子类仍各自实现 `__init__` 与 `forward`。VLM 的 `prepare_prefill` /
-  `prepare_decode` 只加单序列检查；它的 `sample` 不持有自己的 RNG key
+  `prepare_decode` 不再加单序列检查；它的 `sample` 不持有自己的 RNG key
   （`_owns_sample_key = False`），因为 `MlxVlmSupport.seed` 种的是全局流。
   证据：`tests/test_mlx_backend.py`、`tests/test_mlx_vlm.py`
 

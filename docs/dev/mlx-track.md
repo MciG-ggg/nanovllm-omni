@@ -194,6 +194,8 @@ mx.fast.scaled_dot_product_attention(q, k, v, *, scale, mask=...)
 - **左补齐必须配 `BatchKVCache`。** 它的 `offset` 是逐行数组（初值
   `-left_padding`），真实 token 因此拿到 0..len-1 的 RoPE 位置，pad 列由
   `make_mask` 屏蔽。换成普通 `KVCache` 会让每条序列的位置都从补齐后的长度起算。
+- **SmolVLM 的 bs=1 也走 mlx-vlm `BatchKVCache`。** 单行 `KVCache.make_mask` 在 prefill 返回
+  字符串 `"causal"`，`BatchKVCache` 返回显式左补齐 mask；两条路径的 logits 不逐位相同。
 - **`mlx_lm.models.base` 在 0.32.2 里没有 `Model` 类。** 模型类在各
   `mlx_lm.models.<arch>` 模块里；缓存类在 `mlx_lm.models.cache`。
 - **没有 varlen。** `mx.fast.scaled_dot_product_attention` 不接受 `cu_seqlens`。
@@ -212,3 +214,24 @@ mx.fast.scaled_dot_product_attention(q, k, v, *, scale, mask=...)
   MLX backend 不能拿它——MLX 走统一内存的 GPU。
 - **内存上限 11.84 GiB。** 当前 thinker 峰值 214.5 MiB（4 行 dense batch）。
   加模型前先看 `mx.get_peak_memory()`；Air 无风扇，长时间跑会热降频。
+
+## SmolVLM 文本解码的 dense batch（2026-12-12）
+
+机器 MacBook Air / Apple M2 / 16 GB。mlx 0.32.4、mlx-vlm 0.7.12、torch 2.11.0。
+权重 `~/models/smolvlm-500m-instruct`，`float16`，cache 是 mlx-vlm `BatchKVCache`。
+输入是文本 `Say hello.`（11 个 prompt token）。没有图。没有调 `sample()`，
+所以这里没有 `engine/sampling.py` 的 numpy 中转。warmup 2，runs 5，取 p50。
+TTFT 是 `prepare_prefill` + `forward` + `mx.eval`。
+decode 是同一条 greedy token 再跑 32 步（`prepare_decode` + `forward` + `mx.eval` +
+`argmax`），吞吐 = `32 * bs / p50`。
+
+| bs | TTFT p50 | decode p50 | tok/s |
+|---:|---:|---:|---:|
+| 1 | 19.891 ms | 440.511 ms | 72.64 |
+| 2 | 21.327 ms | 658.311 ms | 97.22 |
+| 4 | 26.755 ms | 673.084 ms | 190.17 |
+
+greedy argmax 与单行一致（同一句重复，以及长度 11/9/12 的参差批）。
+logits 不逐位：bs=2 的 prefill 是 0，decode max\|diff\|=0.0234375；
+bs=4 的 prefill 与 decode 都是 0.03125。参差 prefill 最大 0.0410，decode 最大 0.0430。
+`SmolVLMStage.__call__` 仍然一次一条请求；`max_num_seqs` 默认仍是 1。

@@ -174,16 +174,16 @@ class SmolLM2DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # First layer: residual is None, the fork RMSNorm returns a bare
-        # tensor; subsequent layers pass residual through and get a
-        # (tensor, residual) pair back. Use the (hidden, residual) tuple
-        # form everywhere once the first layer has produced a residual
-        # pair; initialise residual = hidden_states for the first call so
-        # add_rms_forward's `x.add_(residual.float())` has something to add
-        # (it adds the previous residual to the new hidden states).
+        # vLLM's Llama first-layer branch: residual starts at the layer
+        # input, but the input norm is a pure norm. Passing the same
+        # tensor as both x and residual would compute norm(2x) and leave
+        # a doubled residual (RMSNorm is scale-invariant, so the norm
+        # hides the bug; the next residual add does not).
         if residual is None:
             residual = hidden_states
-        hidden_states, residual = self.input_layernorm(hidden_states, residual)
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
         hidden_states = self.self_attn(positions, hidden_states)
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         hidden_states = self.mlp(hidden_states)

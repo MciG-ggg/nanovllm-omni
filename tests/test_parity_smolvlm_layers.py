@@ -78,6 +78,16 @@ def _capture(module, store: dict, name: str, combine) -> None:
     module.register_forward_hook(hook)
 
 
+def _capture_pre(module, store: dict, name: str, combine) -> None:
+    def hook(_module, inputs):
+        value = combine(inputs)
+        if isinstance(value, tuple):
+            value = value[0]
+        store[name] = value.detach().float().cpu()
+
+    module.register_forward_pre_hook(hook)
+
+
 def _squeeze(value: torch.Tensor) -> torch.Tensor:
     return value.squeeze(0) if value.dim() == 3 else value
 
@@ -119,6 +129,10 @@ def test_smolvlm_layerwise_divergence() -> None:
     print(f"ascend_attention={ascend_attention.__file__}")
     attn = our_text.layers[0].self_attn.attn
     print(f"attention class={type(attn).__module__}.{type(attn).__name__}")
+    for name in ("input_layernorm", "post_attention_layernorm"):
+        ours_w = getattr(our_text.layers[0], name).weight.detach().float().cpu()
+        ref_w = getattr(hf_text.layers[0], name).weight.detach().float().cpu()
+        print(f"weight {name} maxdiff={(ours_w - ref_w).abs().max().item():.6f}")
 
     ours: dict[str, torch.Tensor] = {}
     ref: dict[str, torch.Tensor] = {}
@@ -138,11 +152,23 @@ def test_smolvlm_layerwise_divergence() -> None:
             f"{prefix}.post_norm",
             _first,
         )
+        _capture_pre(
+            our_layer.post_attention_layernorm,
+            ours,
+            f"{prefix}.post_in",
+            lambda inputs: inputs[0] + inputs[1],
+        )
         _capture(
             hf_layer.post_attention_layernorm,
             ref,
             f"{prefix}.post_norm",
             _first,
+        )
+        _capture_pre(
+            hf_layer.post_attention_layernorm,
+            ref,
+            f"{prefix}.post_in",
+            lambda inputs: inputs[0],
         )
         _capture(our_layer.mlp, ours, f"{prefix}.mlp", _first)
         _capture(hf_layer.mlp, ref, f"{prefix}.mlp", _first)
@@ -182,6 +208,7 @@ def test_smolvlm_layerwise_divergence() -> None:
             [
                 f"{prefix}.input_norm",
                 f"{prefix}.attn",
+                f"{prefix}.post_in",
                 f"{prefix}.post_norm",
                 f"{prefix}.mlp",
                 f"{prefix}.out",

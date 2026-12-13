@@ -40,9 +40,13 @@
 
 > **2026-12-13 更正（smolvla 的 dtype）**：原文写「fp32（加载器固定）」不准确。
 > `nanovllm_omni/models/smolvla/policy.py:64-66` 只向 `SmolVLAPolicy.from_pretrained`
-> 传 `strict` / `local_files_only`，**不传 dtype**；checkpoint 张量以 BF16 为主
-> （Code 核实：746 个 BF16 + 42 个 F32；本机无该 checkpoint，此分布**未复核**），
-> 运行时 dtype 由 lerobot 决定，**本次测量也没有记录实际运行 dtype**。
+> 传 `strict` / `local_files_only`，**不传 dtype**，运行时 dtype 由 lerobot 按 checkpoint
+> 张量决定；**本次测量没有记录实际运行 dtype**。
+> 另一条旁证（**不同 checkpoint，不能直接替换本文结论**）：Code 在**昇腾卡上的
+> `smolvla_libero` checkpoint** 上数到 **746 个 BF16 + 42 个 F32** 张量。但**那不是本文
+> 当时用的 checkpoint**（本地 `~/models/smolvla_libero` 那批才是），所以本次只能更正
+> **「fp32（加载器固定）」这个说法不成立**；**不能**据此断言「本文当时的 checkpoint
+> 也是混合 dtype」——那需要当时的 checkpoint 才能确认。
 > 上表数字按原值保留，**不因此重测**：smolvla 走 lerobot 的
 > `policy.model.vlm_with_expert.forward`，**不经过 fork 的 `RMSNorm`**，所以不受
 > 2026-12-13 那次 `RMSNorm` fp32 修复（子模块 `4c6e354`）影响。

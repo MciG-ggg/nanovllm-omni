@@ -12,6 +12,9 @@ torch_npu 2.11.0.post3 / transformers 5.15.0 / bf16。
 
 机器：1 × **910B2**（65536 MB HBM，`npu-smi` 25.2.1）、Ubuntu 22.04.5 / aarch64 / 21 核 / 2 TB 内存。
 
+按撞到的顺序排。**第一条（transformers 版本）是「真卡跑不起来」的第一道门**——
+它不是精度问题，是直接 import 阶段就报错。
+
 | 坑 | 症状 | 正确做法 |
 |---|---|---|
 | **transformers 版本** | pip 默认装成 5.27.1，报 `Idefics3VisionConfig has no attribute vision_use_head` | 钉 **5.15.0**（与 WSL 一致） |

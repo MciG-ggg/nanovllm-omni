@@ -53,7 +53,7 @@
   `test_mlx_session_returns_a_finished_request_before_the_slow_one`。
 
 - [x] **CB-5 修 ADR 0014 的措辞**
-  `docs/adr/0014-dual-track-targets.md:13-15` 现在写「真 continuous batching
+  `docs/adr/0014-dual-track-targets.md` 的「问题」小节现在写「真 continuous batching
   （调度器每步重选，请求可中途加入、完成即离场，ADR 0026）+ bs=1 图捕获」，
   并注明 CB 默认关闭。ADR 0025 的「还没做到」一节同步改成「已接上」，
   ADR 0012 §4 与「边界」加了更新注记。
@@ -112,7 +112,7 @@ ADR 0018 定了三步，顺序是「权重 mmap → 量化 → KV cache SSD」�
 - [ ] **BM-2 重测四族显存，把 4GB 约束从代码里解掉**
   ADR 0006 记了四族在 3050 上的占用（minimind_omni 峰值 1086.7 MiB，smolvlm 1922.1 MiB，
   sd_turbo 3097.6 MiB，smolvla 1217.6 MiB）。`smolvla` 的 803 MiB 差异**至今未解释**。
-  证据：`docs/adr/0006-four-family-vram-2026-10-30.md:77`（明说「尚未解释」）
+  证据：`docs/adr/0006-four-family-vram-2026-10-30.md` 的「与旧记录的交叉验证」小节（明说「尚未解释」）
 
 - [x] **BM-3 重新定图捕获策略**
   归因是 dynamo cache，不是共 pool 换归约顺序。`torch._dynamo` 默认 `cache_size_limit=8`
@@ -131,7 +131,7 @@ ADR 0018 定了三步，顺序是「权重 mmap → 量化 → KV cache SSD」�
   **kernel 尚未接进 `MlxStageRunner`**。ADR 0023 明确记了这条「未做」。
   **ADR 0027 实测后暂缓**：paged kernel 每 head-key 比 MLX SDPA 贵 1.5–21 倍，
   16 个格子里 paged 一个都没赢。门槛：paged 成本要低于 SDPA 的一半才接。
-  证据：`docs/adr/0023-mlx-track-order.md:101`、`docs/adr/0023-mlx-track-order.md`「未做」
+  证据：`docs/adr/0023-mlx-track-order.md` 的「实施记录（2026-11-09）」小节与「未做」小节
 
 - [ ] **MX-2 写 prefill 的 varlen kernel**
   ADR 0021 的自研最小集里，decode 已做、prefill 没写。ADR 0023「未做」明列。
@@ -197,7 +197,7 @@ ADR 0018 定了三步，顺序是「权重 mmap → 量化 → KV cache SSD」�
 
 - [ ] **DR-4 ADR 0006 的 `smolvla` 803 MiB 差异未解释**
   ADR 0006 自己标了「尚未解释」。
-  证据：`docs/adr/0006-four-family-vram-2026-10-30.md:77`
+  证据：`docs/adr/0006-four-family-vram-2026-10-30.md` 的「与旧记录的交叉验证」小节
 
 - [x] **DR-5 ADR 0022 的 P1 判据「逐位相同」与同一份 ADR 的技术结论冲突** —— 已修（`384b488`）
   原 P1 要求两臂 `audio_codes` 逐位相同，但 ADR 0022 自己的修正段承认重写版只算最后
@@ -205,7 +205,7 @@ ADR 0018 定了三步，顺序是「权重 mmap → 量化 → KV cache SSD」�
   kernel 导致 bit 漂移——**一个正确实现可能过不了这个 P1**。改成 ADR 0021 已定的三档
   （EXACT / TOP_K_MATCH / FAIL）：逐位相同仍是 EXACT 档，是首选结果，放宽的是通过条件
   不是期望值。测试同步，并补了纯 CPU 的合成 logits 用例验证判据本身。
-  证据：`docs/adr/0022-talker-rewrite-parity-gate.md:20`、`docs/adr/0021-mlx-kernel-write-our-own.md:44`
+  证据：`docs/adr/0022-talker-rewrite-parity-gate.md` 的「parity 门槛」小节、`docs/adr/0021-mlx-kernel-write-our-own.md` 的「决定」小节
 
 ## 六、环境阻塞（不是代码问题，但挡住了好几件事）
 

@@ -29,6 +29,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from smolvlm_profile_stats import (
+    count_trace_device_events,
+    find_stat_csv,
+    print_npu_stats,
+    profile_totals,
+    read_stat_csv,
+    top_cpu_ops,
+    top_ops,
+)
+
 
 @dataclass
 class RunResult:
@@ -234,76 +244,36 @@ def _environment_lines(device: str) -> list[str]:
 
 
 def _top_ops(prof: Any, limit: int = 20) -> list[tuple[str, int, float, float]]:
-    rows: list[tuple[str, int, float, float]] = []
-    for event in prof.key_averages():
-        device_us = 0.0
-        for attr in ("self_device_time_total", "self_npu_time_total", "self_cuda_time_total"):
-            value = getattr(event, attr, None)
-            if value:
-                device_us = float(value)
-                break
-        if device_us <= 0.0:
-            continue
-        rows.append(
-            (
-                str(event.key),
-                int(event.count),
-                device_us / 1000.0,
-                float(getattr(event, "self_cpu_time_total", 0.0)) / 1000.0,
-            )
-        )
-    rows.sort(key=lambda row: row[2], reverse=True)
-    return rows[:limit]
+    return top_ops(prof, limit)
 
 
 def _top_cpu_ops(prof: Any, limit: int = 15) -> list[tuple[str, int, float, float]]:
-    rows: list[tuple[str, int, float, float]] = []
-    for event in prof.key_averages():
-        cpu_ms = float(getattr(event, "self_cpu_time_total", 0.0)) / 1000.0
-        if cpu_ms <= 0.0:
-            continue
-        device_ms = 0.0
-        for attr in ("self_device_time_total", "self_npu_time_total", "self_cuda_time_total"):
-            value = getattr(event, attr, None)
-            if value:
-                device_ms = float(value) / 1000.0
-                break
-        rows.append((str(event.key), int(event.count), cpu_ms, device_ms))
-    rows.sort(key=lambda row: row[2], reverse=True)
-    return rows[:limit]
+    return top_cpu_ops(prof, limit)
 
 
 def _profile_totals(prof: Any) -> dict[str, float]:
-    """CPU/device totals and the one-time part of each.
+    return profile_totals(prof)
 
-    CPU and device totals overlap (a kernel launch costs CPU time and
-    produces device work), so the ratio is a trend indicator, not exact
-    attribution. The one-time part is CUDA module loading on the device
-    and dynamo/inductor compilation on the CPU.
-    """
-    totals = {
-        "cpu_ms": 0.0,
-        "device_ms": 0.0,
-        "one_time_cpu_ms": 0.0,
-        "one_time_device_ms": 0.0,
-    }
-    for event in prof.key_averages():
-        key = str(event.key)
-        cpu_ms = float(getattr(event, "self_cpu_time_total", 0.0)) / 1000.0
-        device_ms = 0.0
-        for attr in ("self_device_time_total", "self_npu_time_total", "self_cuda_time_total"):
-            value = getattr(event, attr, None)
-            if value:
-                device_ms = float(value) / 1000.0
-                break
-        totals["cpu_ms"] += cpu_ms
-        totals["device_ms"] += device_ms
-        if "Lazy Function Loading" in key or "Runtime Triggered Module Loading" in key:
-            totals["one_time_device_ms"] += device_ms
-            totals["one_time_cpu_ms"] += cpu_ms
-        if "dynamo" in key.lower():
-            totals["one_time_cpu_ms"] += cpu_ms
-    return totals
+
+def _find_stat_csv(root: Path, stem: str) -> Path | None:
+    return find_stat_csv(root, stem)
+
+
+def _count_trace_device_events(path: Path) -> int:
+    return count_trace_device_events(path)
+
+
+def _read_stat_csv(
+    path: Path,
+    name_keys: tuple[str, ...],
+    time_keys: tuple[str, ...] = ("Total Time",),
+    count_keys: tuple[str, ...] = ("Count",),
+) -> list[tuple[str, int, float]]:
+    return read_stat_csv(path, name_keys, time_keys, count_keys)
+
+
+def _print_npu_stats(prof: Any) -> None:
+    print_npu_stats(prof)
 
 
 def _run_profile(
@@ -342,27 +312,31 @@ def _run_profile(
         f"  profiled run: ttft={result.ttft_s * 1000:.3f} ms "
         f"total={result.total_s * 1000:.3f} ms tokens={result.tokens}"
     )
-    totals = _profile_totals(prof)
-    cpu_ms = totals["cpu_ms"]
-    device_ms = totals["device_ms"]
-    adjusted_cpu = cpu_ms - totals["one_time_cpu_ms"]
-    adjusted_device = device_ms - totals["one_time_device_ms"]
-    ratio = adjusted_cpu / adjusted_device if adjusted_device > 0 else float("inf")
-    print(
-        f"  totals: cpu={cpu_ms:.3f} ms device={device_ms:.3f} ms "
-        f"one_time_cpu={totals['one_time_cpu_ms']:.3f} ms "
-        f"one_time_device={totals['one_time_device_ms']:.3f} ms"
-    )
-    print(
-        f"  adjusted: cpu={adjusted_cpu:.3f} ms device={adjusted_device:.3f} ms "
-        f"cpu/device={ratio:.3f} (overlapping totals; trend only)"
-    )
-    print("  top ops by self device time:")
-    for name, count, device_ms, cpu_ms in _top_ops(prof):
-        print(f"    {device_ms:10.3f} ms  x{count:<6} cpu={cpu_ms:9.3f} ms  {name}")
-    print("  top ops by self CPU time:")
-    for name, count, cpu_ms, device_ms in _top_cpu_ops(prof):
-        print(f"    {cpu_ms:10.3f} ms  x{count:<6} device={device_ms:9.3f} ms  {name}")
+    if device == "npu":
+        _print_npu_stats(prof)
+    else:
+        totals = _profile_totals(prof)
+        cpu_ms = totals["cpu_ms"]
+        device_ms = totals["device_ms"]
+        adjusted_cpu = cpu_ms - totals["one_time_cpu_ms"]
+        adjusted_device = device_ms - totals["one_time_device_ms"]
+        ratio = adjusted_cpu / adjusted_device if adjusted_device > 0 else float("inf")
+        print(
+            f"  totals: cpu={cpu_ms:.3f} ms device={device_ms:.3f} ms "
+            f"one_time_cpu={totals['one_time_cpu_ms']:.3f} ms "
+            f"one_time_device={totals['one_time_device_ms']:.3f} ms"
+        )
+        print(
+            f"  adjusted: cpu={adjusted_cpu:.3f} ms device={adjusted_device:.3f} ms "
+            f"cpu/device={ratio:.3f} (overlapping totals; trend only)"
+        )
+        print("  top ops by self device time:")
+        for name, count, device_ms, cpu_ms in _top_ops(prof):
+            print(f"    {device_ms:10.3f} ms  x{count:<6} cpu={cpu_ms:9.3f} ms  {name}")
+        print("  top ops by self CPU time:")
+        for name, count, cpu_ms, device_ms in _top_cpu_ops(prof):
+            print(f"    {cpu_ms:10.3f} ms  x{count:<6} device={device_ms:9.3f} ms  {name}")
+        print(f"  device event count: {_count_trace_device_events(trace_path)}")
     return trace_path
 
 

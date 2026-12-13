@@ -150,6 +150,32 @@ def test_multi_sequence_causal_matches_sdpa() -> None:
 
 
 @requires_npu
+def test_smolvlm_attention_shape_matches_sdpa() -> None:
+    """Exact SmolVLM heads (9 q / 3 kv / 64 dim), fp32 and bf16."""
+    torch.manual_seed(5)
+    length, heads, kv_heads, dim = 32, 9, 3, 64
+    scale = dim**-0.5
+    for dtype, tol in (
+        (torch.float32, FP32_ABS_TOL),
+        (torch.bfloat16, None),
+    ):
+        q = torch.randn(length, heads, dim, device="npu", dtype=dtype)
+        k = torch.randn(length, kv_heads, dim, device="npu", dtype=dtype)
+        v = torch.randn(length, kv_heads, dim, device="npu", dtype=dtype)
+
+        out = _npu_fusion_attention(q, k, v, heads, scale, [length], [length], causal=True)
+        ref = _sdpa_prefill(
+            q.float().cpu(), k.float().cpu(), v.float().cpu(), [length], [length], heads, scale
+        )
+
+        diff = _maxdiff(out, ref)
+        if tol is None:
+            assert diff <= BF16_REL_TOL * ref.abs().max().item()
+        else:
+            assert diff <= tol
+
+
+@requires_npu
 def test_multi_sequence_causal_with_a_cached_prefix_matches_sdpa() -> None:
     torch.manual_seed(3)
     q_lens = [6, 5]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 def _load_tool():
+    sys.path.insert(0, str(REPO / "tools"))
     spec = importlib.util.spec_from_file_location(
         "bench_smolvlm_profile", REPO / "tools" / "bench_smolvlm_profile.py"
     )
@@ -91,6 +93,60 @@ def test_top_cpu_ops_sorts_by_cpu_time():
 
     assert [row[0] for row in rows] == ["b", "a"]
     assert rows[0][2] == 5.0
+
+
+def test_read_stat_csv_uses_cann_headers(tmp_path):
+    tool = _load_tool()
+    path = tmp_path / "op_statistic_0.csv"
+    path.write_text(
+        "OP Type,Core Type,Count,Total Time(us),Min Time(us),Avg Time(us),Max Time(us),Ratio(%)\n"
+        "MatMul,AI_CORE,10,2000,100,200,300,66.7\n"
+        "Softmax,AI_CORE,5,1000,100,200,300,33.3\n"
+    )
+
+    rows = tool._read_stat_csv(path, ("OP Type", "Op Name", "Name"))
+
+    assert rows == [("MatMul", 10, 2.0), ("Softmax", 5, 1.0)]
+
+
+def test_print_npu_stats_reads_both_cann_csvs(tmp_path, capsys):
+    tool = _load_tool()
+    (tmp_path / "op_statistic_0.csv").write_text(
+        "OP Type,Core Type,Count,Total Time(us)\nMatMul,AI_CORE,10,2000\n"
+    )
+    (tmp_path / "api_statistic_0.csv").write_text(
+        "API Name,Count,Total Time(us)\naclnnMatmul,10,3000\n"
+    )
+    prof = SimpleNamespace(
+        prof_if=SimpleNamespace(prof_path=str(tmp_path)),
+        key_averages=lambda: (_ for _ in ()).throw(AssertionError("must not be called")),
+    )
+
+    tool._print_npu_stats(prof)
+
+    out = capsys.readouterr().out
+    assert "totals: cpu=3.000 ms device=2.000 ms" in out
+    assert "MatMul" in out
+    assert "aclnnMatmul" in out
+    assert "device event count: 10" in out
+
+
+def test_count_trace_device_events(tmp_path):
+    tool = _load_tool()
+    path = tmp_path / "trace.json"
+    path.write_text(
+        json.dumps(
+            {
+                "traceEvents": [
+                    {"ph": "X", "cat": "kernel", "name": "a"},
+                    {"ph": "X", "cat": "gpu_memcpy", "name": "b"},
+                    {"ph": "X", "cat": "cpu_op", "name": "c"},
+                ]
+            }
+        )
+    )
+
+    assert tool._count_trace_device_events(path) == 2
 
 
 def test_cli_exposes_the_required_flags():

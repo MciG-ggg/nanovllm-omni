@@ -14,10 +14,14 @@ MODEL = os.environ.get("SMOLVLM_MODEL_DIR", "HuggingFaceTB/SmolVLM-500M-Instruct
 MAX_NEW_TOKENS = 16
 DEVICE = os.environ.get("SMOLVLM_DEVICE", "cuda")
 REF_DEVICE = os.environ.get("SMOLVLM_REF_DEVICE", DEVICE)
+STAGE_DTYPE = os.environ.get("SMOLVLM_STAGE_DTYPE")
+REF_DTYPE = os.environ.get("SMOLVLM_REF_DTYPE")
 
 
 def _stage_dtype(reference_dtype: str) -> str:
     """NPU production runs bf16; the CPU reference may be fp32."""
+    if STAGE_DTYPE:
+        return STAGE_DTYPE
     return "bfloat16" if DEVICE == "npu" else reference_dtype
 
 
@@ -56,7 +60,10 @@ def _load_hf(device: str) -> object:
         pytest.skip("transformers has no vision-to-text auto class")
 
     processor = transformers.AutoProcessor.from_pretrained(MODEL, local_files_only=True)
-    load_dtype = torch.float32 if device == "cpu" else "auto"
+    if REF_DTYPE:
+        load_dtype = getattr(torch, REF_DTYPE)
+    else:
+        load_dtype = torch.float32 if device == "cpu" else "auto"
     try:
         model = cls.from_pretrained(MODEL, local_files_only=True, dtype=load_dtype)
     except TypeError:
@@ -195,8 +202,17 @@ def test_smolvlm_prefill_logits_match_the_reference() -> None:
 
     assert torch.equal(our_ids, ref_ids), "tokenizer/chat-template input ids diverged"
     assert our_logits.argmax().item() == ref_logits.argmax().item()
-    maxdiff = (our_logits - ref_logits).abs().max().item()
+    diff = (our_logits - ref_logits).abs()
+    maxdiff = diff.max().item()
     scale = ref_logits.abs().max().item()
+    top2 = torch.topk(ref_logits, 2).values
+    ref_dtype = REF_DTYPE or ("float32" if REF_DEVICE == "cpu" else "auto")
+    print(
+        f"stage_dtype={_stage_dtype(dtype)} ref_dtype={ref_dtype} "
+        f"maxdiff={maxdiff:.6f} mean={diff.mean().item():.6f} "
+        f"p99={torch.quantile(diff, 0.99).item():.6f} "
+        f"scale={scale:.6f} top1_margin={(top2[0] - top2[1]).item():.6f}"
+    )
     # Logits are unbounded, so the bf16 bound is relative (ADR 0011 §1:
     # bf16 gets a measured bound + margin, not the fp32 absolute atol).
     assert maxdiff <= 5e-2 * max(scale, 1.0), f"maxdiff={maxdiff} scale={scale}"

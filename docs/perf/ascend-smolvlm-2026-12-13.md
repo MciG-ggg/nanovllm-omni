@@ -5,7 +5,8 @@
 SmolVLM 首层残差走错分支、fork `RMSNorm` 在 fp32 下就地毁输入（第 5 节），
 以及 **greedy 采样不确定**（第 6 节）、**`actual_seq_*` 语义写错**（第 7 节）。
 性能上昇腾 decode 比 3050 慢 **4.25×**，其中约 **2.22×** 来自「3050 有 CUDA Graph、昇腾没接
-ACL Graph」，**1.92×** 来自实现/硬件。
+ACL Graph」，**1.92×** 来自实现/硬件（这一拆分是 B0 之前的 v1 基线）；B0 之后（v2+B0
+2784.041 ms）同一个实现/硬件项降到 **1.84×**、总比值降到 **4.09×**（第 3、8、9 节）。
 
 代码：父仓库 `0e0c97f`、子模块 `4c6e354`。环境：910B2 / CANN 9.3.0 / torch 2.11.0+cpu /
 torch_npu 2.11.0.post3 / transformers 5.15.0 / bf16。
@@ -68,8 +69,10 @@ python -c "from triton.compiler.compiler import triton_key; print(triton_key())"
 （`wsl-smolvlm-profile-eager.log:35`）、decode tok/s **20.51**（`:30`）、total **2328.451 ms**（`:28`）。
 
 - 3050 自己：`1511.427 / 680.783 = 2.22×`（有图 vs 无图）
-- 昇腾 decode 对 3050 eager：`2895.324 / 1511.427 = 1.92×`
+- 昇腾 decode 对 3050 eager：`2895.324 / 1511.427 = 1.92×`（**B0 之前的 v1 基线**）
 - 合起来：`2.22 × 1.92 = 4.25` ✓
+- **B0 之后重算**（v2+B0 decode 2784.041 ms，第 8 节）：`2784.041 / 1511.427 = 1.84×`，
+  乘积 `2.22 × 1.84 = 4.09×`，图那一项占比更大。
 
 **限定必须写死**：这个 **2.22×** 是 **3050 自己的 graph/eager 差**，**不是「昇腾加图后能拿回
 2.22×」**。昇腾 ACL Graph 的 launch 开销、算子覆盖度都和 CUDA 不同，收益必须实测
@@ -219,20 +222,27 @@ tie。所以 WSL 侧的 parity 也受这次修复影响、需要重测；但 **W
 连续批处理仍未端到端验证**（这是由单测通过推出的能力，不是端到端实测）。本文的 profiling 与
 parity 全部是 **batch=1 单序列**，所以那些数字不受这条边界影响。
 
-## 8. Step A 实测：decode 改 IFA v2，没赚
+## 8. Step A 实测：v2 本身没赚，B0 之后反超基线
 
 代码 `3e3a405 perf(ascend): decode 走 IFA v2（bf16/fp16），fp32 回落 v1`。
 同一台卡、同一条 profiling 命令、runs=5，OSL=32。
 
-| 指标 | v1（打包前缀拷贝） | v2（直连 cache） | 变化 |
+| 指标（OSL=32，runs=5） | v1 | v2（无 B0） | **v2 + B0** |
 |---|---:|---:|---:|
-| decode median | **2895.324** ms | **3006.307** ms | **+110.983 ms（+3.83%）** |
-| decode tok/s | **10.71** | 10.31 | −0.40 |
-| total | 3545.503 ms | 3637.386 ms | +91.883 |
-| ttft | 650.082 ms | 637.587 ms | −12.5 |
-| peak alloc | 3781.5 MiB | 3621.4 MiB | −160.1 |
+| decode median | 2895.324 ms | 3006.307 ms | **2784.041 ms** |
+| decode tok/s | 10.71 | 10.31 | **11.13** |
+| total median | 3545.503 ms | 3637.386 ms | **3413.351 ms** |
+| ttft median | 650.082 ms | 637.587 ms | **631.089 ms** |
+| peak alloc | 3781.5 MiB | 3621.4 MiB | 3621.4 MiB |
 
-出处：v1 `ascend-smolvlm-profile.log:31-39`（summary 段），v2 `ascend-smolvlm-profile-stepa.log:30-38`。
+出处：v1 `ascend-smolvlm-profile.log:31-39`；v2 `ascend-smolvlm-profile-stepa.log:30-38`；
+v2+B0 `ascend-b0-profile-osl32.log:29-37`（decode 在 `:37`）。
+
+**三档连起来**：v1 `2895.324` → v2 `3006.307`（**+3.83%**，因为 v2 本身慢）→ v2+B0
+`2784.041`（**比 v1 快 3.84%**，`111.283 / 2895.324`）。B0 拿回 `3006.307 − 2784.041 =
+222.266 ms`，**把 v2 的回撤全补回来还多赚 3.84%**。B0 的代码已落地：fork `d3af617`
+（`perf(context): 把 host 侧 context_lens / block_tables 放进 Context`）、父仓库 `fa3c94d`
+（`perf(ascend): decode 不再每层做 device→host 同步`）。
 
 **v2 在 fp32 上算子直接不支持**：`ascend-stepa-numerics.log:171` 是 `2 failed, 10 passed`，
 两条失败都死在 `aclnnFusedInferAttentionScoreV4 failed, error code is 561103`（`:159`）；
@@ -311,17 +321,44 @@ device，比例约 17:1。
    的 `:370` `key = int(block_tables[row, 0].item())` 是**每层一次 device→host 同步**
    （SmolVLM 32 层 × 1 行 = 每步 32 次），`:360` 的 `context_lens.tolist()` 与 `:332` 的
    `slots[offset].item()` 同样会同步。`.item()` 会强制同步、把 capture 打断，所以它是图捕获的
-   前置条件。B0（改成 host 侧算好的 slot id / tensor 下标）**尚未完成、未验证**。
+   前置条件。B0（改成 host 侧算好的 slot id / tensor 下标）已完成，见下一小节。
+
+### B0 之后：同步的计费方式被证实
+
+B0 把 `_decode` 里的 `.item()` / `.tolist()` 换成 Context 里的 host 字段（fork `d3af617` /
+父仓库 `fa3c94d`）。
+同一份 A/B 脚本复测（`ascend-diag-cpu-vs-device-b0.log`）：
+
+下表 A 列 = `ascend-diag-cpu-vs-device.log`，B 列 = `ascend-diag-cpu-vs-device-b0.log`；
+单元格里的行号分别指这两份文件。
+
+| 指标 | B0 前（A） | B0 后（B） | 行号（A → B） |
+|---|---:|---:|---|
+| mode B 每步 median | 99.406 ms | **93.126 ms（−6.28 ms，−6.3%）** | `:16` → `:15` |
+| mode B min | 95.467 | 92.387 | 同上 |
+| mode A run1 | 94.595 | 94.455 | `:20` → `:19` |
+| mode A run2 | 96.300 | 94.468 | `:21` → `:20` |
+| `A_enqueue / B_median` | 0.952 | 1.014 | `:24` → `:23` |
+
+**必须写清的口径**：`A_enqueue` **基本没变**（94.595→94.455、96.300→94.468），降的是
+**mode B 的 6.3%**。所以不能说「消除了派发开销」——那 32 次 `.item()` 主要是以**同步等待**
+计费，不是以「多花 CPU 指令」计费；A/B 比值从 0.952 到 1.014 也在噪声量级。
+
+**结论**：B0 让 **mode B 每步快 6.3%**（99.406→93.126 ms），并让 **v2+B0 比 v1 基线快
+3.84%**（decode 2895.324→2784.041 ms）。**图捕获的收益仍未实测**——B0 只是清掉了前置阻塞。
+
+**测试（B0 后，卡上）**：`tests/test_ascend_npu_numerics.py` **12 passed**
+（`ascend-b0-numerics.log:14`）；parity bf16/fp32 **2 passed**（`ascend-b0-parity-bf16.log:14`）、
+fp32/fp32 **2 passed**（`ascend-b0-parity-fp32.log:14`）；layernorm + multiseq **20 passed**
+（`ascend-b0-layernorm.log:15`）。
 
 ## 10. 未验证 / 待办
 
 - **昇腾 decode 图捕获：未实施**（工作量 2.5–4.5 人日，**推算**），收益**未实测**。
-- **B0 未完成**：`_decode` 里的 `.item()` / `.tolist()` 同步（`3e3a405` 的
-  `ascend_attention.py:370`、`:360`、`:332`）还没改成 host 侧数据 / tensor 下标；
-  它是图捕获的前置条件，**未验证**。
+- **B0 已完成并实测**（第 9 节），但它只清掉图捕获的前置阻塞，**图捕获本身的收益仍未实测**。
 - **v2 没有 fp32 精度证据**：算子直接报 `561103`（第 8 节），所以 v2 的数值证据只有 bf16/fp16。
-- **B0 的收益未验证**：把 `_decode` 里的 `.item()` / `.tolist()` 挪到 host 侧之后，
-  `A_enqueue` 有没有下降还没有复测数据（基线 94.595 / 96.300 ms）。
+- **B0 的代码已提交**（fork `d3af617` / 父仓库 `fa3c94d`），但本文的 v2+B0 数据来自卡上
+  `3e3a405` + 两个 patch 的运行，**没有在提交后的这两个 commit 上重跑 profiling**（未验证）。
 - **昇腾图的收益：未实测**。第 3 节的 **2.22×** 是 3050 自己的 graph/eager 差，
   **不能当昇腾加图的预期收益**。
 - **多序列只到单测层面**：`AscendAttention` 的端到端多序列 / 连续批处理**没有端到端实测**。
@@ -367,6 +404,12 @@ device，比例约 17:1。
 | `ascend-stepa-parity-bf16.log` | Step A bf16/fp32 parity | `:15` `2 passed` |
 | `ascend-a2-osl256-v1.log` | OSL=256，v1 | `:29-38` summary；`:33` decode tok/s；`:38` phase decode |
 | `ascend-a2-osl256-v2.log` | OSL=256，v2 | `:29-38` summary；`:33` decode tok/s；`:38` phase decode |
+| `ascend-diag-cpu-vs-device-b0.log` | B0 后的 A/B 复测 | `:15` mode B；`:19-20` mode A；`:23` 比值 |
+| `ascend-b0-profile-osl32.log` | v2+B0 的 OSL=32 profiling | `:29-33` summary；`:37` phase decode |
+| `ascend-b0-numerics.log` | B0 后 numerics | `:14` `12 passed` |
+| `ascend-b0-parity-bf16.log` | B0 后 bf16 parity | `:14` `2 passed` |
+| `ascend-b0-parity-fp32.log` | B0 后 fp32 parity | `:14` `2 passed` |
+| `ascend-b0-layernorm.log` | B0 后 layernorm + multiseq | `:15` `20 passed` |
 
 **逐个数字 → 出处**
 
@@ -380,7 +423,7 @@ device，比例约 17:1。
 | 昇腾 encode / connector / prefill / decode | 同上 `:36-39` | 实测 |
 | 3050 同组数字 | `wsl-smolvlm-profile.log:27-35` | 实测（runs=5） |
 | 3050 `--eager` decode 1511.427 / tok/s 20.51 / total 2328.451 | `wsl-smolvlm-profile-eager.log:35`、`:30`、`:28` | 实测 |
-| 4.25 = 2.22 × 1.92 | 1511.427/680.783、2895.324/1511.427 | 算式 |
+| 4.25 = 2.22 × 1.92（B0 前）/ 4.09 = 2.22 × 1.84（B0 后） | 1511.427/680.783、2895.324/1511.427、2784.041/1511.427 | 算式 |
 | total 2.39× / TTFT 昇腾快 1.23× | 3545.503/1481.360、801.746/650.082 | 算式 |
 | fp32/fp32 parity `2 passed` | `ascend-smolvlm-parity-fp32.log:16` | 实测 |
 | bf16 P1 FAIL（index 1 分叉） | `ascend-smolvlm-parity.log:53`、`:41` | 实测 |
@@ -401,6 +444,10 @@ device，比例约 17:1。
 | OSL=32 每 token 93.40（v1）/ 96.98（v2） | 2895.324/31、3006.307/31 | 算式 |
 | 长度 ×8 每 token 只涨 2.2% | 95.43/93.40 − 1 | 算式 |
 | 每层每步拷贝 ≈ 0.33 MB、32 层 ≈ 10.5 MB、≈110 MB/s | 256×5×64×2×2 B；×32；÷0.095 s | **推算** |
+| B0 后 mode B median 93.126 ms（B0 前 99.406） | `ascend-diag-cpu-vs-device-b0.log:15`；`ascend-diag-cpu-vs-device.log:16` | 实测 |
+| B0 后 A_enqueue 94.455 / 94.468、比值 1.014 | `ascend-diag-cpu-vs-device-b0.log:19`、`:20`、`:23` | 实测 |
+| v2+B0 decode 2784.041 ms / 11.13 tok/s / total 3413.351 | `ascend-b0-profile-osl32.log:37`、`:32`、`:30` | 实测（runs=5） |
+| −6.3%（99.406→93.126）、−3.84%（2895.324→2784.041）、B0 拿回 222.266 ms | 各自相减 | 算式 |
 | 多序列 + decode 三条失败（commit 未标注） | `ascend-numerics.log:22-25` | 实测（无头部，commit 未知） |
 | 3050 parity `2 passed` | `wsl-smolvlm-parity.log:25` | 实测 |
 | ACL Graph API 存在、签名一致 | 第 4 节；卡上实测 | 实测（手工，未落日志） |

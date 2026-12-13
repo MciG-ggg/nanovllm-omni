@@ -1,16 +1,19 @@
 # 昇腾 910B 上跑通 SmolVLM：环境、profiling 对照与三个真 bug（2026-12-13）
 
-一句话：SmolVLM 在 910B2 上**跑通且数值 parity 通过**（P2 fp32/fp32、P2 bf16/bf16、
-P1 greedy 含图 case 各 1 passed），过程中挖出**三个真 bug**——GQA 没扩头、SmolVLM 首层残差
-走错分支、fork `RMSNorm` 在 fp32 下就地毁输入。性能上昇腾 decode 比 3050 慢 **4.24×**，
-其中约 2.15× 来自「3050 有 CUDA Graph、昇腾没接 ACL Graph」，1.97× 来自实现/硬件。
+一句话：SmolVLM 在 910B2 上**跑通**；数值 parity 在修掉**两个真 bug** 后达成
+（`fp32/fp32` 与 `bf16/fp32` 各 2 passed，第 6 节）。一共挖出**五个真 bug**——GQA 没扩头、
+SmolVLM 首层残差走错分支、fork `RMSNorm` 在 fp32 下就地毁输入（第 5 节），
+以及 **greedy 采样不确定**（第 6 节）、**`actual_seq_*` 语义写错**（第 7 节）。
+性能上昇腾 decode 比 3050 慢 **4.25×**，其中约 **2.22×** 来自「3050 有 CUDA Graph、昇腾没接
+ACL Graph」，**1.92×** 来自实现/硬件。
 
-代码：父仓库 `c372420`、子模块 `4c6e354`。环境：910B2 / CANN 9.3.0 / torch 2.11.0+cpu /
+代码：父仓库 `0e0c97f`、子模块 `4c6e354`。环境：910B2 / CANN 9.3.0 / torch 2.11.0+cpu /
 torch_npu 2.11.0.post3 / transformers 5.15.0 / bf16。
 
 ## 1. 环境与坑（每条：怎么发现的 → 正确做法）
 
-机器：1 × **910B2**（65536 MB HBM，`npu-smi` 25.2.1）、Ubuntu 22.04.5 / aarch64 / 21 核 / 2 TB 内存。
+机器：1 × **910B2**（标称 64 GB；日志里 `hbm total=62420 MiB free=62013 MiB`，`ascend-smolvlm-profile.log:15`）、Ubuntu 22.04.5 / aarch64 / 21 核 / 2 TB 内存。
+本轮所有昇腾日志头部五行为：`commit 0e0c97f` / `submodule 4c6e354` / `machine 910B2 / CANN 9.3.0 / torch 2.11.0+cpu / torch_npu 2.11.0.post3 / transformers 5.15.0` / `host 9dc20894648d` / `date 2026-12-13`（`ascend-smolvlm-profile.log:1-5`，其余日志同）。
 
 按撞到的顺序排。**第一条（transformers 版本）是「真卡跑不起来」的第一道门**——
 它不是精度问题，是直接 import 阶段就报错。
@@ -34,37 +37,43 @@ torch_npu 2.11.0.post3 / transformers 5.15.0 / bf16。
 python -c "from triton.compiler.compiler import triton_key; print(triton_key())"
 ```
 
-## 2. profiling 对照（同一工具、同一 commit、同负载）
+## 2. profiling 对照（同一工具、同一 commit、同负载，runs=5）
 
-负载：SmolVLM-500M、单图、32 token、runs=5。
+负载：SmolVLM-500M、单图、32 token、`--ignore-eos --profile`、runs=5、warmup 1。
+昇腾 `0e0c97f` / 子模块 `4c6e354`，3050 同 commit。
 
-| 指标 | 昇腾 910B2（bf16） | WSL RTX 3050（fp16） | 比值（昇腾 / 3050） |
-|---|---:|---:|---:|
-| TTFT | 647.2 ms | 817.6 ms | 0.79× |
-| total | 3517.3 ms | 1494.0 ms | 2.35× |
-| tok/s | 9.10 | 21.42 | — |
-| decode tok/s | 10.80 | 45.76 | — |
-| peak alloc / reserved | 3781.8 / 4798.0 MiB | 1921.6 / 2090.0 MiB | 1.97× |
-| encode（SigLIP vision tower） | 465.9 ms | 274.1 ms | 1.70× |
-| vision_connector | 85.1 ms | 425.8 ms | 0.20× |
-| prefill | 95.9 ms | 116.9 ms | 0.82× |
-| decode | 2870.0 ms | 677.5 ms | **4.24×** |
+| 指标（median） | 昇腾 910B2（bf16） | WSL 3050（fp16） | 比值（昇腾 / 3050） | 昇腾出处 | 3050 出处 |
+|---|---:|---:|---:|---|---|
+| TTFT | **650.082** ms | **801.746** ms | 0.81×（**昇腾快 1.23×**） | `:31` | `wsl-…:27` |
+| total | **3545.503** ms | **1481.360** ms | **2.39×** | `:32` | `wsl-…:28` |
+| tok/s | 9.03 | 21.60 | — | `:33` | `wsl-…:29` |
+| decode tok/s | 10.71 | 45.54 | — | `:34` | `wsl-…:30` |
+| peak alloc / reserved | 3781.5 / 4798.0 MiB | 1921.6 / 2090.0 MiB | 1.97× | `:35` | `wsl-…:31` |
+| encode（SigLIP vision tower） | 468.183 ms | 255.484 ms | 1.83× | `:36` | `wsl-…:32` |
+| vision_connector | 85.142 ms | 425.265 ms | 0.20× | `:37` | `wsl-…:33` |
+| prefill | 96.663 ms | 117.562 ms | 0.82× | `:38` | `wsl-…:34` |
+| decode | **2895.324** ms | **680.783** ms | **4.25×** | `:39` | `wsl-…:35` |
 
-注：这是**单次 profiling 对照**，不是重复测量的分布；两卡的精度也不同（bf16 vs fp16），
-按 ADR 0028 的约定只并列、不互相换算。
+`wsl-…` = `.bench/2026-12-13/wsl-smolvlm-profile.log`；`:N` 是该文件行号，昇腾列同理指
+`.bench/2026-12-13/ascend-smolvlm-profile.log`。
 
-## 3. 差距分解：4.24× 里有多少是「图」
+**分布不是单点**：昇腾 TTFT `min 648.800 / median 650.082 / max 659.414`（`:31`），total
+`3511.056 / 3545.503 / 3626.391`（`:32`）；3050 TTFT `785.140 / 801.746 / 814.814`
+（`wsl-…:27`），total `1466.073 / 1481.360 / 1501.646`（`wsl-…:28`）。两卡精度不同
+（bf16 vs fp16），按 ADR 0028「边界」小节的约定只并列、不互相换算。
 
-同负载在 3050 上再跑一档**关 CUDA Graph**（`--eager`）：decode **1457.3 ms**、decode tok/s
-**21.27**、total **2289.2 ms**。
+## 3. 差距分解：4.25× 里有多少是「图」
 
-- 3050 自己：`1457.3 / 677.5 = 2.15×`（有图 vs 无图）
-- 昇腾 decode 对 3050 eager：`2870.0 / 1457.3 = 1.97×`
-- 合起来：`2.15 × 1.97 = 4.24` ✓
+同负载在 3050 上再跑一档**关 CUDA Graph**（`--eager`）：decode median **1511.427 ms**
+（`wsl-smolvlm-profile-eager.log:35`）、decode tok/s **20.51**（`:30`）、total **2328.451 ms**（`:28`）。
 
-**限定必须写死**：这个 2.15× 是 **3050 自己的 graph/eager 差**，**不是「昇腾加图后能拿回 2.15×」**。
-昇腾 ACL Graph 的 launch 开销、算子覆盖度都和 CUDA 不同，收益必须实测（见第 4 节的可行性，
-但收益**未测**）。
+- 3050 自己：`1511.427 / 680.783 = 2.22×`（有图 vs 无图）
+- 昇腾 decode 对 3050 eager：`2895.324 / 1511.427 = 1.92×`
+- 合起来：`2.22 × 1.92 = 4.25` ✓
+
+**限定必须写死**：这个 **2.22×** 是 **3050 自己的 graph/eager 差**，**不是「昇腾加图后能拿回
+2.22×」**。昇腾 ACL Graph 的 launch 开销、算子覆盖度都和 CUDA 不同，收益必须实测
+（见第 4 节的可行性，但收益**未测**）。
 
 ## 4. 昇腾图捕获：可行性已验，收益未测，未实施
 
@@ -83,7 +92,9 @@ python -c "from triton.compiler.compiler import triton_key; print(triton_key())"
 
 **结论**：可行性已验证，工作量 **2.5–4.5 人日（推算）**，**状态：未实施**。
 
-## 5. 三个真 bug（症状 → 根因 → 修法 → commit → 证据）
+## 5. 模型侧三个真 bug（症状 → 根因 → 修法 → commit → 证据）
+
+另有两处修复不在这三个里：**greedy 采样不确定**见第 6 节，**`actual_seq_*` 语义**见第 7 节。
 
 ### 5.1 GQA 没扩头（`_repeat_kv` 缺失）
 
@@ -137,48 +148,155 @@ PASS（graph 与 eager 的 WAV SHA256 相同）。
 
 ## 6. 验收与判据
 
-| 项 | 结果 |
-|---|---|
-| P2 fp32 / fp32 | 1 passed |
-| P2 bf16 / bf16 | 1 passed |
-| P1 greedy（stage bf16 vs 参考 **fp32**，含图 case） | 1 passed（71.7 s） |
-| `tests/test_layernorm_inplace.py` | 12 passed |
-| CUDA P2 fp16 stage vs fp32 参考 | maxdiff **0.027022** PASS（修复前 4.079834 FAIL） |
-| CUDA P2 fp32 stage | maxdiff **0.000015** PASS |
+**修复前（`0e0c97f`）**
 
-**判据口径必须写死**：参考的精度**必须高于**被测精度。stage=bf16 配 ref=bf16 时 P1 会失败——
-那是**参考本身精度不足**，不是实现问题。本文所有 parity 都是「stage 低精度 vs 参考 fp32」。
+| 项 | 结果 | 出处 |
+|---|---|---|
+| P2 文本 prefill logits + P1 greedy，stage **fp32** / ref fp32 | **2 passed** | `ascend-smolvlm-parity-fp32.log:16` |
+| 同上，stage **bf16** / ref fp32 | **1 failed, 1 passed**，P1 greedy FAIL | `ascend-smolvlm-parity.log:53` |
 
-## 7. 未验证 / 待办
+**修复后（代码已落库：`f59eed1` 修 `actual_seq_*`、`159b5cf` 修 greedy；数据来自卡上打同一份 patch）**
 
-- **昇腾 decode 图捕获：未实施**（工作量 2.5–4.5 人日，推算）。
-- **昇腾图的收益：未实测**。第 3 节的 2.15× 是 3050 的数字，**不能当昇腾的预期收益**。
-- **parity 覆盖面窄**：只覆盖 **text-only prefill（P2）** 与 **2 个 case 的 greedy 文本（P1）**；
-  **多图 / 长序列 / chunked prefill 下的 parity 未验证**。
+| 项 | 结果 | 出处 |
+|---|---|---|
+| P2 + P1，stage **fp32** / ref fp32 | **2 passed**（77.61 s） | `ascend-smolvlm-parity-fp32-patched.log:15` |
+| P2 + P1，stage **bf16** / ref fp32 | **2 passed**（77.10 s） | `ascend-smolvlm-parity-bf16-patched.log:15` |
+| `tests/test_smolvlm_greedy_sampling.py` | 3 passed, 1 skipped（skip = 卡上没装 `mlx`） | `ascend-greedy-sampling.log:17` |
+| `tests/test_ascend_npu_numerics.py` 整组 | **11 passed** | `ascend-npu-numerics-full-patched.log:15` |
+| `tests/test_layernorm_inplace.py` | 12 passed | `ascend-layernorm-inplace-patched.log:15` |
+| 环境自检 | `VERDICT: GO` | `ascend-env.log:38` |
+
+### bf16 那条失败的因果链（已钉死，**不是** bf16 量化边界）
+
+1. 分叉在第 10 步：ours bf16 top-2 `[3401, 3265]`，两个 logit **都是 `20.125`，margin 严格 0**；
+   HF 同位置 `[3265, 3401]`，margin `0.008747`（`ascend-diag-bf16-greedy.log:165-166`）。
+2. **argmax 三方一致**：bf16 = fp32 = HF = `3265`（`:186`）→ NPU 数值链没问题。
+3. `sampled_not_argmax_steps = [10]`（`:163`）：实际采到的 `3401` 不是 argmax。
+4. **同一份 logits 重复 5 次**，第 10 步得到 `[3401, 3265, 3265, 3265, 3265]`（`:168`）→ **采样非确定性**。
+5. 根因：`temperature=0` 被映射成 `1e-5`，走的是 `probs / U` 的 categorical 采样，在 tie 上随机翻。
+6. 修法：`temperature <= 1e-10` 直接走确定性 `argmax`，**不碰 RNG**；新单测覆盖「两个 logit
+   严格相等 + `temperature=0`，连跑 50 次输出恒定」，并保留「正温度仍随机」的对照。
+
+**影响面（重要）**：这个 bug **不是昇腾独有**——`SmolVLMStage.__call__` 四个设备
+（CUDA / Ascend / CPU / MLX）共用同一条路径，**CUDA 轨同样存在**，只是 fp16/fp32 下没出现严格
+tie。所以 WSL 侧的 parity 也受这次修复影响、需要重测；但 **WSL 当前不可达**（独立事故），
+因此「WSL 的 P1 之前为什么能过」**仍是未验证**，不写成结论。
+
+**结论口径**：`fp32/fp32` 与 `bf16/fp32` 的 parity 在修复后**达成**（卡上实测）。greedy 修复的
+代码提交是 `159b5cf`；本文「修复后」的数据来自卡上打同一份 patch 的运行，与已落库代码一致。
+
+## 7. 多序列 parity：修复前已知失败 → 根因是 `actual_seq_*` 语义 → 已修复并实测
+
+**修复前（`0e0c97f`，整组不带 `-k`）**：`3 failed / 8 passed`（`ascend-npu-numerics-full.log:88`），
+三条失败与 maxdiff：
+
+| 测试 | maxdiff | 出处 |
+|---|---:|---|
+| `test_multi_sequence_causal_matches_sdpa` | 2.3675310611724854 | `:32`、`:85` |
+| `test_multi_sequence_causal_with_a_cached_prefix_matches_sdpa` | 2.2647480964660645 | `:55`、`:86` |
+| `test_decode_matches_sdpa` | 1.037968397140503 | `:80`、`:87` |
+
+**根因**：CANN TND varlen 的 `actual_seq_qlen` / `actual_seq_kvlen` 要的是**累积前缀和**，
+我们传的是「每段长度 + 尾零」。`[27, 23]` 的正确值是 `[27, 50]`，我们传的是 `[27, 23, 0]`
+→ 第二段被解释成长度 0，整段输出为 0。尾零在 CANN 里表示「未使用的 batch 槽」，**不是 EOD 标记**。
+
+**证据（`ascend-diag-multiseq.log`）**：
+
+- `current`（每段长度 + 尾零）：三条都是大 maxdiff，且 `zero_rows` 分别 **92 / 20 / 4**
+  （`:12`、`:20`、`:28`）——正好是被置零的那一段的行数；
+- `per_seq`（直接把分段长度传进去）：算子**自己报错**拒绝——
+  `Invalid_Argument(EZ0027) ... values 23, 23. Reason: should be 0 in EOD scenario`（`:14`），
+  这条错误信息同时否定了「尾零是 EOD」的读法；
+- `cumulative`（前缀和）：maxdiff 降到 **4.77e-7 / 3.58e-7 / 1.79e-7**，`zero_rows = 0`
+  （`:16`、`:24`、`:32`），**判据 1e-5 不用动**；
+- **`repeat=True` 与 `repeat=False` 逐位相同**（`:12` 对 `:13`、`:16` 对 `:17` 等）
+  → 扩头（GQA 的 `_repeat_kv`）对结果零影响；这也解释了为什么 GQA 修复前后那条 decode 的
+  maxdiff 逐位一致（`1.037968397140503`，旧日志 `ascend-numerics.log:24` 与本次 `:80` 相同）。
+
+**修复后**：整组 **11 passed**（`ascend-npu-numerics-full-patched.log:15`），代码提交 `f59eed1`。
+
+**边界必须写清**：以上是**单测层面的多序列 parity**。`AscendAttention` 的**端到端多序列 /
+连续批处理仍未端到端验证**（这是由单测通过推出的能力，不是端到端实测）。本文的 profiling 与
+parity 全部是 **batch=1 单序列**，所以那些数字不受这条边界影响。
+
+## 8. 未验证 / 待办
+
+- **昇腾 decode 图捕获：未实施**（工作量 2.5–4.5 人日，**推算**）。
+- **昇腾图的收益：未实测**。第 3 节的 **2.22×** 是 3050 自己的 graph/eager 差，
+  **不能当昇腾加图的预期收益**。
+- **多序列只到单测层面**：`AscendAttention` 的端到端多序列 / 连续批处理**没有端到端实测**。
 - **`npu_fusion_attention`（v1）能否进 ACL Graph 未验证**：v1 报
   `AclmdlRICaptureEnd error 107025`（流未 join origin stream）；**只有 IFA v2 被验证过**。
-- **flash 路径 `q_len < kv_len` 因果对齐仍未验证**（WSL / NPU 均无 flash_attn）。
-- **多序列在 `AscendAttention` 上的 parity 未验证**（只验了单序列）。
-- **本文所有真卡数字都没有落成 `.bench/` 日志**：都来自卡上手工跑与团队记录。
+- **flash 路径 `q_len < kv_len` 因果对齐未验证**（WSL / NPU 均无 flash_attn）。
+- **WSL 侧未重测**：WSL 当前不可达（独立事故）。greedy 修复对 CUDA 轨同样生效，所以
+  「WSL 的 P1 之前为什么能过」**仍是未验证**，不是「fp16 没有 tie」这种推断。
+- **parity 覆盖面窄**：只覆盖 text-only prefill（P2）与图像 case 的 greedy（P1）；
+  **多图 / 长序列 / chunked prefill 未验证**。
+- **本轮没有覆盖的**：Step A（decode 改 IFA v2）的实测是另一批数据、另一轮结论，**不在本文**；
+  本文的 profiling 与 parity 全部是 batch=1 单序列。
+- **`ascend-numerics.log` 无头部、commit 未标注**：这份 03:00 的旧日志只能证明
+  「decode 的 maxdiff 与本次逐位相同」，不能当成某个 commit 的可复现记录。
 
-## 8. 证据索引
+## 9. 证据索引
+
+**日志清单**（都在 `.bench/2026-12-13/`；`.bench/` 已被 `.gitignore:120` 忽略，本地可回查）
+
+| 文件 | 内容 | 关键行 |
+|---|---|---|
+| `ascend-smolvlm-profile.log` | runs=5、32 token、`--ignore-eos --profile` | `:1-5` 头部；`:25-29` 每次 run；`:31-39` summary |
+| `ascend-smolvlm-parity.log` | stage bf16 / ref fp32 | `:41` 分叉 token；`:53` `1 failed, 1 passed` |
+| `ascend-smolvlm-parity-fp32.log` | stage fp32 / ref fp32 | `:16` `2 passed` |
+| `ascend-npu-numerics.log` | `-k gqa` | `:16` `3 passed, 8 deselected` |
+| `ascend-numerics.log` | 整组 numerics（**无头部、commit 未标注**） | `:22-25` `3 failed, 6 passed` |
+| `ascend-layernorm-inplace.log` | 全量 | `:16` `12 passed` |
+| `ascend-env.log` | 环境自检 | `:28` `device_count=1`；`:38` `VERDICT: GO` |
+| `wsl-smolvlm-profile.log` | 3050 + CUDA Graph | `:27-35` summary |
+| `wsl-smolvlm-profile-eager.log` | 3050 `--eager` | `:27-35` summary |
+| `wsl-smolvlm-parity.log` | 3050 parity | `:25` `2 passed` |
+| `ascend-npu-numerics-full.log` | 修复前整组 numerics（`0e0c97f`） | `:88` `3 failed, 8 passed`；maxdiff `:32`、`:55`、`:80` |
+| `ascend-diag-bf16-greedy.log` | bf16 greedy 采样诊断 | `:161`、`:163`、`:165-168`、`:173-176`、`:185-186` |
+| `ascend-diag-multiseq.log` | `current` vs `per_seq` vs `cumulative` 对照 | `:12-17`、`:20-25`、`:28-33` |
+| `ascend-greedy-sampling.log` | 新单测（tie 50 次恒定等） | `:17` `3 passed, 1 skipped` |
+| `ascend-npu-numerics-full-patched.log` | 修复后整组 numerics | `:15` `11 passed` |
+| `ascend-smolvlm-parity-bf16-patched.log` | 修复后 bf16/fp32 | `:15` `2 passed` |
+| `ascend-smolvlm-parity-fp32-patched.log` | 修复后 fp32/fp32 | `:15` `2 passed` |
+| `ascend-layernorm-inplace-patched.log` | 修复后 layernorm | `:15` `12 passed` |
+
+**逐个数字 → 出处**
 
 | 事实 | 来源 | 口径 |
 |---|---|---|
-| 910B2 / CANN 9.3.0 / torch 2.11.0+cpu / post3 / transformers 5.15.0 | 卡上实测 | 实测（无落盘日志） |
-| 环境七条坑的症状与修法 | 卡上实测 | 实测 |
-| profiling 两卡对照（第 2 节） | 两卡各跑一次同负载 | 实测（单次，非分布） |
-| 3050 `--eager` decode 1457.3 ms | 3050 实测 | 实测 |
-| 4.24 = 2.15 × 1.97 | 2870.0/677.5 与 1457.3/677.5 | 算式 |
-| ACL Graph API 存在、签名一致 | 卡上实测 | 实测 |
-| IFA v2 decode maxdiff 0.000000 / 0.000134 / 0.000132 | 卡上实测 | 实测 |
-| IFA v2 prefill 报 561103 | 卡上实测 | 实测 |
-| `NPUGraph.update` 32 次 maxdiff 0.000000 | 卡上实测 | 实测 |
-| host `copy_` 被烘死 / tensor `index_copy_` graph-safe | 卡上实测 | 实测 |
-| GQA 不 repeat 4.96248 → repeat 0.00000 | fp32、参考 SDPA | 实测 |
-| fp16 P2 4.079834 → 0.027022 | CUDA 3050 | 实测 |
-| fp32 P2 0.000015 | CUDA 3050 | 实测 |
-| `float32 input_mutated=True maxdiff=0.80569` | CPU/fp32 单测 | 实测 |
+| 环境（910B2 / CANN 9.3.0 / torch 2.11.0+cpu / post3 / transformers 5.15.0 / host 9dc20894648d） | `ascend-smolvlm-profile.log:1-5` | 实测 |
+| `hbm total=62420 MiB`、`device_count 1` | `ascend-smolvlm-profile.log:15`、`:16` | 实测 |
+| 环境自检 `VERDICT: GO` | `ascend-env.log:38` | 实测 |
+| 昇腾 TTFT / total / tok/s / decode tok/s | `ascend-smolvlm-profile.log:31-34` | 实测（runs=5） |
+| 昇腾 peak alloc / reserved | 同上 `:35` | 实测 |
+| 昇腾 encode / connector / prefill / decode | 同上 `:36-39` | 实测 |
+| 3050 同组数字 | `wsl-smolvlm-profile.log:27-35` | 实测（runs=5） |
+| 3050 `--eager` decode 1511.427 / tok/s 20.51 / total 2328.451 | `wsl-smolvlm-profile-eager.log:35`、`:30`、`:28` | 实测 |
+| 4.25 = 2.22 × 1.92 | 1511.427/680.783、2895.324/1511.427 | 算式 |
+| total 2.39× / TTFT 昇腾快 1.23× | 3545.503/1481.360、801.746/650.082 | 算式 |
+| fp32/fp32 parity `2 passed` | `ascend-smolvlm-parity-fp32.log:16` | 实测 |
+| bf16 P1 FAIL（index 1 分叉） | `ascend-smolvlm-parity.log:53`、`:41` | 实测 |
+| GQA 3 passed（8 deselected） / layernorm 12 passed | `ascend-npu-numerics.log:16`、`ascend-layernorm-inplace.log:16` | 实测 |
+| 修复前整组 numerics `3 failed / 8 passed`，maxdiff 2.3675310611724854 / 2.2647480964660645 / 1.037968397140503 | `ascend-npu-numerics-full.log:88`、`:32`、`:55`、`:80` | 实测（`0e0c97f`） |
+| `current` 的 `zero_rows=92/20/4`、`cumulative` 的 maxdiff 4.77e-7/3.58e-7/1.79e-7 | `ascend-diag-multiseq.log:12`、`:20`、`:28`、`:16`、`:24`、`:32` | 实测 |
+| 算子报错 `should be 0 in EOD scenario` | `ascend-diag-multiseq.log:14` | 实测输出 |
+| `repeat=True/False` 逐位相同 | `ascend-diag-multiseq.log:12` 对 `:13`、`:16` 对 `:17` | 实测 |
+| bf16 分叉步 top-2 两个 logit 都是 20.125（margin 0） | `ascend-diag-bf16-greedy.log:165` | 实测 |
+| `sampled_not_argmax_steps=[10]`、5 次重复 `[3401,3265,3265,3265,3265]` | `ascend-diag-bf16-greedy.log:163`、`:168` | 实测 |
+| argmax 三方一致（3265） | `ascend-diag-bf16-greedy.log:186` | 实测 |
+| 修复后 numerics 11 passed / bf16 parity 2 passed / fp32 parity 2 passed / layernorm 12 passed / greedy 单测 3 passed+1 skipped | 见日志清单对应文件 `:15` / `:17` | 实测（卡上 apply patch） |
+| 多序列 + decode 三条失败（commit 未标注） | `ascend-numerics.log:22-25` | 实测（无头部，commit 未知） |
+| 3050 parity `2 passed` | `wsl-smolvlm-parity.log:25` | 实测 |
+| ACL Graph API 存在、签名一致 | 第 4 节；卡上实测 | 实测（手工，未落日志） |
+| IFA v2 decode maxdiff 0.000000 / 0.000134 / 0.000132 | 第 4 节；卡上实测 | 实测（手工，未落日志） |
+| IFA v2 prefill 报 561103 | 第 4 节；卡上实测 | 实测（手工，未落日志） |
+| `NPUGraph.update` 32 次 maxdiff 0.000000 | 第 4 节；卡上实测 | 实测（手工，未落日志） |
+| host `copy_` 被烘死 / tensor `index_copy_` graph-safe | 第 4 节；卡上实测 | 实测（手工，未落日志） |
+| GQA 不 repeat 4.96248 → repeat 0.00000 | 第 5.1 节；fp32、参考 SDPA | 实测（手工，未落日志） |
+| fp16 P2 4.079834 → 0.027022；fp32 0.000015 | 第 5 节；3050 | 实测（手工，未落日志） |
+| `float32 input_mutated=True maxdiff=0.80569` | 第 5.3 节；CPU/fp32 单测 | 实测（手工，未落日志） |
 | `_repeat_kv` 注入位置 | `nanovllm_omni/backend/ascend_attention.py:182` | 代码 |
 | fork 顶层 `import triton` | `third_party/nano-vllm/nanovllm/layers/attention.py:3` | 代码 |
 | 工作量 2.5–4.5 人日 | 按第 4 节五条实测推 | **推算** |

@@ -84,6 +84,15 @@ pip install -e . --no-deps
 
 然后**按自检结果**决定是否装 `torch` / `torch_npu`（见上面「目标版本组合」）。
 
+### 真卡上实测过的算子语义（先读这篇）
+
+开卡前先看 [`docs/perf/ascend-npu-2026-12-13.md`](../perf/ascend-npu-2026-12-13.md)，里面是 910B2 上的实测结论，至少包括：
+
+- `npu_fusion_attention` 的 `sparse_mode` **不能**表达 causal（0–4 五档输出全等于全注意力）；
+  必须显式传下三角 `atten_mask` + `sparse_mode=0`，且 `sparse_mode=2/3` 配 mask 会直接失败。
+- 多序列 `actual_seq_qlen` / `actual_seq_kvlen` 末尾必须补 0（EOD）。
+- 装环境的三个坑（conda ToS、aarch64 torch 带 CUDA、`set_env.sh`）与 HF 镜像。
+
 ### 交叉引用：chunked prefill 的数不能套到昇腾上
 
 `docs/perf/cuda-chunked-prefill-2026-12-13.md` 里的 `TTFT ≈ 16.9 × chunks − 4.6 ms`

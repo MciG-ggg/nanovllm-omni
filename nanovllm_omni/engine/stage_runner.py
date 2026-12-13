@@ -70,29 +70,55 @@ def get_stage_config(model_path: str, **kwargs: Any) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# NCCL / dist init patch.
+# Process-group init patch.
 # ---------------------------------------------------------------------------
 
 _DIST_PATCHED = False
 
 
+def _dist_device() -> str:
+    """The device whose process-group backend this process should use."""
+    import torch
+
+    if torch.cuda.is_available():
+        return "cuda"
+    try:
+        import torch_npu  # noqa: F401
+    except ImportError:
+        return "cpu"
+    if torch.npu.is_available():
+        return "npu"
+    return "cpu"
+
+
 def _ensure_dist() -> None:
-    """Initialize the fork's NCCL process group once, monkey-patch subsequent calls.
+    """Initialize the process group once, monkey-patch subsequent calls.
 
     The fork's ``ModelRunner.__init__`` unconditionally calls
-    ``dist.init_process_group("nccl", ...)``.  Creating two
+    ``dist.init_process_group(...)``.  Creating two
     ``ModelRunner`` instances (thinker + talker) would crash on the
     second call.  We monkey-patch ``dist.init_process_group`` to a
     no-op when ``dist.is_initialized()``, so the first ``ModelRunner``
     goes through and the second's call is harmless.
+
+    The backend follows the device: NCCL on CUDA, HCCL on Ascend NPU,
+    Gloo otherwise. The rendezvous URL defaults to
+    ``tcp://localhost:2333`` and is overridable through
+    ``NANOVLLM_RENDEZVOUS_URL``.
     """
     global _DIST_PATCHED
     if _DIST_PATCHED:
         return
     import torch.distributed as dist
+    from nanovllm.utils.dist_env import dist_backend_for_device, rendezvous_url
 
     if not dist.is_initialized():
-        dist.init_process_group("nccl", "tcp://localhost:2333", world_size=1, rank=0)
+        dist.init_process_group(
+            dist_backend_for_device(_dist_device()),
+            rendezvous_url(),
+            world_size=1,
+            rank=0,
+        )
 
     _orig_init = dist.init_process_group
 

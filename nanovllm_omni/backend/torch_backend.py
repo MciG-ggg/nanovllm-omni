@@ -40,9 +40,11 @@ class TorchBackend:
 
     @property
     def capabilities(self) -> BackendCapabilities:
+        npu = self.device == "npu"
         return BackendCapabilities(
             varlen=True,
-            graph=True,
+            # CUDA Graph has no Ascend equivalent; torch_npu runs eager.
+            graph=not npu,
             max_batch=None,
         )
 
@@ -59,6 +61,10 @@ class TorchBackend:
         """Build the fork-backed runner for one stage."""
         from ..engine.stage_runner import StageRunner
 
+        if self.device == "npu":
+            # CUDA Graph capture is CUDA-only; the npu path is eager-only.
+            config.enforce_eager = True
+            return StageRunner(model_class=model_class, config=config, device=self.device)
         return StageRunner(model_class=model_class, config=config)
 
     def model_path(self, checkpoint: str, *, role: str = "thinker") -> str:

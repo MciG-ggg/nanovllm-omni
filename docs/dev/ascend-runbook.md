@@ -6,7 +6,7 @@ ADR 0014（双轨目标）与 ADR 0028（第三轨）。
 ## 1. 租机
 
 - 单卡 910B（32 GB 或 64 GB），按小时计费。
-- 镜像：CANN + PyTorch + `torch_npu` 已装好。**目标版本组合与镜像 tag 见 §2**（原先写的「版本 TBD」已被 §2 取代）。
+- 镜像：CANN + PyTorch + `torch_npu` 已装好。**已实测组合见 §1.1，配套表目标值与镜像 tag 见 §2**（原先写的「版本 TBD」已被这两节取代）。
 - 开工前先记录，结尾原样写进结果文档：
 
 ```bash
@@ -16,6 +16,41 @@ python -c "import torch; print(torch.npu.is_available(), torch.npu.device_count(
 ```
 
 最后一行必须是 `True 1`。不是就停，先修环境。
+
+### 1.1 昇腾 910B 环境要求与坑（2026-12-13 实测）
+
+实测机器：1 × 910B2（65536 MB HBM，`npu-smi` 25.2.1）、Ubuntu 22.04.5 /
+aarch64 / 21 核 / 2 TB 内存。
+
+**已验证组合**：Python **3.12.16**（conda-forge）、torch **2.11.0+cpu**、
+torch_npu **2.11.0.post3**、CANN **9.3.0**、transformers **5.15.0**。
+§2 表里的 CANN 9.2.0 是配套表目标值；本机实际验证的是 9.3.0。
+
+- **transformers 必须 5.15.0**（与 WSL 一致）。pip 默认装成 5.27.1 会报
+  `Idefics3VisionConfig has no attribute vision_use_head`。
+- **torch 必须用 `+cpu` 轮子**（`https://download.pytorch.org/whl/cpu` 的
+  2.11.0）。PyPI 的 aarch64 torch 是带 CUDA 的构建，会拉 2 GB `nvidia-*`
+  且缺 `libcudart.so.13`。
+- **torchvision 必须用 `+cpu` 轮子**（同源的 0.26.0）。PyPI 的 CUDA 版在 NPU
+  上报 `operator torchvision::nms does not exist`。
+- **必须先 `source /usr/local/Ascend/ascend-toolkit/set_env.sh`**，否则
+  `import torch` 报 `Failed to load the backend extension: torch_npu`。
+- **必须 `export HF_ENDPOINT=https://hf-mirror.com`**：该机直连
+  huggingface.co:443 超时，hf-mirror 是本地服务。
+- conda 官方源要接受 Anaconda 商业 ToS → 用
+  `conda create -n nv python=3.12 --override-channels -c conda-forge`。
+- **`triton-ascend` 当前无可用搭配**：PyPI 只到 3.2.0 且无 cp312；华为镜像的
+  3.6.0.post2 缺 `triton_key`，而 `torch_npu/_inductor/codegen/common.py:22`
+  硬 import 它。**NPU 默认禁 dynamo 是唯一可跑路径**，不是权宜。
+  自检：`python -c "from triton.compiler.compiler import triton_key; print(triton_key())"`。
+- **Python 只能 3.12**：父仓库 `pyproject.toml:13` 要求 `>=3.12`，子模块
+  `third_party/nano-vllm/pyproject.toml:13` 要求 `>=3.10,<3.13`，交集只有 3.12。
+  py3.13 装不上 fork；**不要为用 3.13 去放宽元数据**（需先在真机验证）。
+- **`tools/` 下的脚本必须显式设置路径**：
+  `export PYTHONPATH=$PWD:$PWD/third_party/nano-vllm`（例如
+  `tools/bench_smolvlm_profile.py`）。
+- fork 的 `attention.py:3` 顶层 `import triton` → **SmolVLM 在 NPU 上只能走
+  `AscendAttention`**，没有 SDPA 回退路。
 
 ## 2. 开卡第一步：环境自检
 
@@ -156,7 +191,8 @@ python -m nanovllm_omni.bench time \
 
 ## 7. 常见故障
 
-TBD：首次实验后回填。至少覆盖：
+环境安装类故障（conda ToS、torch/torchvision 轮子、`set_env.sh`、
+HF 镜像、`triton-ascend`）见 §1.1。以下是首次实验后仍需回填的运行时故障：
 
 - `torch.npu.is_available()` 为 False（驱动 / CANN 版本不匹配）。
 - `hccl` 初始化失败。

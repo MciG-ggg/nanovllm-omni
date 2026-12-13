@@ -1,7 +1,9 @@
-"""Layer-wise SmolVLM parity probe: our NPU model vs HF CPU reference.
+"""Module-wise SmolVLM parity probe: our NPU model vs HF CPU reference.
 
-Diagnostic only (smoke, real NPU). It prints the first diverging stage;
-the pass/fail gate stays in ``test_parity_smolvlm.py``.
+Diagnostic only (smoke, real NPU). It prints the actual dtypes, the
+attention class, the imported module paths, and a per-module
+``maxdiff/mean/scale`` table, then the first diverging module.
+The pass/fail gate stays in ``test_parity_smolvlm.py``.
 """
 
 from __future__ import annotations
@@ -17,6 +19,8 @@ pytest.importorskip("PIL.Image")
 
 MODEL = os.environ.get("SMOLVLM_MODEL_DIR", "HuggingFaceTB/SmolVLM-500M-Instruct")
 PROMPT = "What is the capital of France?"
+STAGE_DTYPE = os.environ.get("SMOLVLM_STAGE_DTYPE", "float32")
+REF_DTYPE = os.environ.get("SMOLVLM_REF_DTYPE", "float32")
 
 
 def _npu_ready() -> bool:
@@ -36,7 +40,7 @@ def _load_hf() -> object:
     )
     if cls is None:
         pytest.skip("transformers has no vision-to-text auto class")
-    return cls.from_pretrained(MODEL, local_files_only=True, dtype=torch.float32).eval()
+    return cls.from_pretrained(MODEL, local_files_only=True, dtype=getattr(torch, REF_DTYPE)).eval()
 
 
 def _stage() -> object:
@@ -46,7 +50,7 @@ def _stage() -> object:
         model=MODEL,
         device="npu",
         backend="ascend",
-        dtype="float32",
+        dtype=STAGE_DTYPE,
         gpu_memory_utilization=0.7,
         max_num_batched_tokens=8192,
         max_num_seqs=1,
@@ -55,14 +59,8 @@ def _stage() -> object:
     return SmolVLMStage(None, args)
 
 
-def _capture(module, store: dict, name: str, combine=None) -> None:
-    def hook(_module, _inputs, output):
-        value = combine(output) if combine is not None else output
-        if isinstance(value, tuple):
-            value = value[0]
-        store[name] = value.detach().float().cpu()
-
-    module.register_forward_hook(hook)
+def _first(output):
+    return output[0] if isinstance(output, tuple) else output
 
 
 def _our_layer_output(output):
@@ -70,8 +68,14 @@ def _our_layer_output(output):
     return hidden + residual
 
 
-def _hf_layer_output(output):
-    return output[0]
+def _capture(module, store: dict, name: str, combine) -> None:
+    def hook(_module, _inputs, output):
+        value = combine(output)
+        if isinstance(value, tuple):
+            value = value[0]
+        store[name] = value.detach().float().cpu()
+
+    module.register_forward_hook(hook)
 
 
 def _squeeze(value: torch.Tensor) -> torch.Tensor:
@@ -95,24 +99,59 @@ def _compare(name: str, ours: dict, ref: dict) -> tuple[float, float, float]:
 @requires_npu
 @pytest.mark.smoke
 def test_smolvlm_layerwise_divergence() -> None:
+    import nanovllm_omni
+    from nanovllm_omni.backend import ascend_attention
+
     stage = _stage()
     hf = _load_hf()
+    our_text = stage.model.model.text_model
+    hf_text = hf.model.text_model
+
+    print(
+        f"stage dtype env={STAGE_DTYPE!r} actual={next(stage.model.parameters()).dtype} "
+        f"device={next(stage.model.parameters()).device}"
+    )
+    print(
+        f"ref dtype env={REF_DTYPE!r} actual={next(hf.parameters()).dtype} "
+        f"device={next(hf.parameters()).device}"
+    )
+    print(f"nanovllm_omni={nanovllm_omni.__file__}")
+    print(f"ascend_attention={ascend_attention.__file__}")
+    attn = our_text.layers[0].self_attn.attn
+    print(f"attention class={type(attn).__module__}.{type(attn).__name__}")
 
     ours: dict[str, torch.Tensor] = {}
     ref: dict[str, torch.Tensor] = {}
-    our_text = stage.model.model.text_model
-    hf_text = hf.model.text_model
-    _capture(our_text.embed_tokens, ours, "embed")
-    _capture(hf_text.embed_tokens, ref, "embed")
+    _capture(our_text.embed_tokens, ours, "embed", _first)
+    _capture(hf_text.embed_tokens, ref, "embed", _first)
     for index, (our_layer, hf_layer) in enumerate(
         zip(our_text.layers, hf_text.layers, strict=True)
     ):
-        _capture(our_layer, ours, f"layer.{index}", combine=_our_layer_output)
-        _capture(hf_layer, ref, f"layer.{index}", combine=_hf_layer_output)
-    _capture(our_text.norm, ours, "norm")
-    _capture(hf_text.norm, ref, "norm")
-    _capture(stage.model.lm_head, ours, "logits")
-    _capture(hf.lm_head, ref, "logits")
+        prefix = f"layer.{index}"
+        _capture(our_layer.input_layernorm, ours, f"{prefix}.input_norm", _first)
+        _capture(hf_layer.input_layernorm, ref, f"{prefix}.input_norm", _first)
+        _capture(our_layer.self_attn, ours, f"{prefix}.attn", _first)
+        _capture(hf_layer.self_attn, ref, f"{prefix}.attn", _first)
+        _capture(
+            our_layer.post_attention_layernorm,
+            ours,
+            f"{prefix}.post_norm",
+            _first,
+        )
+        _capture(
+            hf_layer.post_attention_layernorm,
+            ref,
+            f"{prefix}.post_norm",
+            _first,
+        )
+        _capture(our_layer.mlp, ours, f"{prefix}.mlp", _first)
+        _capture(hf_layer.mlp, ref, f"{prefix}.mlp", _first)
+        _capture(our_layer, ours, f"{prefix}.out", _our_layer_output)
+        _capture(hf_layer, ref, f"{prefix}.out", _first)
+    _capture(our_text.norm, ours, "norm", _first)
+    _capture(hf_text.norm, ref, "norm", _first)
+    _capture(stage.model.lm_head, ours, "logits", _first)
+    _capture(hf.lm_head, ref, "logits", _first)
 
     input_ids, pixel_values = stage.vlm.encode(PROMPT, [])
     assert pixel_values is None
@@ -136,12 +175,25 @@ def test_smolvlm_layerwise_divergence() -> None:
     stage.stage_runner.forward(prefill_ids, positions, seqs[0].is_prefill)
     stage.stage_runner.reset_context()
 
-    names = ["embed"] + [f"layer.{i}" for i in range(len(our_text.layers))] + ["norm", "logits"]
-    print("stage                 maxdiff       mean       scale")
+    names = ["embed"]
+    for index in range(len(our_text.layers)):
+        prefix = f"layer.{index}"
+        names.extend(
+            [
+                f"{prefix}.input_norm",
+                f"{prefix}.attn",
+                f"{prefix}.post_norm",
+                f"{prefix}.mlp",
+                f"{prefix}.out",
+            ]
+        )
+    names.extend(["norm", "logits"])
+
+    print("module                            maxdiff       mean       scale")
     first = None
     for name in names:
         maxdiff, mean, scale = _compare(name, ours, ref)
-        print(f"{name:<20} {maxdiff:12.6f} {mean:10.6f} {scale:10.6f}")
+        print(f"{name:<32} {maxdiff:12.6f} {mean:10.6f} {scale:10.6f}")
         if first is None and maxdiff > 1e-3 * max(scale, 1.0):
             first = name
     print(f"FIRST_DIVERGENCE: {first}")

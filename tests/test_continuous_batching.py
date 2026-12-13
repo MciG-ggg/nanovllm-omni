@@ -111,6 +111,18 @@ class _RowLogitsRunner(_TorchRunner):
         return torch.arange(len(self._seqs), dtype=torch.float32).unsqueeze(1).repeat(1, self.vocab)
 
 
+class _SmallPoolRunner(_TorchRunner):
+    def __init__(self, num_kvcache_blocks: int, block_size: int = 4, budget: int = 64) -> None:
+        super().__init__()
+        self.config = types.SimpleNamespace(
+            max_num_seqs=8,
+            max_num_batched_tokens=budget,
+            eos=15,
+            kvcache_block_size=block_size,
+            num_kvcache_blocks=num_kvcache_blocks,
+        )
+
+
 def _state_for(session: ThinkerDecodeSession, request: ThinkerDecode):
     return next(state for state in session._states.values() if state.request is request)
 
@@ -249,3 +261,41 @@ def test_runner_serves_a_stage_whose_queue_is_empty_but_batch_is_running():
     stage = runner._ensure_stages()[0]
     assert stage.batch_sizes == [1, 2, 2, 1]
     assert [entry.request_id for entry in finished] == [id_a, id_b]
+
+
+def _run_pool(monkeypatch, blocks: int) -> tuple[dict[str, list[int]], bool]:
+    from nanovllm.engine.sequence import Sequence as ForkSequence
+
+    original_block_size = ForkSequence.block_size
+    ForkSequence.block_size = 4
+    try:
+        runner = _SmallPoolRunner(blocks)
+        session = _session(monkeypatch, runner)
+        request_a = ThinkerDecode([1, 2, 3, 4, 5, 6], max_tokens=6, temperature=1e-5, seed=1)
+        request_b = ThinkerDecode([7, 8, 9, 10], max_tokens=6, temperature=1e-5, seed=2)
+        session.add(request_a, "a")
+        session.add(request_b, "b")
+        results: dict[str, list[int]] = {}
+        saw_preempt = False
+        while session.has_work():
+            for request_id, _, decoded in session.step():
+                results[request_id] = decoded.generated
+            for sequence, request_id in session._request_ids.items():
+                if (
+                    request_id == "b"
+                    and sequence in session._scheduler.waiting
+                    and sequence.num_cached_tokens == 0
+                ):
+                    saw_preempt = True
+        return results, saw_preempt
+    finally:
+        ForkSequence.block_size = original_block_size
+
+
+def test_preempt_while_another_request_chunks_keeps_token_streams(monkeypatch):
+    constrained, saw_preempt = _run_pool(monkeypatch, blocks=4)
+    reference, _ = _run_pool(monkeypatch, blocks=64)
+
+    assert saw_preempt
+    assert constrained["a"] == reference["a"]
+    assert constrained["b"] == reference["b"]

@@ -12,7 +12,6 @@ from nanovllm.engine.model_runner import ModelRunner
 from nanovllm.engine.sequence import Sequence
 from nanovllm.layers.attention import (
     Attention,
-    _gather_paged_kv_decode,
     _gather_paged_kv_prefill,
     _sdpa_varlen_prefill,
 )
@@ -254,147 +253,104 @@ def test_sample_rows_pick_the_last_scheduled_row_per_request():
     torch.testing.assert_close(selected, logits[[2, 3, 5]])
 
 
-def test_prepare_step_routes_mixed_and_pure_decode():
+def _write_paged_prefix(k_cache, v_cache, block_table, k_full, v_full) -> None:
+    for position in range(k_full.shape[0]):
+        block = block_table[position // BLOCK_SIZE]
+        offset = position % BLOCK_SIZE
+        k_cache[block, offset] = k_full[position]
+        v_cache[block, offset] = v_full[position]
+
+
+def test_two_chunked_prompts_in_one_step_match_per_sequence_reference():
     runner = _runner()
-    runner.prepare_decode = lambda seqs: ("decode", "decode")
-    runner.prepare_prefill = lambda seqs: ("prefill", "prefill")
-    runner.prepare_mixed = lambda seqs: ("mixed", "mixed")
-
-    decode_only = [
-        _sequence(4, cached=3, scheduled=1, block_table=[0], is_prefill=False),
-        _sequence(4, cached=3, scheduled=1, block_table=[1], is_prefill=False),
-    ]
-    assert runner.prepare_step(decode_only) == ("decode", "decode", False)
-
-    mixed = [
-        _sequence(4, cached=3, scheduled=1, block_table=[0], is_prefill=False),
-        _sequence(6, cached=0, scheduled=2, block_table=[1]),
-    ]
-    assert runner.prepare_step(mixed) == ("mixed", "mixed", True)
-
-    warmup = [_sequence(4, cached=0, scheduled=4, block_table=[])]
-    assert runner.prepare_step(warmup) == ("prefill", "prefill", True)
-
-
-def test_prepare_step_uses_legacy_prefill_for_empty_cached_prefix(monkeypatch):
-    reset_context()
-    runner = _runner()
-    calls: list[str] = []
-    runner.prepare_prefill = lambda seqs: (calls.append("prefill") or ("i", "p"))
-    runner.prepare_mixed = lambda seqs: (calls.append("mixed") or ("i", "p"))
-    runner.prepare_decode = lambda seqs: (calls.append("decode") or ("i", "p"))
-
-    seq = _sequence(6, cached=0, scheduled=6, block_table=[0, 1])
-    assert runner.prepare_step([seq]) == ("i", "p", True)
-    assert calls == ["prefill"]
-
-
-def test_prepare_step_keeps_paged_path_for_cached_prefix(monkeypatch):
-    runner = _runner()
-    calls: list[str] = []
-    runner.prepare_prefill = lambda seqs: (calls.append("prefill") or ("i", "p"))
-    runner.prepare_mixed = lambda seqs: (calls.append("mixed") or ("i", "p"))
-
-    seq = _sequence(6, cached=2, scheduled=4, block_table=[0])
-    assert runner.prepare_step([seq]) == ("i", "p", True)
-    assert calls == ["mixed"]
-
-
-def test_prepare_step_keeps_paged_path_for_mixed_batch(monkeypatch):
-    runner = _runner()
-    calls: list[str] = []
-    runner.prepare_prefill = lambda seqs: (calls.append("prefill") or ("i", "p"))
-    runner.prepare_mixed = lambda seqs: (calls.append("mixed") or ("i", "p"))
-
-    seqs = [
-        _sequence(6, cached=5, scheduled=1, block_table=[0], is_prefill=False),
-        _sequence(6, cached=0, scheduled=6, block_table=[2, 3]),
-    ]
-    assert runner.prepare_step(seqs) == ("i", "p", True)
-    assert calls == ["mixed"]
-
-
-def _decode_after_prefill(runner, prepare) -> torch.Tensor:
     k_cache, v_cache = _cache(4)
-    seq = _sequence(6, cached=0, scheduled=6, block_table=[0, 1])
-    torch.manual_seed(71)
-    k_prefill = torch.randn(6, KV_HEADS, HEAD_DIM)
-    v_prefill = torch.randn(6, KV_HEADS, HEAD_DIM)
-    q = torch.randn(1, HEADS, HEAD_DIM)
-
-    prepare(seq)
-    slots = get_context().slot_mapping.tolist()
-    for row, slot in enumerate(slots):
-        block, offset = divmod(slot, BLOCK_SIZE)
-        k_cache[block, offset] = k_prefill[row]
-        v_cache[block, offset] = v_prefill[row]
-
-    seq.num_cached_tokens = 6
-    seq.num_scheduled_tokens = 1
-    seq.is_prefill = False
-    runner.prepare_decode([seq])
-    context = get_context()
-    k_cts, v_cts, valid = _gather_paged_kv_decode(
-        k_cache, v_cache, context.block_tables, context.context_lens, BLOCK_SIZE
-    )
-    rep = HEADS // KV_HEADS
-    k_cts = k_cts.repeat_interleave(rep, dim=1)
-    v_cts = v_cts.repeat_interleave(rep, dim=1)
-    q4 = q.view(1, HEADS, 1, HEAD_DIM)
-    out = torch.nn.functional.scaled_dot_product_attention(
-        q4,
-        k_cts,
-        v_cts,
-        attn_mask=valid.view(1, 1, 1, -1),
-        is_causal=False,
-        scale=SCALE,
-    )
-    return out.squeeze(2)
-
-
-def test_legacy_prefill_cache_feeds_decode_identically():
-    """Legacy prefill writes slots; decode must read the same KV as mixed."""
-    runner = _runner()
-    legacy = _decode_after_prefill(runner, lambda seq: runner.prepare_prefill([seq]))
-    reset_context()
-    mixed = _decode_after_prefill(runner, lambda seq: runner.prepare_mixed([seq]))
-    reset_context()
-    assert torch.equal(legacy, mixed)
-
-
-def test_mixed_batch_route_matches_direct_prepare_mixed():
-    """Branch 4 must be byte-identical to the pre-A' prepare_mixed path."""
-    runner = _runner()
     seqs = [
-        _sequence(6, cached=5, scheduled=1, block_table=[0, 1], is_prefill=False),
-        _sequence(6, cached=0, scheduled=6, block_table=[2, 3]),
+        _sequence(5, cached=2, scheduled=3, block_table=[0, 1]),
+        _sequence(3, cached=1, scheduled=2, block_table=[2]),
     ]
+    torch.manual_seed(81)
+    k_full = [torch.randn(5, KV_HEADS, HEAD_DIM), torch.randn(3, KV_HEADS, HEAD_DIM)]
+    v_full = [torch.randn(5, KV_HEADS, HEAD_DIM), torch.randn(3, KV_HEADS, HEAD_DIM)]
+    q = torch.randn(5, HEADS, HEAD_DIM)
 
-    reset_context()
-    direct_ids, direct_positions = runner.prepare_mixed(seqs)
-    direct = get_context()
-    direct_snapshot = (
-        direct.cu_seqlens_q.tolist(),
-        direct.cu_seqlens_k.tolist(),
-        direct.slot_mapping.tolist(),
-        direct.block_tables.tolist(),
+    runner.prepare_mixed(seqs)
+    context = get_context()
+    assert context.cu_seqlens_q.tolist() == [0, 3, 5]
+    assert context.cu_seqlens_k.tolist() == [0, 5, 8]
+    assert context.slot_mapping.tolist() == [2, 3, 4, 9, 10]
+
+    _write_paged_prefix(k_cache, v_cache, [0, 1], k_full[0], v_full[0])
+    _write_paged_prefix(k_cache, v_cache, [2], k_full[1], v_full[1])
+    k_g, v_g = _gather_paged_kv_prefill(
+        k_cache, v_cache, context.block_tables, context.cu_seqlens_k_host, BLOCK_SIZE
     )
-
-    reset_context()
-    routed_ids, routed_positions, is_prefill = runner.prepare_step(seqs)
-    routed = get_context()
-    routed_snapshot = (
-        routed.cu_seqlens_q.tolist(),
-        routed.cu_seqlens_k.tolist(),
-        routed.slot_mapping.tolist(),
-        routed.block_tables.tolist(),
+    actual = _sdpa_varlen_prefill(
+        q,
+        k_g,
+        v_g,
+        context.cu_seqlens_q_host,
+        context.cu_seqlens_k_host,
+        SCALE,
+        HEADS,
+        KV_HEADS,
     )
     reset_context()
 
-    assert is_prefill is True
-    assert torch.equal(direct_ids, routed_ids)
-    assert torch.equal(direct_positions, routed_positions)
-    assert direct_snapshot == routed_snapshot
+    first = _sdpa_varlen_prefill(
+        q[:3], k_full[0], v_full[0], [0, 3], [0, 5], SCALE, HEADS, KV_HEADS
+    )
+    second = _sdpa_varlen_prefill(
+        q[3:], k_full[1], v_full[1], [0, 2], [0, 3], SCALE, HEADS, KV_HEADS
+    )
+    assert torch.equal(actual[:3], first)
+    assert torch.equal(actual[3:], second)
+
+
+def test_chunked_prefill_does_not_change_a_decode_row_in_the_same_batch():
+    runner = _runner()
+    k_cache, v_cache = _cache(4)
+    decode = _sequence(6, cached=5, scheduled=1, block_table=[0, 1], is_prefill=False)
+    chunk = _sequence(5, cached=2, scheduled=3, block_table=[2, 3])
+    torch.manual_seed(91)
+    k_decode = torch.randn(6, KV_HEADS, HEAD_DIM)
+    v_decode = torch.randn(6, KV_HEADS, HEAD_DIM)
+    k_chunk = torch.randn(5, KV_HEADS, HEAD_DIM)
+    v_chunk = torch.randn(5, KV_HEADS, HEAD_DIM)
+    q_decode = torch.randn(1, HEADS, HEAD_DIM)
+    q_chunk = torch.randn(3, HEADS, HEAD_DIM)
+    q = torch.cat([q_decode, q_chunk], dim=0)
+
+    runner.prepare_mixed([decode, chunk])
+    context = get_context()
+    assert context.cu_seqlens_q.tolist() == [0, 1, 4]
+    assert context.cu_seqlens_k.tolist() == [0, 6, 11]
+    assert context.slot_mapping.tolist() == [5, 10, 11, 12]
+
+    _write_paged_prefix(k_cache, v_cache, [0, 1], k_decode, v_decode)
+    _write_paged_prefix(k_cache, v_cache, [2, 3], k_chunk, v_chunk)
+    k_g, v_g = _gather_paged_kv_prefill(
+        k_cache, v_cache, context.block_tables, context.cu_seqlens_k_host, BLOCK_SIZE
+    )
+    actual = _sdpa_varlen_prefill(
+        q,
+        k_g,
+        v_g,
+        context.cu_seqlens_q_host,
+        context.cu_seqlens_k_host,
+        SCALE,
+        HEADS,
+        KV_HEADS,
+    )
+    reset_context()
+
+    expected_decode = _sdpa_varlen_prefill(
+        q_decode, k_decode, v_decode, [0, 1], [0, 6], SCALE, HEADS, KV_HEADS
+    )
+    expected_chunk = _sdpa_varlen_prefill(
+        q_chunk, k_chunk, v_chunk, [0, 3], [0, 5], SCALE, HEADS, KV_HEADS
+    )
+    assert torch.equal(actual[:1], expected_decode)
+    assert torch.equal(actual[1:], expected_chunk)
 
 
 def _count_cpu_calls(monkeypatch) -> dict[str, int]:

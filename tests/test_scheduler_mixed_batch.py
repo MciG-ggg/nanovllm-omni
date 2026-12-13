@@ -226,3 +226,111 @@ def test_legacy_mode_keeps_prefill_and_decode_in_separate_steps():
 
     assert len(seqs) == 1
     assert seqs[0].is_prefill is True
+
+
+def test_unallocatable_head_is_skipped_for_a_fitting_request():
+    scheduler = Scheduler(_config(num_kvcache_blocks=3))
+    head = _sequence(20, token=1, max_tokens=4)
+    fitting = _sequence(4, token=2, max_tokens=4)
+    scheduler.add(head)
+    scheduler.add(fitting)
+
+    seqs = scheduler.schedule()
+
+    assert seqs == [fitting]
+    assert list(scheduler.waiting)[0] is head
+
+
+def test_budget_exhaustion_stops_instead_of_skipping():
+    scheduler = Scheduler(_config(max_num_batched_tokens=4))
+    head = _sequence(8, token=1, max_tokens=4)
+    later = _sequence(4, token=2, max_tokens=4)
+    scheduler.add(head)
+    scheduler.add(later)
+
+    seqs = scheduler.schedule()
+
+    assert seqs == [head]
+    assert head.num_scheduled_tokens == 4
+    assert list(scheduler.waiting) == [head, later]
+
+
+def test_max_num_seqs_stops_instead_of_skipping():
+    scheduler = Scheduler(_config(max_num_seqs=1))
+    first = _sequence(4, token=1, max_tokens=4)
+    second = _sequence(4, token=2, max_tokens=4)
+    scheduler.add(first)
+    scheduler.add(second)
+
+    seqs = scheduler.schedule()
+
+    assert seqs == [first]
+    assert list(scheduler.waiting) == [second]
+
+
+def test_skipped_request_is_admitted_after_blocks_are_released():
+    scheduler = Scheduler(_config(num_kvcache_blocks=5, max_num_batched_tokens=64, max_num_seqs=4))
+    blocker = _sequence(8, token=1, max_tokens=16)
+    scheduler.add(blocker)
+    _step(scheduler)
+    assert blocker in scheduler.running
+
+    head = _sequence(20, token=2, max_tokens=4)
+    second = _sequence(4, token=3, max_tokens=2)
+    scheduler.add(head)
+    scheduler.add(second)
+
+    seqs = scheduler.schedule()
+    assert seqs[-1] is second
+    assert head not in seqs
+    assert list(scheduler.waiting)[0] is head
+    scheduler.postprocess(seqs, [0] * len(seqs))
+
+    blocker.max_tokens = blocker.num_completion_tokens + 1
+    second.max_tokens = second.num_completion_tokens + 1
+    for _ in range(4):
+        batch = scheduler.schedule()
+        scheduler.postprocess(batch, [0] * len(batch))
+        if head in batch:
+            break
+
+    assert head.block_table
+    assert head.num_cached_tokens == 20
+    assert head.status is SequenceStatus.RUNNING
+
+
+def test_partial_chunk_keeps_cached_contiguous_across_steps():
+    scheduler = Scheduler(_config(max_num_batched_tokens=4))
+    seq = _sequence(10, token=1, max_tokens=4)
+    scheduler.add(seq)
+
+    widths = []
+    for expected_cached in (4, 8):
+        batch = scheduler.schedule()
+        widths.append(seq.num_scheduled_tokens)
+        scheduler.postprocess(batch, [0])
+        assert seq.num_cached_tokens == expected_cached
+        assert seq in scheduler.waiting
+        assert seq not in scheduler.running
+
+    batch = scheduler.schedule()
+    widths.append(seq.num_scheduled_tokens)
+    scheduler.postprocess(batch, [0])
+
+    assert widths == [4, 4, 2]
+    assert seq.num_cached_tokens == 10
+    assert seq in scheduler.running
+
+
+def test_skip_does_not_reorder_waiting_admissions():
+    scheduler = Scheduler(_config(num_kvcache_blocks=4, max_num_batched_tokens=64))
+    first = _sequence(4, token=1, max_tokens=4)
+    blocked = _sequence(20, token=2, max_tokens=4)
+    third = _sequence(4, token=3, max_tokens=4)
+    for seq in (first, blocked, third):
+        scheduler.add(seq)
+
+    seqs = scheduler.schedule()
+
+    assert seqs == [first, third]
+    assert list(scheduler.waiting) == [blocked]

@@ -124,7 +124,8 @@ def _run_once(
     started = time.perf_counter()
 
     with _phase("encode", phases):
-        input_ids, pixel_values = stage.vlm.encode(prompt, [image])
+        images = [image] if image is not None else []
+        input_ids, pixel_values = stage.vlm.encode(prompt, images)
 
     with _phase("vision_connector", phases):
         merged = stage._build_merged_embeddings(input_ids, pixel_values)
@@ -390,6 +391,7 @@ def main() -> int:
     )
     parser.add_argument("--prompt", default="Describe this image in one sentence.")
     parser.add_argument("--image", default=None)
+    parser.add_argument("--no-image", action="store_true", help="text-only request")
     parser.add_argument("--max-new-tokens", type=int, default=32)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--warmup", type=int, default=1)
@@ -402,21 +404,25 @@ def main() -> int:
 
     device = _resolve_device(args.device)
     backend = args.backend or ("ascend" if device == "npu" else "torch")
-    image_path = (
-        Path(args.image)
-        if args.image
-        else _make_synthetic_image(Path("/tmp/smolvlm_profile_synthetic.png"))
-    )
-    from PIL import Image
+    if args.no_image:
+        image_path = None
+        image = None
+    else:
+        image_path = (
+            Path(args.image)
+            if args.image
+            else _make_synthetic_image(Path("/tmp/smolvlm_profile_synthetic.png"))
+        )
+        from PIL import Image
 
-    image = Image.open(image_path).convert("RGB")
+        image = Image.open(image_path).convert("RGB")
 
     print("== environment ==")
     for line in _environment_lines(device):
         print(f"  {line}")
     print(f"  backend {backend}")
     print(f"  model {args.model}")
-    print(f"  image {image_path}")
+    print(f"  image {image_path if image_path is not None else '(none, text-only)'}")
 
     print("== load stage ==", flush=True)
     stage = _build_stage(args.model, device, backend, args.eager)

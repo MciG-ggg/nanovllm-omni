@@ -92,6 +92,7 @@ def test_cli_exposes_the_required_flags():
         "--device",
         "--prompt",
         "--image",
+        "--no-image",
         "--max-new-tokens",
         "--runs",
         "--warmup",

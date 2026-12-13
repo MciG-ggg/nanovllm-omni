@@ -1,8 +1,11 @@
 """Ascend attention: contiguous per-sequence KV plus ``torch_npu`` fused attention.
 
 Milestone 2 (2026-12-12): multi-sequence prefill and decode on a contiguous
-per-sequence cache. CPU runs use SDPA; ``npu_fusion_attention`` needs a real
-card and is still unverified. Prefix cache and chunked prefill stay
+per-sequence cache. CPU runs use SDPA. On 910B (2026-12-13) the fused kernel
+ignored ``sparse_mode=3`` and returned full attention; the verified recipe is
+``sparse_mode=0`` plus an explicit bool mask. Single-sequence causal is
+verified; the multi-sequence SS mask is exercised by
+``tests/test_ascend_npu_numerics.py``. Prefix cache and chunked prefill stay
 unsupported and raise explicitly.
 """
 
@@ -131,6 +134,34 @@ def _use_npu(q: torch.Tensor) -> bool:
     return True
 
 
+def _npu_seq_lengths(lengths: list[int]) -> list[int]:
+    """Per-sequence lengths in the form ``npu_fusion_attention`` wants.
+
+    A single sequence takes ``[L]``. More than one sequence needs the
+    EOD marker: ``[l0, l1, 0]``. Without that trailing zero the operator
+    rejects the call (measured on 910B, 2026-12-13).
+    """
+    if len(lengths) == 1:
+        return list(lengths)
+    return [*lengths, 0]
+
+
+def _causal_mask(max_q: int, max_kv: int, *, device: torch.device) -> torch.Tensor:
+    """Bool mask for ``npu_fusion_attention``; True means masked.
+
+    Bottom-right aligned: query row ``i`` may see keys ``j <= i + (max_kv - max_q)``.
+    With ``max_q == max_kv`` this is the strict upper triangle.
+    """
+    rows = torch.arange(max_q, device=device).unsqueeze(1)
+    cols = torch.arange(max_kv, device=device).unsqueeze(0)
+    return cols > rows + (max_kv - max_q)
+
+
+def _decode_mask(max_kv: int, *, device: torch.device) -> torch.Tensor:
+    """All-False ``[1, max_kv]`` mask: a decode query sees its whole prefix."""
+    return torch.zeros((1, max_kv), dtype=torch.bool, device=device)
+
+
 def _npu_fusion_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -143,11 +174,18 @@ def _npu_fusion_attention(
 ) -> torch.Tensor:
     """TND varlen fused attention; q, k, v are packed ``[T, H, D]``.
 
-    ``sparse_mode=3`` assumes every segment has ``q_len == kv_len`` (a full
-    prefill). Chunked prefill has unequal lengths and needs a different mask
-    and parameter set; do not reuse this call unchanged.
+    ``sparse_mode=3`` did not apply a causal mask on 910B (five modes all
+    matched full attention), so the mask is explicit and ``sparse_mode=0``.
+    Multi-sequence calls append the EOD zero to both length lists.
     """
     import torch_npu
+
+    q_seq = _npu_seq_lengths(q_lens)
+    kv_seq = _npu_seq_lengths(kv_lens)
+    if causal:
+        mask = _causal_mask(max(q_lens), max(kv_lens), device=q.device)
+    else:
+        mask = _decode_mask(max(kv_lens), device=q.device)
 
     output = torch_npu.npu_fusion_attention(
         q,
@@ -157,9 +195,11 @@ def _npu_fusion_attention(
         "TND",
         scale=scale,
         keep_prob=1.0,
-        actual_seq_qlen=q_lens,
-        actual_seq_kvlen=kv_lens,
-        sparse_mode=3 if causal else 0,
+        actual_seq_qlen=q_seq,
+        actual_seq_kvlen=kv_seq,
+        sparse_mode=0,
+        atten_mask=mask,
+        gen_mask_parallel=False,
     )
     return output[0]
 

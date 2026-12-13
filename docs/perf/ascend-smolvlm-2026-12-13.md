@@ -187,9 +187,12 @@ PASS（graph 与 eager 的 WAV SHA256 相同）。
 
 **影响面（重要）**：这个 bug **不是昇腾独有**——`SmolVLMStage.__call__` 四个设备
 （CUDA / Ascend / CPU / MLX）共用同一条路径，**CUDA 轨同样存在**，只是 fp16/fp32 下没出现严格
-tie。所以 WSL 侧的 parity 也受这次修复影响、需要重测；WSL 后来已恢复（第 10 节的 CUDA profiling
-就是在 WSL 上跑的），但**恢复后没有重跑 parity**，
-因此「WSL 的 P1 之前为什么能过」**仍是未验证**，不写成结论。
+tie。所以 WSL 侧的 parity 也受这次修复影响、需要重测——**这一步已经补上**：WSL 恢复后在
+`fa3c94d` / `d3af617` 上单跑 `tests/test_parity_smolvlm.py`（`SMOLVLM_DEVICE=cuda
+SMOLVLM_STAGE_DTYPE=float16 SMOLVLM_REF_DTYPE=float32`）是 **2 passed**（`wsl-cuda-parity.log:23`），
+greedy 单测 **3 passed, 1 skipped**（`wsl-cuda-greedy-sampling.log:24`，skip 是没装 `mlx`，`:23`）。
+但「fp16 下为什么没出现 tie」**仍未解释**——重跑只说明没翻，没有直接观测 tie，所以不写成
+「fp16 没有 tie」。
 
 **结论口径**：`fp32/fp32` 与 `bf16/fp32` 的 parity 在修复后**达成**（卡上实测）。greedy 修复的
 代码提交是 `159b5cf`；本文「修复后」的数据来自卡上打同一份 patch 的运行，与已落库代码一致。
@@ -453,6 +456,53 @@ graph 档 `680.783 → 681.051`（+0.04%）、eager 档 `1511.427 → 1507.553`�
 4.24–4.25，说明这几次运行可比。**2.22×（与本节 2.213×）都是 3050 自己的 graph/eager 差**，
 不是昇腾加图能拿回的收益。
 
+### 10.4 WSL 全量回归：16 条失败的性质（截至 `fa3c94d`）
+
+WSL `sync-cuda` 分支、父 `fa3c94d` / 子 `d3af617`、`.venv` 是 py3.13 + torch 2.11.0+cu130，
+**没装** `mlx` / `diffusers` / `lerobot`。
+
+汇总行 `16 failed, 432 passed, 37 skipped`（`wsl-cuda-full.log:761`），FAILED 清单在 `:745-760`。
+
+**先给结论**：这 16 条**不能读成 16 处实现缺陷**。其中 **6 条是测试基建**（3 类问题，正在修）、
+**8 条是环境缺依赖或版本不匹配**、**2 条是 talker 帧值不一致（性质未定）**。
+CUDA 的数值证据**不来自全量**，而来自单独跑的 parity：**2 passed**（`wsl-cuda-parity.log:23`）与
+**3 passed, 1 skipped**（`wsl-cuda-greedy-sampling.log:24`；skip 是 `could not import 'mlx.core'`，`:23`）。
+
+**A 类：测试基建（6 条）**
+
+| 行 | 测试 | 症状与定位 | 单独跑 |
+|---|---|---|---|
+| `:752`、`:753` | `test_parity_smolvlm.py` 两条 | `assert scheduled_seqs`（`:350`、`:446`）→ `stage.py:362` 调 `scheduler.schedule()`，`third_party/nano-vllm/nanovllm/engine/scheduler.py:88`。**全量跑才挂、单跑就过** → fork 的 engine/stage 在同一进程里只能建一次，前序测试污染了全局状态 | **2 passed**（`wsl-cuda-parity.log:23`） |
+| `:758` | `test_smolvlm_residual.py::test_first_layer_matches_post_norm_reference` | `assert torch.allclose(out + residual, ref, atol=1e-6)` 失败（`:632`），`out` 与 `ref` 的前 4 行都是 `nan`、最后一行正常（`:634`）；测试里 `hidden = torch.randn(...)` 没设 seed | Mac 上过 → **flaky** |
+| `:745`、`:746`、`:747` | `test_npu_device_and_dist.py` 三条 | `monkeypatch.setattr(torch._dynamo.config, "disable", False)` → `AttributeError: ... has no attribute 'disable'`（`:21`、`:32`、`:45`）：torch 2.11 已经没有这个属性 | 测试写法过期 |
+
+A 类的共同性质：**都不是数值路径的问题**。A-1 是一条**真实限制**（同一进程只能建一个 stage），
+A-2 是**未初始化/未设种子的 flaky**，A-3 是**测试用的 API 名在 torch 2.11 上消失**——
+其中 A-3 还牵出一个待查项：**生产代码里禁用 dynamo 的那行是否也已静默失效**，见 §11。
+
+**B 类：环境缺依赖 / 版本不匹配，加 2 条性质未定的 talker 帧值（10 条）**
+
+| 行 | 测试 | 症状 |
+|---|---|---|
+| `:748`、`:749`、`:750` | `test_optim_bench.py` ×3 | `load_minimind_omni_bundle(...)`（`:56`）→ `ValueError: The model class you are passing has a config_class attribute that is not consistent ...`（`:92`、`:139`、`:186`） |
+| `:751` | `test_parity_minimind.py` | 子进程 `OSError: Error no file named model.safetensors, or pytorch_model.bin, found in directory /home/mcig/minimind-3o.`（`:251`）→ 权重不在 |
+| `:754`、`:755` | `test_smoke_gpu_e2e.py`（sd-turbo） | `ModuleNotFoundError: No module named 'diffusers'`（`:459`、`:477`） |
+| `:756` | `test_smoke_gpu_e2e.py`（smolvla） | `ModuleNotFoundError: No module named 'lerobot'`（`:574`，`smolvla/vlm_stage.py:51`） |
+| `:757` | `test_smolvla_compile_parity.py` | 子进程同样死在 `lerobot`（`:606`） |
+| `:759`、`:760` | `test_talker_backend_parity.py` ×2 | **帧值不一致**：`At index 3 diff: [... 1013, 872] != [... 558, 872]`（`:668`）；另一条 `At index 0 diff: [... 1106, ...] != [... 1013, ...]`（`:702`） |
+
+**两处归类我按日志改了**（原判断与日志不符）：
+
+1. `test_optim_bench` ×3 **不是 `huggingface_hub`**，是 `transformers` 与本地 `MiniMindOConfig` 的
+   `config_class` 不一致（`:92`）。
+2. `test_talker_backend_parity` ×2 **不是 `config_class`，也不是环境缺依赖**——是 talker 轨的
+   **帧值真的差了一个 token**（`:668`、`:702`）。它属 miniMind talker 轨、**不影响 SmolVLM 的 CUDA
+   数值结论**，但**不应算作「环境缺失」**；是否为既有问题**未验证**（没有早先的基线日志可比）。
+
+**一句话口径**：**全量失败数 16 不代表 16 处实现缺陷；其中 6 条是测试基建（3 类，在修）、8 条是
+环境缺依赖或版本不匹配、2 条是 talker 帧值不一致且性质未定，SmolVLM 的 CUDA 数值路径未发现回归。** 三条测试基建问题修完后这个数会变，
+下一笔按修复后的实测更新。
+
 ## 11. 未验证 / 待办
 
 - **昇腾实例已由用户关闭**（2026-12-13，不是故障）：C1 修复版的验证**暂停，恢复开机后继续**；
@@ -480,9 +530,13 @@ graph 档 `680.783 → 681.051`（+0.04%）、eager 档 `1511.427 → 1507.553`�
 - **`npu_fusion_attention`（v1）能否进 ACL Graph 未验证**：v1 报
   `AclmdlRICaptureEnd error 107025`（流未 join origin stream）；**只有 IFA v2 被验证过**。
 - **flash 路径 `q_len < kv_len` 因果对齐未验证**（WSL / NPU 均无 flash_attn）。
-- **WSL 侧 parity 未重跑**：WSL 已恢复（§10.1 的 CUDA profiling 就是在 WSL 上跑的），但恢复后
-  **没有重跑 parity**。greedy 修复对 CUDA 轨同样生效，所以「WSL 的 P1 之前为什么能过」**仍是未验证**，
-  不是「fp16 没有 tie」这种推断。
+- **WSL（fp16）为什么没踩到 greedy tie：未知**。重跑 parity 是 **2 passed**
+  （`wsl-cuda-parity.log:23`），但这只说明没翻，**没有直接观测 tie**，不能写成「fp16 没有 tie」。
+- **全量里那 2 条 talker 帧值不一致的情况未定**（`wsl-cuda-full.log:668`、`:702`）：属 miniMind
+  talker 轨、不影响 SmolVLM 的 CUDA 结论，但是否为既有问题**没有基线日志可比**（未验证）。
+- **torch 2.11 上「禁用 dynamo」是否仍生效：未验证**。测试挂在
+  `torch._dynamo.config.disable` 已不存在（`wsl-cuda-full.log:21`）；若生产代码也用这个属性，
+  那 NPU/CUDA 侧的禁 dynamo **可能已经静默失效**——这条由 Code 在查，本文不做推断。
 - **parity 覆盖面窄**：只覆盖 text-only prefill（P2）与图像 case 的 greedy（P1）；
   **多图 / 长序列 / chunked prefill 未验证**。
 - **本文没有覆盖的**：ACL Graph 的捕获、`update` 成本与图收益（C1/C2，见上）；
@@ -529,6 +583,9 @@ graph 档 `680.783 → 681.051`（+0.04%）、eager 档 `1511.427 → 1507.553`�
 | `wsl-cuda-profile-graph.log` | 3050 + CUDA Graph profiling（父 `fa3c94d` / 子 `d3af617`） | `:1` 头部；`:25-35` summary |
 | `wsl-cuda-profile-eager.log` | 3050 `--eager` profiling（同 commit） | `:1` 头部；`:25-35` summary |
 | `wsl-cuda-diag-cpu-vs-device.log` | 3050 decode 诊断（同 commit） | `:1` 头部；`:16` mode B；`:24-25` mode A；`:31-37` device/launch；`:55-56` verdict |
+| `wsl-cuda-parity.log` | 3050 SmolVLM parity 单跑（`fa3c94d` / `d3af617`） | `:1` 头部；`:23` `2 passed` |
+| `wsl-cuda-greedy-sampling.log` | 3050 greedy 采样单测 | `:23` skip（无 mlx）；`:24` `3 passed, 1 skipped` |
+| `wsl-cuda-full.log` | 3050 全量回归 | `:745-760` FAILED 清单；`:761` `16 failed / 432 passed / 37 skipped` |
 | `ascend-c1-single-layer.log` | C1 单层图捕获（**仍在卡上、未取回 Mac**） | 未核对 |
 
 **逐个数字 → 出处**
@@ -575,6 +632,11 @@ graph 档 `680.783 → 681.051`（+0.04%）、eager 档 `1511.427 → 1507.553`�
 | 3.95× = 21.964/5.561；1.82× = 1848/1018；21.58 µs = 21.964/1018；3.01 µs = 5.561/1848 | 上述各行 | **算式** |
 | 2.213× = 1507.553/681.051（同 commit）；4.24× = 93.126/21.968（诊断跨卡） | 上表两行；§3 的 2.22× 属早前批，不混算 | **算式** |
 | 昇腾理论下界 5.56 ms/步 | 由 5.561 推 | **推算（未验证）** |
+| WSL CUDA parity `2 passed` | `wsl-cuda-parity.log:23` | 实测（`fa3c94d`） |
+| WSL greedy 单测 `3 passed, 1 skipped`（skip 无 mlx） | `wsl-cuda-greedy-sampling.log:24`、`:23` | 实测 |
+| WSL 全量 `16 failed / 432 passed / 37 skipped` | `wsl-cuda-full.log:761`；清单 `:745-760` | 实测（`fa3c94d`） |
+| A 类 6 条：`assert scheduled_seqs` ×2、residual NaN ×1、dynamo `disable` 属性 ×3 | `:350`、`:446`、`:632`、`:21`/`:32`/`:45` | 实测（测试基建） |
+| B 类 10 条：config_class ×3、缺权重 ×1、缺 diffusers/lerobot ×4、talker 帧值 ×2 | `:92`、`:251`、`:459`/`:574`/`:606`、`:668`/`:702` | 实测（环境或既有问题） |
 | −6.3%（99.406→93.126）、−3.84%（2895.324→2784.041）、B0 拿回 222.266 ms | 各自相减 | 算式 |
 | 多序列 + decode 三条失败（commit 未标注） | `ascend-numerics.log:22-25` | 实测（无头部，commit 未知） |
 | 3050 parity `2 passed` | `wsl-smolvlm-parity.log:25` | 实测 |

@@ -1,7 +1,7 @@
 # continuous batching：与 vLLM / vllm-omni 的差异
 
 **状态：** 实施文档。Owner: serving。受众：想知道「我们的调度和执行离上游差在哪、
-差的那部分代价是什么」的人。本地侧全部按 `cacbd82` 的代码写。
+差的那部分代价是什么」的人。本地侧全部按 `bbdaa7c` 的代码写。
 
 上游断言有出处标记：**（已核）**＝对着 pin 住的源码快照逐行核过原文；
 **（未定位）**＝知道方向但没找到确切赋值处，不写成结论。
@@ -13,7 +13,7 @@
 | 上游 pin | vLLM **v0.35.0**、vllm-omni **v0.34.0** |
 | 上游快照 | `~/Documents/obsidian/00-Research/_upstream-vllm/`（本地只读，不入本仓库；文件名把路径压平了，`config_compilation.py` = `vllm/config/compilation.py`，`v1_core_sched_scheduler.py` = `vllm/v1/core/sched/scheduler.py`，以此类推） |
 | 快照缺口 | `v1_worker_gpu_model_runner.py` 是 14 字节的 `404: Not Found` 占位：v0.35.0 该路径已不存在（MRv2 改到 `vllm/v1/worker/gpu/` 目录）。其余文件都取自同一 tag，没有拿别的版本顶 |
-| 本地代码 | 父仓库 `cacbd82`；子模块 `third_party/nano-vllm` `7444208` |
+| 本地代码 | 父仓库 `bbdaa7c`；子模块 `third_party/nano-vllm` `0fec320` |
 | 实测记录 | [`docs/perf/cuda-mixed-batch-2026-12-12.md`](../perf/cuda-mixed-batch-2026-12-12.md) |
 
 本文所有 `文件:行号` 都指上面这两个 commit，**不指工作区**。
@@ -23,13 +23,16 @@
 **调度语义已经同构；差的是执行层的图。** 我们落在上游的 `FULL_DECODE_ONLY` 档
 （混合 prefill-decode 批不进图），vLLM v1 默认是 `FULL_AND_PIECEWISE`。
 
-按实际影响排序，三条真差距是：**① 图模式（piecewise）**——混批步整步 eager；
-**② Automatic Prefix Caching 默认关**——我们跨 session 0 命中，上游默认开；
-**③ 队首阻塞**——我们碰到装不下的请求就 `break`，上游是 `continue` 跳过继续试。
+现存差距收敛成**两条**：**① 图模式（piecewise）**——混批步整步 eager；
+**② Automatic Prefix Caching 默认关**——我们跨 session 0 命中，上游默认开。
+
+原先的第三条「队首阻塞」（我们 `break`、上游 `continue`）**已经在 `bbdaa7c` 修掉**，
+不再是现存差异；保留在 §5.2 作为历史记录。修复只覆盖 CUDA 轨的混编调度，
+MLX 轨走的 legacy 两段式调度仍是 `break`（§5.2 末尾）。
 
 ## 3. 已对齐的部分
 
-| 项 | 本地（`cacbd82`） | 上游 |
+| 项 | 本地（`bbdaa7c`） | 上游 |
 |---|---|---|
 | 没有时间窗口，请求到就进下一步 | `nanovllm_omni/serving/batch_gate.py:27` `DEFAULT_BATCH_WINDOW_MS = 0.0`；`:86 submit()` 直接 `engine.submit()` 后阻塞等自己的 Future | `request_batch_max_wait_ms: float = 0.0`（`omni_config.py:999`，已核） |
 | 每步 running 先推进，剩余预算再 admit waiting | `scheduler.py:29 schedule()`：44–58 行推 running，62–85 行按剩余预算放 waiting | 同一形状（上游 `schedule()` 的 running→waiting 两段，行号见 Research 核验） |
@@ -139,7 +142,7 @@ class CUDAGraphMode(enum.Enum):
   `nanovllm_omni/models/minimind_omni/stage_runner.py:185` 每个 session 新建 `Scheduler`
   → **跨 session 0 命中**。同 session 内部可以命中（`postprocess` 里 `hash_blocks`）。
 
-### 5.2 队首阻塞：我们 `break`，上游 `continue`
+### 5.2 队首阻塞：曾经是缺陷，`bbdaa7c` 已修复
 
 上游默认 policy 是 `"fcfs"`（`vllm/config/scheduler.py:20`
 `SchedulerPolicy = Literal["fcfs", "priority"]`、`:200` `policy: SchedulerPolicy = "fcfs"`），
@@ -151,9 +154,9 @@ class CUDAGraphMode(enum.Enum):
                 # allow the lower-priority requests to be scheduled.
 ```
 
-对应的代码就是 `:914-915` 的 `req_index += 1` + `continue`：这一条装不下就跳过去试下一条。
+对应代码是 `:914-915` 的 `req_index += 1` + `continue`：这一条装不下就跳过去试下一条。
 
-我们：`scheduler.py:66-69`——
+**修复前（`338d8ec`）**：`scheduler.py:66-69` 是
 
 ```python
             if not seq.block_table:
@@ -162,12 +165,31 @@ class CUDAGraphMode(enum.Enum):
                     break
 ```
 
-**头一条装不下就整轮不再 admit**。后果：长 prompt 卡在队首时，后面的短请求一起等，
-即使预算还够、KV 块还够。这是显式队首阻塞，不是「没有 priority 调度」的问题。
+**头一条装不下就整轮不再 admit**：长 prompt 卡在队首时，后面的短请求一起等，即使预算和
+KV 块都还够。注意触发条件是「当前空闲块不够」（`block_manager.py:71-72`
+`if len(self.free_block_ids) < num_new_blocks: return -1`），**不是「prompt 超过整个池」**——
+所以这是内存压力下的日常情况，不是病态边界。
 
-（`priority` 策略本身我们也没有：上游 `:247` 读 policy、`:938-941` 在 priority 模式下
-按 `key=lambda r: (r.priority, r.arrival_time)` 挑被抢占者；我们的 `preempt` 直接踢
-`running` 尾部，见 5.5。）
+**修复后（`bbdaa7c`，子模块 `0fec320`）**：waiting 循环改成按序逐条尝试
+（`scheduler.py:67-73`）：
+
+```python
+        for seq in list(self.waiting):
+            if len(scheduled_seqs) >= self.max_num_seqs or budget <= 0:
+                break
+            if not seq.block_table:
+                num_cached_blocks = self.block_manager.can_allocate(seq)
+                if num_cached_blocks == -1:
+                    continue
+```
+
+停止条件保持三条：预算耗尽、`max_num_seqs` 满、队列走完（`scheduler.py:68-69`）；
+装不下的跳过（`:72-73`）；块够的那条照常切块并扣预算（`:79-81`）。语义与上游 `continue` 一致。
+
+**仍未覆盖的一处**：`_schedule_legacy()`（`scheduler.py:91`，`mixed_batch=False`，
+MLX 轨用）里仍然是 `if num_cached_blocks == -1: break`（`:103-104`）。所以这次修复只到
+CUDA 轨的混编调度；MLX 轨的队首阻塞还在。修它的离散收益目前**未实测**
+（E1 实验进行中，且只测 CUDA 轨）。
 
 ### 5.3 捕获桶形状：老路径与 MRv2 两条不同的路径
 
@@ -200,6 +222,13 @@ docstring 原文（`:904-908`）：
 **对我们的意义**：4GB 卡上讨论「桶要不要补密」时，上游给的默认上界是 **512**
 （数据中心 Blackwell 才 1024），不是无限捕——这直接关系到我们 `{1,2,4,8}` 要不要补 bs=3
 这个待办：补密本身有上游的默认上界做参照，不是「能捕多大就捕多大」。
+
+⚠️ **别把 512 当 MRv2 的桶密度上界**：这个 ceiling 属于**legacy 字段**
+`max_cudagraph_capture_size`——原文 `Uniform decode sizes are appended only within this
+default ceiling` 说的就是它；MRv2 的网格由 `max_prefill_cudagraph_capture_tokens` 与
+`max_decode_cudagraph_capture_requests` 决定（`:910-913`），**两套语义不能互相换算**。
+我们要参照「桶该补多密」时，能类比的是「上游也有上界、不是无限捕」这个**原则**，
+不是那个具体数字。
 
 - 上游（已核）：`compilation.py:121-123` 原文（函数 `decode_cudagraph_capture_grid` 在 `:120`）
   > The request-count grid up to `max_requests`: every count up to 6, then a
@@ -270,17 +299,21 @@ docstring 原文（`:904-908`）：
   （`:473-474` 抛 `ValueError`）。
 - 我们：**同进程 stage 轮转**，没有子进程/ZMQ 这层。
 
-## 6. 本地侧现状（`cacbd82`，逐条带行号）
+## 6. 本地侧现状（`bbdaa7c`，逐条带行号）
 
 **调度**
 
 - `scheduler.py:29 schedule()` 两段式：running 每条推进 1 token 并扣 1 预算
-  （44–58 行）→ 剩余预算按 `min(num_tokens, budget)` admit waiting（62–85 行）。
-  一条 prompt 装不下一个 chunk 时序列**留在 waiting**（78–81 行的条件不成立就不进 `running`）。
-  队首装不下时 `break`（66–69 行，见 5.2）。
-- `scheduler.py:137 preempt()`：踢回 waiting 并清块，之后重算。
-- `scheduler.py:143 postprocess()`：累加 `num_cached_tokens`；**非最后一个 chunk 的采样
-  结果直接丢弃**（148–151 行），只有 `cached == num_tokens` 那一步才 `append_token`。
+  （44–58 行）→ 剩余预算按 `min(num_tokens, budget)` admit waiting（62–89 行）。
+  waiting 段从 `bbdaa7c` 起是**按序逐条尝试**：`for seq in list(self.waiting)`（67 行），
+  预算耗尽 / 满员 / 队列走完才 `break`（68–69 行），**装不下的 `continue` 跳过**（71–73 行），
+  块够的那条 `num_scheduled_tokens = min(num_tokens, budget)` 并扣预算（79–81 行）。
+  一条 prompt 装不下一个 chunk 时序列**留在 waiting**（82 行的条件不成立就不进 `running`）。
+  与上游 `continue` 语义一致（5.2）；MLX 轨走的 `_schedule_legacy()`（91 行）仍是 `break`
+  （103–104 行）。
+- `scheduler.py:141 preempt()`：踢回 waiting 并清块，之后重算。
+- `scheduler.py:147 postprocess()`：累加 `num_cached_tokens`；**非最后一个 chunk 的采样
+  结果直接丢弃**（154–155 行），只有 `cached == num_tokens` 那一步才 `append_token`。
 
 **执行**
 
@@ -329,8 +362,9 @@ docstring 原文（`:904-908`）：
 - 混批 / 切块的输出 token 数值 parity 未做（C 是退化重复句，未与串行逐 token 比对）。
 - 多请求同时被 preempt 的组合未覆盖。
 - 600-token 未切块 vs 切块的 TTFT 对照未测。
-- 长 prompt 卡队首时的实际受害面（5.2）没有量化：本轮 bench 的 A 是 27 token，
-  没有构造「长 prompt 堵住短请求」的负载。
+- 队首阻塞的离散收益没有实测：`bbdaa7c` 修了 `continue`，但「短请求在第几步被 admit」
+  这类整数指标还没采（E1 在进行中）；上一版也没量化「长 prompt 堵住短请求」的受害面。
+- 队首阻塞在 MLX 轨（`_schedule_legacy`）**仍然存在**，这次修复没覆盖（5.2）。
 
 ## 8. 差 piecewise 要付多少 / 后续可做
 
@@ -342,9 +376,10 @@ known（有实测）：
 
 后续可做（都**不给收益预测**）：
 
-1. **队首阻塞改 `continue`**：`scheduler.py:66-69` 的 `break` 换成跳过该条、继续试下一条。
-   小改动、有现成调度测试可覆盖（`tests/test_scheduler_mixed_batch.py`）。
-2. **APC 默认开**：需要块哈希 + 跨 session 的块池，比 1 大。
+1. ~~队首阻塞改 `continue`~~ **已完成**：`bbdaa7c`（子模块 `0fec320`）把 waiting 循环改成
+   按序逐条尝试、装不下的跳过，与上游 `continue` 同语义；配套 9 条测试。
+   还剩 MLX 轨的 `_schedule_legacy()` 没改（5.2）。
+2. **APC 默认开**：需要块哈希 + 跨 session 的块池，比上面的改动大。
 3. **piecewise graph**：要拿到「混批步也进图」的收益只能走这条，不是把桶补密。
 
 ## 9. 两条被推翻的旧说法（留档，避免再犯）
@@ -352,4 +387,4 @@ known（有实测）：
 | 旧说法 | 原文结论 |
 |---|---|
 | 「上游 preempt 有 RECOMPUTE / SWAP 两种模式，我们只有重算」 | **不成立**。v0.35.0 没有 `PreemptionMode`，也没有 swap 代码；`_preempt_request` 就是清块 + `num_computed_tokens = 0` 重算（5.5），与我们相同。这是旧版本记忆。 |
-| 「上游是 FCFS，我们没有 priority 所以不同」 | **不准确**。默认 policy 确实是 `fcfs`，但 `v1/core/sched/scheduler.py:911-915` 用 `continue` 跳过装不下的请求，**不严格 FCFS**。真差别是：我们 `break`（队首阻塞），上游继续试（5.2）。 |
+| 「上游是 FCFS，我们没有 priority 所以不同」 | **不准确**。默认 policy 确实是 `fcfs`，但 `v1/core/sched/scheduler.py:911-915` 用 `continue` 跳过装不下的请求，**不严格 FCFS**。当时的真差别是：我们 `break`（队首阻塞），上游继续试。**这条已在 `bbdaa7c` 修掉**（5.2）。 |

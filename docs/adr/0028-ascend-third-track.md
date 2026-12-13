@@ -51,8 +51,12 @@ ADR 0014 把轨道数定在两条：3050（CUDA）与 Mac（MLX）。两条都�
 5. **计算算子**：`torch_npu.npu_fusion_attention` 默认，varlen 用
    `actual_seq_lengths`；SDPA 作回退。精度 bf16。不做显存自动估算：
    `num_blocks` 由 backend 按 `max_model_len × max_num_seqs` 推导。
+   **2026-12-13 现状**：已落地——`nanovllm_omni/backend/torch_backend.py:62-63` 仅在
+   `device == "npu"` 时写入 `config.num_blocks`，CUDA 仍走 fork 的自动 sizing（有测试钉住
+   `num_blocks is None`）。仍不做显存自动估算。
 6. **里程碑**：(1) bs=1 prefill+decode 跑通，出 TTFT / 吞吐 / 显存；
-   (2) varlen + continuous batching。graph 不进计划。
+   (2) varlen + continuous batching。graph **当期**不进计划——但见「真卡进展（2026-12-13）」：
+   平台**有** ACL Graph API 且可行性已验证，未接入是我们没做，不是平台限制。
 7. **测试**：`pytest.importorskip` 守门 + 注册表 / 懒加载锁；不写假
    `torch_npu` stub——假契约比不测更糟。
 8. **profiling**：按 ADR 0001 加 NPU 变体（`torch.npu.Event` /
@@ -83,7 +87,11 @@ ADR 0014 把轨道数定在两条：3050（CUDA）与 Mac（MLX）。两条都�
   必须来自 910B 实测。
 - **只承诺 MiniMind thinker**；talker、code2wav、SmolVLM、SD-Turbo、SmolVLA
   不在范围。
-- **graph 不进计划**：NPU 侧对应 ACL graph，是否值得要实测后再开 ADR。
+- **graph 当期不做，但不是平台限制**：NPU 侧有 ACL Graph（`torch.npu.graph` / `NPUGraph` /
+  `make_graphed_callables` / `graph_pool_handle`，API 与 CUDA 对应物一致，另有
+  `graph_task_update_*`）。`capabilities.graph` 仍是 `False` 是因为**我们没实现**，
+  不能写成「CUDA Graph 是 CUDA 专有」。可行性与未验证项见
+  [`docs/perf/ascend-smolvlm-2026-12-13.md`](../perf/ascend-smolvlm-2026-12-13.md) 第 4 节。
 - **不跨机相减**（ADR 0014）：3050 与 910B 的数字只并列；精度也不同
   （fp16 vs bf16），结果文档要写明。
 
@@ -100,17 +108,43 @@ ADR 0028 的两段式里程碑，代码只落了第一段（bs=1）。
 - **`configure()` 是进程级全局**：所有 Ascend attention 层共享一份 `(max_num_seqs, max_model_len, block_size)`。同一进程第二次用不同值调 `configure()` 会抛 `RuntimeError`，测试须先 `reset_configuration()`。当前只有一个 thinker；阶段 3 之后若 talker 也走 Ascend，需要按 runner 或按 stage 隔离，不能再共用全局。
 - **`sparse_mode=3` 的前置条件**：TND fused attention 用 `sparse_mode=3` 只在每段 `q_len == kv_len`（完整 prefill）时成立。里程碑 3 若接 chunked prefill（`q_len != kv_len`），这条不再正确，必须换 mask/参数并重新验证。
 
+## 真卡进展（2026-12-13）
+
+第一次在 910B2 上跑通一个完整模型族，并把上一节的多条「未验证」变成结论。
+
+- **SmolVLM 在昇腾上跑通，且数值 parity 通过**：P2 fp32/fp32、P2 bf16/bf16、P1 greedy
+  （stage bf16 vs 参考 **fp32**，含图 case）各 1 passed；`tests/test_layernorm_inplace.py`
+  12 passed。判据口径：参考精度必须高于被测，stage=bf16/ref=bf16 失败是参考不足，不是实现问题。
+- **挖出三个真 bug**（详见 perf 文档第 5 节）：GQA 没扩头、SmolVLM 首层残差走成 `norm(2x)`、
+  fork `RMSNorm` 在 fp32 下就地毁输入。修复后 CUDA fp16 P2 4.079834 → 0.027022、
+  fp32 0.000015，逐字节图闸门仍绿。
+- **ACL Graph 可行性已验证、未实施**：API 齐全、IFA v2 的 decode 可用且原生支持 GQA、
+  v2 prefill 不可用（走 v1/eager）、`NPUGraph.update` 可连用 32 次、tensor `index_copy_` 是
+  graph-safe 的（host `copy_` 会被烘死）。工作量按 2.5–4.5 人日**推算**，收益**未实测**。
+- **范围声明不变**：本节「边界」里那条「只承诺 MiniMind thinker」（「边界」小节）**仍然有效**。
+  今天做到的是 **SmolVLM 跑通 + parity**；**talker / code2wav / smolvla / sd_turbo 仍未跑通**。
+  ADR 0006 的 smolvla 数字不需要因本次修复重测——smolvla 不走 fork 的 `RMSNorm`。
+- `capabilities.varlen` 仍为 `False`：多序列 parity 在真卡上仍未验（只验了单序列）。
+
 ## 未验证
 
 每条前面标类别：已部分落地 / 已确认未修 / 已确认（非阻塞当前路径）/ 未验证。
 
-- **已落地（CPU 验证）**：`npu_fusion_attention` 的 varlen 参数已按 `cu_seqlens_q/k` 差分填，多序列 prefill/decode 的 SDPA 对照见 `tests/test_ascend_multiseq.py`（8 passed）。**未验证**：910B 上同一组参数的实际行为、decode 单 query、GQA 头数是否原生支持（否则要 `repeat_interleave`）、`sparse_mode=3` 在 TND prefill 的因果语义是否与 fork 的 SDPA 一致。
+- **已落地（CPU 验证）**：`npu_fusion_attention` 的 varlen 参数已按 `cu_seqlens_q/k` 差分填，多序列 prefill/decode 的 SDPA 对照见 `tests/test_ascend_multiseq.py`（8 passed）。
+  **2026-12-13 真卡更新**：上面三个「未验证」现在有答案了，而且两条是错的——
+  ① `sparse_mode` **不能**表达 causal（0–4 五档输出全等于全注意力），必须传显式下三角
+  `atten_mask` + `sparse_mode=0`；② GQA **不能**靠算子自己扩头，v1 只吃 query head 数，
+  必须显式 `_repeat_kv`；③ decode 单 query 与 TND prefill 的数值已在 SmolVLM 上对齐
+  （P2 fp32/bf16、P1 greedy 各 1 passed）。详见
+  [`docs/perf/ascend-smolvlm-2026-12-13.md`](../perf/ascend-smolvlm-2026-12-13.md)。
 - **已确认未修**：fork 的 `allocate_paged_kv_cache` 仍会给 `AscendAttention` 赋 paged 张量；本类忽略并自建连续缓存，但显存被占了一份，上卡确认可接受或改为跳过。
 - **未验证**：CANN / `torch_npu` 的具体可用版本与镜像。
 - **未验证**：`torch.npu.Event` / `synchronize` / `max_memory_allocated` 是否与 CUDA API 一一对应。
 - **未验证**：连续 KV 相对 paged 在 NPU 上的实测差异：上游只给了「padded page 回退」的方向，没有我们的尺寸。
 - **已确认（非阻塞当前路径）**：`import triton` 不是当前 Ascend 路径的阻塞。2026-12-12 在 Mac 上用 `sys.modules['triton']=None` 模拟缺失实测，`nanovllm_omni.backend` / `engine.stage_runner` / `models.minimind_omni.stage` / `backend.ascend_attention` / `bench.env` 全部 import 成功；断点只在 `nanovllm.layers.attention` 与 `nanovllm.models.qwen3`，当前接线两条都不走。
-- **未验证**：NPU 环境里 triton-ascend 是否可用（探针第 C13 项），未在真卡上跑。
+- **已确认（2026-12-13）**：triton-ascend **当前没有可用搭配**——PyPI 只到 3.2.0 且无 cp312；
+  华为镜像的 cp312 `3.6.0(.post2)` 缺 `triton_key`，而 `torch_npu` 的 inductor 硬 import 它。
+  所以 NPU 默认禁 dynamo 是唯一可跑路径，不是权宜之计。
 - **未验证**：NPU 轨是否需要 token 级判据；MLX 的三档判据是否适用。
 
 ## 回归记录口径

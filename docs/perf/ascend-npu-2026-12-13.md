@@ -134,7 +134,7 @@ kv_lens = _diffs(cu_k)
 - decode（`q_len=1`）
 
 所以本文只能说「单序列 fp32 下与 SDPA 因果精确相等」，**不能说这条轨的数值已经对齐**。
-跨厂商也不做逐位 parity——ADR 0028:80 已定。
+跨厂商也不做逐位 parity——ADR 0028 的「边界」小节已定（不做 CUDA parity）。
 
 ## 7. `triton-ascend`：当前没有可验证的搭配（Code 核实）
 
@@ -183,7 +183,7 @@ minimind-3o 在 NPU 上**能加载、能完成 dist、能分配 KV、能进到 a
 
 | 来源 | 承诺范围 |
 |---|---|
-| ADR 0028 边界（`docs/adr/0028-ascend-third-track.md:84-85`） | **只承诺 MiniMind thinker**；talker、code2wav、SmolVLM、SD-Turbo、SmolVLA **不在范围** |
+| ADR 0028「边界」小节 | **只承诺 MiniMind thinker**；talker、code2wav、SmolVLM、SD-Turbo、SmolVLA **不在范围** |
 | 用户 2026-12-13 的要求 | 四个族（minimind_omni / smolvlm / smolvla / sd_turbo）**全跑通** |
 
 这是**范围扩张**：上表第 8 节四行里，**没有一行是已完成**，全部处于「可行路径已定、工作未做」。
@@ -220,4 +220,4 @@ ADR 0028 的边界文字在四族跑通之前仍然准确，改 ADR 要等真做
 | `triton-ascend` 无 cp312 / 缺 `triton_key` / 硬 import | Code 核实（PyPI + 华为镜像 + torch_npu 源码） | 实测（包内检查） |
 | 禁 dynamo 的实现位置 | `nanovllm_omni/backend/device.py:28` | 代码 |
 | 四族卡点与工作量 | 代码位置见第 8 节；工作量是推算 | 代码 + **推算** |
-| ADR 承诺范围 | `docs/adr/0028-ascend-third-track.md:84-85` | 文档 |
+| ADR 承诺范围 | `docs/adr/0028-ascend-third-track.md`「边界」小节 | 文档 |

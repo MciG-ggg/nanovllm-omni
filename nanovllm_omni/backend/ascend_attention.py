@@ -135,15 +135,19 @@ def _use_npu(q: torch.Tensor) -> bool:
 
 
 def _npu_seq_lengths(lengths: list[int]) -> list[int]:
-    """Per-sequence lengths in the form ``npu_fusion_attention`` wants.
+    """Cumulative end offsets in the form ``npu_fusion_attention`` wants.
 
-    A single sequence takes ``[L]``. More than one sequence needs the
-    EOD marker: ``[l0, l1, 0]``. Without that trailing zero the operator
-    rejects the call (measured on 910B, 2026-12-13).
+    TND varlen takes the prefix sum, not per-sequence lengths: ``[27, 23]``
+    becomes ``[27, 50]``. A single sequence is ``[L]`` under both readings,
+    which is why single-sequence calls worked. Trailing zeros mean unused
+    batch slots; they are not an EOD marker.
     """
-    if len(lengths) == 1:
-        return list(lengths)
-    return [*lengths, 0]
+    total = 0
+    out = []
+    for length in lengths:
+        total += length
+        out.append(total)
+    return out
 
 
 def _causal_mask(max_q: int, max_kv: int, *, device: torch.device) -> torch.Tensor:
@@ -171,7 +175,7 @@ def _npu_fusion_attention(
 
     ``sparse_mode=3`` did not apply a causal mask on 910B (five modes all
     matched full attention), so the mask is explicit and ``sparse_mode=0``.
-    Multi-sequence calls append the EOD zero to both length lists.
+    Both length lists are cumulative end offsets (see ``_npu_seq_lengths``).
     """
     import torch_npu
 

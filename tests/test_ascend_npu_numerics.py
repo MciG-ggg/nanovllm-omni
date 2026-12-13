@@ -2,7 +2,7 @@
 
 These tests skip when no Ascend card is present. They are a numerical
 sanity check against per-segment SDPA, not cross-vendor bit parity
-(ADR 0028:80). The fp32 bound is tight because the 910B fused kernel
+(ADR 0028「边界」). The fp32 bound is tight because the 910B fused kernel
 matched SDPA exactly in the 2026-12-13 probe; bf16 gets a relative
 bound because its 8-bit mantissa cannot match fp32.
 """
@@ -73,9 +73,9 @@ def _sdpa_prefill_offset(
     return torch.cat(outputs, dim=0)
 
 
-def test_seq_lengths_add_the_eod_zero_only_for_multiple_sequences() -> None:
+def test_seq_lengths_are_cumulative_end_offsets() -> None:
     assert _npu_seq_lengths([27]) == [27]
-    assert _npu_seq_lengths([27, 23]) == [27, 23, 0]
+    assert _npu_seq_lengths([27, 23]) == [27, 50]
 
 
 def test_causal_mask_is_the_strict_upper_triangle() -> None:

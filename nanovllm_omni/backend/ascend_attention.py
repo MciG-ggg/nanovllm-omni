@@ -7,6 +7,10 @@ ignored ``sparse_mode=3`` and returned full attention; the verified recipe is
 verified; the multi-sequence SS mask is exercised by
 ``tests/test_ascend_npu_numerics.py``. Prefix cache and chunked prefill stay
 unsupported and raise explicitly.
+
+Decode uses IFA v2 (``npu_fused_infer_attention_score_v2``), which takes the
+KV-head count directly and therefore needs no GQA expansion. Prefill keeps v1
+plus the explicit expansion.
 """
 
 from __future__ import annotations
@@ -212,6 +216,40 @@ def _npu_fusion_attention(
     return output[0]
 
 
+def _npu_ifa_v2_decode(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    lengths: list[int],
+    num_heads: int,
+    num_kv_heads: int,
+    scale: float,
+) -> torch.Tensor:
+    """Decode-only IFA v2; native GQA, cumulative ``actual_seq_kvlen``.
+
+    ``k`` / ``v`` are packed ``[T_kv, H_kv, D]`` segments. Unlike v1, v2
+    takes ``num_key_value_heads`` directly, so decode must not expand the
+    KV heads (prefill still runs v1 and still expands them).
+    """
+    import torch_npu
+
+    output = torch_npu.npu_fused_infer_attention_score_v2(
+        q,
+        k,
+        v,
+        actual_seq_qlen=_npu_seq_lengths([1] * len(lengths)),
+        actual_seq_kvlen=_npu_seq_lengths(lengths),
+        num_query_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        input_layout="TND",
+        softmax_scale=scale,
+        sparse_mode=0,
+        pre_tokens=65535,
+        next_tokens=65535,
+    )
+    return output[0]
+
+
 class AscendAttention(nn.Module):
     """Contiguous per-sequence KV for the Ascend track."""
 
@@ -346,17 +384,40 @@ class AscendAttention(nn.Module):
             self.k_cache, self.v_cache = entries[0]
 
         if _use_npu(q):
-            total = sum(lengths)
-            packed_k, packed_v = self._packed_for(q)
-            offset = 0
-            for (k_cache, v_cache), length in zip(entries, lengths, strict=True):
-                packed_k[offset : offset + length].copy_(k_cache[:length])
-                packed_v[offset : offset + length].copy_(v_cache[:length])
-                offset += length
+            # IFA v2's decode kernel rejects fp32 with 561103, so fp32 keeps
+            # the v1 path (which also takes native KV heads and expands them
+            # internally). bf16/fp16 use v2, the path the graph work needs.
+            use_v2 = q.dtype != torch.float32
+            if len(entries) == 1:
+                # Single sequence: read the live cache directly.
+                k_attn = entries[0][0][: lengths[0]]
+                v_attn = entries[0][1][: lengths[0]]
+            else:
+                # Separate per-sequence caches still need one packed tensor
+                # for a multi-sequence v2 call.
+                total = sum(lengths)
+                packed_k, packed_v = self._packed_for(q)
+                offset = 0
+                for (k_cache, v_cache), length in zip(entries, lengths, strict=True):
+                    packed_k[offset : offset + length].copy_(k_cache[:length])
+                    packed_v[offset : offset + length].copy_(v_cache[:length])
+                    offset += length
+                k_attn = packed_k[:total]
+                v_attn = packed_v[:total]
+            if use_v2:
+                return _npu_ifa_v2_decode(
+                    q,
+                    k_attn,
+                    v_attn,
+                    lengths,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.scale,
+                )
             return _npu_fusion_attention(
                 q,
-                packed_k[:total],
-                packed_v[:total],
+                k_attn,
+                v_attn,
                 self.num_heads,
                 self.scale,
                 [1] * len(lengths),

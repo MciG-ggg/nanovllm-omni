@@ -16,6 +16,7 @@ from torch.nn import functional
 from nanovllm_omni.backend.ascend_attention import (
     _causal_mask,
     _npu_fusion_attention,
+    _npu_ifa_v2_decode,
     _npu_seq_lengths,
     _repeat_kv,
     _sdpa_decode,
@@ -273,3 +274,31 @@ def test_decode_matches_sdpa() -> None:
     ref = _sdpa_decode(q.cpu(), entries, lengths, heads, scale)
 
     assert _maxdiff(out, ref) <= FP32_ABS_TOL
+
+
+@requires_npu
+def test_ifa_v2_decode_multi_sequence_matches_sdpa() -> None:
+    """v2 (bf16) decode takes cumulative ``actual_seq_kvlen`` and native GQA."""
+    torch.manual_seed(6)
+    lengths = [10, 20]
+    heads, kv_heads, dim = 4, 2, 16
+    scale = dim**-0.5
+    dtype = torch.bfloat16
+    q = torch.randn(len(lengths), heads, dim, device="npu", dtype=dtype)
+    k = torch.randn(sum(lengths), kv_heads, dim, device="npu", dtype=dtype)
+    v = torch.randn(sum(lengths), kv_heads, dim, device="npu", dtype=dtype)
+
+    out = _npu_ifa_v2_decode(q, k, v, lengths, heads, kv_heads, scale)
+    entries = []
+    offset = 0
+    for length in lengths:
+        entries.append(
+            (
+                k[offset : offset + length].float().cpu(),
+                v[offset : offset + length].float().cpu(),
+            )
+        )
+        offset += length
+    ref = _sdpa_decode(q.float().cpu(), entries, lengths, heads, scale)
+
+    assert _maxdiff(out, ref) <= BF16_REL_TOL * ref.abs().max().item()

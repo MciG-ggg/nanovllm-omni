@@ -150,10 +150,10 @@ def test_multi_sequence_causal_matches_sdpa() -> None:
 
 
 @requires_npu
-def test_smolvlm_attention_shape_matches_sdpa() -> None:
-    """Exact SmolVLM heads (9 q / 3 kv / 64 dim), fp32 and bf16."""
+def test_smolvlm_gqa_attention_shape_matches_sdpa() -> None:
+    """Exact SmolVLM heads (15 q / 5 kv / 64 dim), fp32 and bf16."""
     torch.manual_seed(5)
-    length, heads, kv_heads, dim = 32, 9, 3, 64
+    length, heads, kv_heads, dim = 32, 15, 5, 64
     scale = dim**-0.5
     for dtype, tol in (
         (torch.float32, FP32_ABS_TOL),
@@ -173,6 +173,68 @@ def test_smolvlm_attention_shape_matches_sdpa() -> None:
             assert diff <= BF16_REL_TOL * ref.abs().max().item()
         else:
             assert diff <= tol
+
+
+@requires_npu
+@pytest.mark.parametrize(
+    ("dtype", "tol"),
+    [(torch.float32, FP32_ABS_TOL), (torch.float16, 2e-3)],
+)
+def test_gqa_forward_matches_sdpa(dtype, tol) -> None:
+    """Real AscendAttention path: GQA prefill then decode, 15 q / 5 kv."""
+    from nanovllm.utils.context import reset_context, set_context
+
+    from nanovllm_omni.backend.ascend_attention import (
+        AscendAttention,
+        configure,
+        reset_configuration,
+    )
+
+    length, heads, kv_heads, dim = 8, 15, 5, 64
+    scale = dim**-0.5
+    reset_configuration()
+    configure(max_num_seqs=1, max_model_len=64, block_size=256)
+    try:
+        attention = AscendAttention(heads, dim, scale, kv_heads)
+        q = torch.randn(length, heads, dim, device="npu", dtype=dtype)
+        k = torch.randn(length, kv_heads, dim, device="npu", dtype=dtype)
+        v = torch.randn(length, kv_heads, dim, device="npu", dtype=dtype)
+        cu = torch.tensor([0, length], dtype=torch.int32, device="npu")
+        slots = torch.zeros(1, dtype=torch.int64, device="npu")
+        set_context(True, cu, cu, length, length, slots)
+        out = attention(q, k, v)
+        reset_context()
+        ref = _sdpa_prefill(
+            q.float().cpu(), k.float().cpu(), v.float().cpu(), [length], [length], heads, scale
+        )
+        assert _maxdiff(out, ref) <= tol
+
+        next_q = torch.randn(1, heads, dim, device="npu", dtype=dtype)
+        next_k = torch.randn(1, kv_heads, dim, device="npu", dtype=dtype)
+        next_v = torch.randn(1, kv_heads, dim, device="npu", dtype=dtype)
+        context_lens = torch.tensor([length + 1], dtype=torch.int32, device="npu")
+        block_tables = torch.tensor([[0]], dtype=torch.int32, device="npu")
+        set_context(
+            False,
+            slot_mapping=torch.tensor([length], dtype=torch.int64, device="npu"),
+            context_lens=context_lens,
+            block_tables=block_tables,
+        )
+        out_decode = attention(next_q, next_k, next_v)
+        reset_context()
+        full_k = torch.cat([k, next_k], dim=0)
+        full_v = torch.cat([v, next_v], dim=0)
+        ref_decode = _sdpa_decode(
+            next_q.float().cpu(),
+            [(full_k.float().cpu(), full_v.float().cpu())],
+            [length + 1],
+            heads,
+            scale,
+        )
+        assert _maxdiff(out_decode, ref_decode) <= tol
+    finally:
+        reset_context()
+        reset_configuration()
 
 
 @requires_npu

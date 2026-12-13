@@ -81,6 +81,11 @@ def _squeeze(value: torch.Tensor) -> torch.Tensor:
 def _compare(name: str, ours: dict, ref: dict) -> tuple[float, float, float]:
     left = _squeeze(ours[name])
     right = _squeeze(ref[name])
+    if name == "logits":
+        # Our prefill head returns the last scheduled token; the HF hook
+        # captures every position. Compare the same last row.
+        left = left[-1:]
+        right = right[-1:]
     if left.shape != right.shape:
         raise AssertionError(f"{name}: shape {left.shape} vs {right.shape}")
     diff = (left - right).abs()

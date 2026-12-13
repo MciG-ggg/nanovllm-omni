@@ -175,6 +175,11 @@ def _npu_fusion_attention(
     """
     import torch_npu
 
+    # v1 npu_fusion_attention has only a query-head count, no KV-head
+    # count; GQA must be expanded explicitly. This is the same helper and
+    # the same kv-major order as the SDPA fallback, so q head i maps to
+    # kv head i // repeat.
+    k, v = _repeat_kv(k, v, num_heads)
     q_seq = _npu_seq_lengths(q_lens)
     kv_seq = _npu_seq_lengths(kv_lens)
     mask_kwargs = {}

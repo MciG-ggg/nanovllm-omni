@@ -115,6 +115,10 @@ Thumbs.db
 
 .pi/
 
+# Local experiment artifacts. Prototype scripts live here while they are
+# being shaped; only final scripts move into tools/ and enter git.
+.bench/
+
 # Local planning scratch
 .scratch/
 .pi-tasks/

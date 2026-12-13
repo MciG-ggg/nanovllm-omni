@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -50,6 +52,30 @@ def test_top_ops_uses_device_time_and_skips_cpu_only_events():
 
     assert [row[0] for row in rows] == ["b", "a"]
     assert rows[0][2] == 5.0
+
+
+def test_profile_totals_split_out_one_time_events():
+    tool = _load_tool()
+    events = [
+        SimpleNamespace(
+            key="Lazy Function Loading",
+            self_device_time_total=1000.0,
+            self_cpu_time_total=100.0,
+        ),
+        SimpleNamespace(key="dynamo::compile", self_cpu_time_total=500.0),
+        SimpleNamespace(key="aten::mm", self_device_time_total=2000.0, self_cpu_time_total=300.0),
+    ]
+
+    totals = tool._profile_totals(SimpleNamespace(key_averages=lambda: events))
+
+    assert totals == pytest.approx(
+        {
+            "cpu_ms": 0.9,
+            "device_ms": 3.0,
+            "one_time_cpu_ms": 0.6,
+            "one_time_device_ms": 1.0,
+        }
+    )
 
 
 def test_cli_exposes_the_required_flags():

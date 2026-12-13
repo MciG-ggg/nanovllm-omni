@@ -255,6 +255,39 @@ def _top_ops(prof: Any, limit: int = 20) -> list[tuple[str, int, float, float]]:
     return rows[:limit]
 
 
+def _profile_totals(prof: Any) -> dict[str, float]:
+    """CPU/device totals and the one-time part of each.
+
+    CPU and device totals overlap (a kernel launch costs CPU time and
+    produces device work), so the ratio is a trend indicator, not exact
+    attribution. The one-time part is CUDA module loading on the device
+    and dynamo/inductor compilation on the CPU.
+    """
+    totals = {
+        "cpu_ms": 0.0,
+        "device_ms": 0.0,
+        "one_time_cpu_ms": 0.0,
+        "one_time_device_ms": 0.0,
+    }
+    for event in prof.key_averages():
+        key = str(event.key)
+        cpu_ms = float(getattr(event, "self_cpu_time_total", 0.0)) / 1000.0
+        device_ms = 0.0
+        for attr in ("self_device_time_total", "self_npu_time_total", "self_cuda_time_total"):
+            value = getattr(event, attr, None)
+            if value:
+                device_ms = float(value) / 1000.0
+                break
+        totals["cpu_ms"] += cpu_ms
+        totals["device_ms"] += device_ms
+        if "Lazy Function Loading" in key or "Runtime Triggered Module Loading" in key:
+            totals["one_time_device_ms"] += device_ms
+            totals["one_time_cpu_ms"] += cpu_ms
+        if "dynamo" in key.lower():
+            totals["one_time_cpu_ms"] += cpu_ms
+    return totals
+
+
 def _run_profile(
     stage: Any,
     prompt: str,
@@ -290,6 +323,21 @@ def _run_profile(
     print(
         f"  profiled run: ttft={result.ttft_s * 1000:.3f} ms "
         f"total={result.total_s * 1000:.3f} ms tokens={result.tokens}"
+    )
+    totals = _profile_totals(prof)
+    cpu_ms = totals["cpu_ms"]
+    device_ms = totals["device_ms"]
+    adjusted_cpu = cpu_ms - totals["one_time_cpu_ms"]
+    adjusted_device = device_ms - totals["one_time_device_ms"]
+    ratio = adjusted_cpu / adjusted_device if adjusted_device > 0 else float("inf")
+    print(
+        f"  totals: cpu={cpu_ms:.3f} ms device={device_ms:.3f} ms "
+        f"one_time_cpu={totals['one_time_cpu_ms']:.3f} ms "
+        f"one_time_device={totals['one_time_device_ms']:.3f} ms"
+    )
+    print(
+        f"  adjusted: cpu={adjusted_cpu:.3f} ms device={adjusted_device:.3f} ms "
+        f"cpu/device={ratio:.3f} (overlapping totals; trend only)"
     )
     print("  top ops by self device time:")
     for name, count, device_ms, cpu_ms in _top_ops(prof):

@@ -14,40 +14,44 @@ import sys
 import types
 
 # ---------------------------------------------------------------------------
-# 1. Stub triton (CUDA-only, not installed on macOS).
+# 1. Stub triton only when it is genuinely absent (macOS).
+#    On CUDA hosts the real triton is installed; replacing it with a stub
+#    hides real kernels and breaks every test that touches
+#    `store_kvcache_kernel[...]`.
 #    Must happen before ANY fork or torch._inductor import.
 # ---------------------------------------------------------------------------
-_triton = types.ModuleType("triton")
-_triton.__path__ = []  # mark as package so sub-imports resolve
-_triton.language = types.ModuleType("triton.language")
-_triton.language.dtype = type("dtype", (), {})
-_triton.compiler = types.ModuleType("triton.compiler")
-_triton.compiler.compiler = types.ModuleType("triton.compiler.compiler")
-_triton.backends = types.ModuleType("triton.backends")
-_triton.backends.compiler = types.ModuleType("triton.backends.compiler")
-_triton.Config = type("Config", (), {})  # torch._inductor.runtime.triton_compat
-_triton.jit = lambda *a, **kw: (lambda fn: fn)  # @triton.jit decorator
-_triton.autotune = lambda *a, **kw: (lambda fn: fn)  # @triton.autotune decorator
-_triton.heuristics = lambda *a, **kw: (lambda fn: fn)
-_triton.language.constexpr = lambda *a, **kw: (lambda fn: fn)
-_triton.language.autotune = _triton.autotune
-_triton.language.heuristics = _triton.heuristics
+if importlib.util.find_spec("triton") is None:
+    _triton = types.ModuleType("triton")
+    _triton.__path__ = []  # mark as package so sub-imports resolve
+    _triton.language = types.ModuleType("triton.language")
+    _triton.language.dtype = type("dtype", (), {})
+    _triton.compiler = types.ModuleType("triton.compiler")
+    _triton.compiler.compiler = types.ModuleType("triton.compiler.compiler")
+    _triton.backends = types.ModuleType("triton.backends")
+    _triton.backends.compiler = types.ModuleType("triton.backends.compiler")
+    _triton.Config = type("Config", (), {})  # torch._inductor.runtime.triton_compat
+    _triton.jit = lambda *a, **kw: (lambda fn: fn)  # @triton.jit decorator
+    _triton.autotune = lambda *a, **kw: (lambda fn: fn)  # @triton.autotune decorator
+    _triton.heuristics = lambda *a, **kw: (lambda fn: fn)
+    _triton.language.constexpr = lambda *a, **kw: (lambda fn: fn)
+    _triton.language.autotune = _triton.autotune
+    _triton.language.heuristics = _triton.heuristics
 
-for _name, _mod in [
-    ("triton", _triton),
-    ("triton.language", _triton.language),
-    ("triton.compiler", _triton.compiler),
-    ("triton.compiler.compiler", _triton.compiler.compiler),
-    ("triton.backends", _triton.backends),
-    ("triton.backends.compiler", _triton.backends.compiler),
-]:
-    if _name not in sys.modules:
-        _mod.__spec__ = importlib.machinery.ModuleSpec(
-            _name,
-            loader=None,
-            origin="<stub>",
-        )
-        sys.modules[_name] = _mod
+    for _name, _mod in [
+        ("triton", _triton),
+        ("triton.language", _triton.language),
+        ("triton.compiler", _triton.compiler),
+        ("triton.compiler.compiler", _triton.compiler.compiler),
+        ("triton.backends", _triton.backends),
+        ("triton.backends.compiler", _triton.backends.compiler),
+    ]:
+        if _name not in sys.modules:
+            _mod.__spec__ = importlib.machinery.ModuleSpec(
+                _name,
+                loader=None,
+                origin="<stub>",
+            )
+            sys.modules[_name] = _mod
 
 # ---------------------------------------------------------------------------
 # 2. Stub flash_attn (CUDA-only).

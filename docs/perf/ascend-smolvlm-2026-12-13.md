@@ -219,9 +219,109 @@ tie。所以 WSL 侧的 parity 也受这次修复影响、需要重测；但 **W
 连续批处理仍未端到端验证**（这是由单测通过推出的能力，不是端到端实测）。本文的 profiling 与
 parity 全部是 **batch=1 单序列**，所以那些数字不受这条边界影响。
 
-## 8. 未验证 / 待办
+## 8. Step A 实测：decode 改 IFA v2，没赚
 
-- **昇腾 decode 图捕获：未实施**（工作量 2.5–4.5 人日，**推算**）。
+代码 `3e3a405 perf(ascend): decode 走 IFA v2（bf16/fp16），fp32 回落 v1`。
+同一台卡、同一条 profiling 命令、runs=5，OSL=32。
+
+| 指标 | v1（打包前缀拷贝） | v2（直连 cache） | 变化 |
+|---|---:|---:|---:|
+| decode median | **2895.324** ms | **3006.307** ms | **+110.983 ms（+3.83%）** |
+| decode tok/s | **10.71** | 10.31 | −0.40 |
+| total | 3545.503 ms | 3637.386 ms | +91.883 |
+| ttft | 650.082 ms | 637.587 ms | −12.5 |
+| peak alloc | 3781.5 MiB | 3621.4 MiB | −160.1 |
+
+出处：v1 `ascend-smolvlm-profile.log:31-39`（summary 段），v2 `ascend-smolvlm-profile-stepa.log:30-38`。
+
+**v2 在 fp32 上算子直接不支持**：`ascend-stepa-numerics.log:171` 是 `2 failed, 10 passed`，
+两条失败都死在 `aclnnFusedInferAttentionScoreV4 failed, error code is 561103`（`:159`）；
+而 bf16/fp32 的 parity 仍是 **2 passed**（`ascend-stepa-parity-bf16.log:15`）。
+所以按 dtype 分流：**fp32 → v1，bf16/fp16 → v2**。
+
+**定位**：v2 的价值**不是省拷贝、也不是收益**，而是**图捕获的前置条件**（v1 的
+`npu_fusion_attention` 进图报 `AclmdlRICaptureEnd error 107025`）。当前负载下它比 v1 略慢；
+v2 的实际价值要等图捕获落地才知道，**收益未实测**。
+
+**OSL=256 的对照（同一份代码，两档 OSL）**
+
+| 指标 | v1 | v2 | 出处 |
+|---|---:|---:|---|
+| OSL=256 decode tok/s（median） | **10.48** | 10.42 | v1 `ascend-a2-osl256-v1.log:33`；v2 `ascend-a2-osl256-v2.log:33` |
+| OSL=256 total（median） | 25010.405 ms | 25112.488 ms | `:31` / `:31` |
+| OSL=256 每 token（算式） | 95.43 ms | 95.98 ms | `24335.328/255`（`:38`）/ `24474.596/255`（`:38`） |
+| OSL=32 每 token（算式） | **93.40 ms** | 96.98 ms | `2895.324/31`（`ascend-smolvlm-profile.log:39`）/ `3006.307/31`（`ascend-smolvlm-profile-stepa.log:38`） |
+
+「每 token」的分母是 **decode 步数**：OSL=32 时 32 个 token 里第 1 个由 prefill 产出，decode 是
+**31** 步（÷32 会得到 90.48，那是把 prefill 也算进 decode 了）；OSL=256 同理是 **255** 步。
+
+### 「decode 慢是因为每步重拷 KV 前缀」被否证
+
+- **实测**：v1 自己从 OSL=32 到 256（长度 **×8**），每 token 只从 **93.40** 涨到 **95.43**（**+2.2%**）。
+  如果前缀拷贝是瓶颈，这一项应随长度近似线性增长（≈×8），实际只涨了 2.2%。
+- **推算**（不是实测）：len=256 时每层每步拷贝 `256 × 5 × 64 × 2 B × 2(K,V) = 327,680 B`
+  ≈ **0.33 MB**，32 层约 **10.5 MB/step**；按 95 ms/step 折算约 **110 MB/s**（按 1 MB = 10⁶ B 计；
+  换 MiB 是 0.31 MiB / 10.0 MiB / 105 MB/s，结论不变），对 HBM 带宽可忽略。
+- 所以 v2「直连 cache、删掉拷贝」在当前负载下**没有可省的收益**：OSL=32 上 v2 慢 3.83%、
+  OSL=256 上 v2 仍略慢（95.98 对 95.43 ms/token，**实测**）。v2 存在的理由只剩「图捕获的前置条件」。
+
+## 9. decode 时间去向：CPU 派发受限，1848 个 launch/step
+
+日志 `ascend-diag-cpu-vs-device.log`（commit `3e3a405`）。这一节是本轮最重要的数据。
+
+**A/B 计时**（`steps 32 warmup 4`，`:13`）：
+
+- mode B（每步 sync）：`step_ms min=95.467 median=99.406 max=107.160`（`:16`）
+- mode A（只 enqueue、循环结束才 sync）：`run1 enqueue_ms_per_step=94.595`、`run2=96.300`（`:20`、`:21`）
+- `A_enqueue / B_median = 0.952`（`:24`），日志自带判读 `A ~ B  -> CPU dispatch bound`（`:25`）
+
+**profiler**：`totals: cpu=0.000 ms device=44.683 ms`（`:34`）——注意 **CPU 总量这一项是 0**，
+是 profiler 没采到，不是 CPU 不花时间；device 44.683 ms 分摊到 8 个 decode step（由
+`MatMulV2` 1032 次 ÷ per_step 129 反推）即 **5.59 ms/step**；device 事件 `14784` 次 / 8 =
+**1848 个/step**（`:38`）。
+
+**结论（实测）**：wall 约 95–99 ms/step，device 只占 **5.59 ms（约 6%）**，其余约 **94% 是
+CPU 派发**。折算（**算式**）：`94.595 ms / 1848 ≈ 51.2 µs` CPU、`5.585 ms / 1848 ≈ 3.02 µs`
+device，比例约 17:1。
+
+**算子分布**（`:40-59`，8 步累计；`:62` 起给 per_step）：
+
+| 算子 | 次数/步 | device/步 |
+|---|---:|---:|
+| `MatMulV2` | 129 | 1.309 ms |
+| `FusedInferAttentionScore` | 32 | 0.995 ms |
+| `Mul` | 419 | 0.763 ms |
+| `Slice` | 256 | 0.513 ms |
+| `Cast` | 388 | 0.499 ms |
+| `Index` | 32 | 0.274 ms |
+| `Add` | 194 | 0.269 ms |
+| `ReduceMean` | 65 | 0.264 ms |
+| `ConcatD` | 64 | 0.180 ms |
+| `Pows` | 65 | 0.133 ms |
+| `Rsqrt` | 65 | 0.133 ms |
+| `IndexCheck` | 32 | 0.064 ms |
+
+绝大多数是 3 µs 量级的碎算子——**在为 launch 付钱，不是在算**。
+
+**由此得到两条**：
+
+1. **图捕获的天花板很高**：1848 次 launch 压成 1 次 replay。但这是**依据**，不是收益——
+   收益**仍未实测**。
+2. **有一个前置阻塞必须先修**：`nanovllm_omni/backend/ascend_attention.py`（`3e3a405`）
+   的 `:370` `key = int(block_tables[row, 0].item())` 是**每层一次 device→host 同步**
+   （SmolVLM 32 层 × 1 行 = 每步 32 次），`:360` 的 `context_lens.tolist()` 与 `:332` 的
+   `slots[offset].item()` 同样会同步。`.item()` 会强制同步、把 capture 打断，所以它是图捕获的
+   前置条件。B0（改成 host 侧算好的 slot id / tensor 下标）**尚未完成、未验证**。
+
+## 10. 未验证 / 待办
+
+- **昇腾 decode 图捕获：未实施**（工作量 2.5–4.5 人日，**推算**），收益**未实测**。
+- **B0 未完成**：`_decode` 里的 `.item()` / `.tolist()` 同步（`3e3a405` 的
+  `ascend_attention.py:370`、`:360`、`:332`）还没改成 host 侧数据 / tensor 下标；
+  它是图捕获的前置条件，**未验证**。
+- **v2 没有 fp32 精度证据**：算子直接报 `561103`（第 8 节），所以 v2 的数值证据只有 bf16/fp16。
+- **B0 的收益未验证**：把 `_decode` 里的 `.item()` / `.tolist()` 挪到 host 侧之后，
+  `A_enqueue` 有没有下降还没有复测数据（基线 94.595 / 96.300 ms）。
 - **昇腾图的收益：未实测**。第 3 节的 **2.22×** 是 3050 自己的 graph/eager 差，
   **不能当昇腾加图的预期收益**。
 - **多序列只到单测层面**：`AscendAttention` 的端到端多序列 / 连续批处理**没有端到端实测**。
@@ -237,7 +337,7 @@ parity 全部是 **batch=1 单序列**，所以那些数字不受这条边界影
 - **`ascend-numerics.log` 无头部、commit 未标注**：这份 03:00 的旧日志只能证明
   「decode 的 maxdiff 与本次逐位相同」，不能当成某个 commit 的可复现记录。
 
-## 9. 证据索引
+## 11. 证据索引
 
 **日志清单**（都在 `.bench/2026-12-13/`；`.bench/` 已被 `.gitignore:120` 忽略，本地可回查）
 
@@ -261,6 +361,12 @@ parity 全部是 **batch=1 单序列**，所以那些数字不受这条边界影
 | `ascend-smolvlm-parity-bf16-patched.log` | 修复后 bf16/fp32 | `:15` `2 passed` |
 | `ascend-smolvlm-parity-fp32-patched.log` | 修复后 fp32/fp32 | `:15` `2 passed` |
 | `ascend-layernorm-inplace-patched.log` | 修复后 layernorm | `:15` `12 passed` |
+| `ascend-smolvlm-profile-stepa.log` | Step A（v2）OSL=32 profiling | `:30-38` summary |
+| `ascend-diag-cpu-vs-device.log` | CPU vs device A/B + op_statistic | `:16`、`:20-25`、`:34`、`:38`、`:40-59` |
+| `ascend-stepa-numerics.log` | Step A numerics（2 failed / 10 passed） | `:159` 561103；`:171` 汇总 |
+| `ascend-stepa-parity-bf16.log` | Step A bf16/fp32 parity | `:15` `2 passed` |
+| `ascend-a2-osl256-v1.log` | OSL=256，v1 | `:29-38` summary；`:33` decode tok/s；`:38` phase decode |
+| `ascend-a2-osl256-v2.log` | OSL=256，v2 | `:29-38` summary；`:33` decode tok/s；`:38` phase decode |
 
 **逐个数字 → 出处**
 
@@ -287,6 +393,14 @@ parity 全部是 **batch=1 单序列**，所以那些数字不受这条边界影
 | `sampled_not_argmax_steps=[10]`、5 次重复 `[3401,3265,3265,3265,3265]` | `ascend-diag-bf16-greedy.log:163`、`:168` | 实测 |
 | argmax 三方一致（3265） | `ascend-diag-bf16-greedy.log:186` | 实测 |
 | 修复后 numerics 11 passed / bf16 parity 2 passed / fp32 parity 2 passed / layernorm 12 passed / greedy 单测 3 passed+1 skipped | 见日志清单对应文件 `:15` / `:17` | 实测（卡上 apply patch） |
+| Step A v2：decode 3006.307 ms、10.31 tok/s、peak 3621.4 MiB | `ascend-smolvlm-profile-stepa.log:33`、`:34`、`:38` | 实测（runs=5） |
+| v2 fp32 不支持（561103，2 failed/10 passed） | `ascend-stepa-numerics.log:159`、`:171` | 实测 |
+| 1848 device 事件/step、device 5.59 ms/step、A/B = 0.952 | `ascend-diag-cpu-vs-device.log:38`、`:34`、`:24` | 实测（8 步折算） |
+| 51.2 µs CPU / 3.02 µs device per op | 94.595/1848、5.585/1848 | 算式 |
+| OSL=256 每 token 95.43（v1）/ 95.98（v2） | 24335.328/255、24474.596/255 | 算式 |
+| OSL=32 每 token 93.40（v1）/ 96.98（v2） | 2895.324/31、3006.307/31 | 算式 |
+| 长度 ×8 每 token 只涨 2.2% | 95.43/93.40 − 1 | 算式 |
+| 每层每步拷贝 ≈ 0.33 MB、32 层 ≈ 10.5 MB、≈110 MB/s | 256×5×64×2×2 B；×32；÷0.095 s | **推算** |
 | 多序列 + decode 三条失败（commit 未标注） | `ascend-numerics.log:22-25` | 实测（无头部，commit 未知） |
 | 3050 parity `2 passed` | `wsl-smolvlm-parity.log:25` | 实测 |
 | ACL Graph API 存在、签名一致 | 第 4 节；卡上实测 | 实测（手工，未落日志） |

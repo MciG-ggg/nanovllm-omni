@@ -357,17 +357,24 @@ class AscendAttention(nn.Module):
         context_lens = context.context_lens
         if block_tables is None or context_lens is None:
             raise ValueError("AscendAttention decode needs block_tables and context_lens")
-        lengths = [int(value) for value in context_lens.tolist()]
+        # ``prepare_decode`` stores host copies. Reading the device tensors
+        # here costs one sync per layer, which is illegal under graph
+        # capture; keep the device fallback only for manual/CPU callers.
+        if context.context_lens_host is not None:
+            lengths = list(context.context_lens_host)
+        else:
+            lengths = [int(value) for value in context_lens.tolist()]
+        if context.block_tables_host is not None:
+            keys = [row[0] for row in context.block_tables_host]
+        else:
+            keys = [int(block_tables[row, 0].item()) for row in range(len(lengths))]
         if len(lengths) != q.shape[0]:
             raise ValueError(f"context_lens {len(lengths)} != batch {q.shape[0]}")
 
         entries = []
-        for row, length in enumerate(lengths):
-            # Known blocking debt: this is one device->host sync per decode
-            # step, per layer, per row (8 layers x 8 seqs = 64 per step on the
-            # default config). It must move to a host-side slot id computed in
-            # prepare_decode before real-card timing; correctness is unaffected.
-            key = int(block_tables[row, 0].item())
+        for row, (length, key) in enumerate(zip(lengths, keys, strict=True)):
+            # ``key`` and ``length`` are host values from Context, so this
+            # loop does no device->host sync (required for graph capture).
             entry = self._slot_caches.get(key)
             if entry is None:
                 raise RuntimeError(f"decode for block {key} without a prefill")

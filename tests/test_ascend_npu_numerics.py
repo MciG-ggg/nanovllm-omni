@@ -220,6 +220,8 @@ def test_gqa_forward_matches_sdpa(dtype, tol) -> None:
             slot_mapping=torch.tensor([length], dtype=torch.int64, device="npu"),
             context_lens=context_lens,
             block_tables=block_tables,
+            context_lens_host=[length + 1],
+            block_tables_host=[[0]],
         )
         out_decode = attention(next_q, next_k, next_v)
         reset_context()

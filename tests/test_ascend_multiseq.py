@@ -81,6 +81,8 @@ def _decode(
         slot_mapping=torch.tensor([length - 1 for length in lengths], dtype=torch.int32),
         context_lens=torch.tensor(lengths, dtype=torch.int32),
         block_tables=torch.tensor(blocks, dtype=torch.int32),
+        context_lens_host=lengths,
+        block_tables_host=blocks,
     )
     return attention(q, k, v)
 

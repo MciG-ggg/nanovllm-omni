@@ -35,9 +35,27 @@
 | 每步 running 先推进，剩余预算再 admit waiting | `scheduler.py:29 schedule()`：44–58 行推 running，62–85 行按剩余预算放 waiting | 同一形状（上游 `schedule()` 的 running→waiting 两段，行号见 Research 核验） |
 | waiting 不只放队首，预算够就多放几条 | `scheduler.py:64-82`：每条 `num_scheduled_tokens = min(num_tokens, budget)` 并扣预算 | 同上 |
 | 请求完成当步离场，不等整批 | `scheduler.py:143 postprocess()` 把 `FINISHED` 的序列从 `running` 摘掉 | 同上 |
+| 请求的「等待上限」就是一步：先把输入队列取空再跑一步 | 同左：我们的窗口默认 0（`batch_gate.py:27`），不额外攒批 | `run_busy_loop()` 是 `_process_input_queue()` → `_maybe_publish_request_counts()` → `_process_engine_step()`；`_process_input_queue` 的 docstring 是 `Exits when an engine step needs to be performed.`（`vllm/v1/engine/core.py:1860-1871`、`:1886-1887`，已核） |
 | 两个 omni 等待窗口默认关 | 本仓库等价物是 `DEFAULT_BATCH_WINDOW_MS = 0.0` | `ar_prefill_admission_*` 默认 0、且 `min_batch > 1` 必须同时给 `max_wait_ms > 0`（`omni_ar_scheduler.py:470-474`，已核） |
 
 ## 4. 关键差异：图模式（全文核心）
+
+先看上游对「为什么可以混批」给的概念层理由（`vllm/v1/core/sched/scheduler.py:737-746`，已核）：
+
+> NOTE(woosuk) on the scheduling algorithm:
+> There's no "decoding phase" nor "prefill phase" in the scheduler.
+> Each request just has the num_computed_tokens and
+> num_tokens_with_spec. num_tokens_with_spec =
+> len(prompt_token_ids) + len(output_token_ids) + len(spec_token_ids).
+> At each step, the scheduler tries to assign tokens to the requests
+> so that each request's num_computed_tokens can catch up its
+> num_tokens_with_spec. This is general enough to cover
+> chunked prefills, prefix caching, speculative decoding,
+> and the "jump decoding" optimization in the future.
+
+也就是说上游**根本没有「prefill 行 / decode 行」这个二分**，只有「每个请求还差多少 token 没算」。
+我们的 `Sequence.is_prefill` 标记是对「图只覆盖 decode」的补偿，上游不需要这个概念；
+`prepare_step` 的三分支同理（见本节末尾的链条）。
 
 上游的 CUDA Graph 模式是一个**五值**枚举（五个成员，其中两个是复合值），这两个复合值决定「prefill 能不能进图」
 （`vllm/config/compilation.py:163-173`，已核）：
@@ -151,7 +169,37 @@ class CUDAGraphMode(enum.Enum):
 按 `key=lambda r: (r.priority, r.arrival_time)` 挑被抢占者；我们的 `preempt` 直接踢
 `running` 尾部，见 5.5。）
 
-### 5.3 捕获桶形状
+### 5.3 捕获桶形状：老路径与 MRv2 两条不同的路径
+
+**老路径（`max_cudagraph_capture_size` 自动生成）**（已核，`vllm/config/compilation.py:893-908`）：
+不显式给 `cudagraph_capture_sizes` 时，尺寸表按下式生成——
+
+```text
+        [1, 2, 4] + list(range(8, 256, 8)) + list(
+        range(256, max_cudagraph_capture_size + 1, 16))
+```
+
+docstring 原文（`:904-908`）：
+
+> If not specified, max_cudagraph_capture_size is capped at 512 by default,
+> or 1024 on data center Blackwell GPUs. This avoids OOM in tight memory
+> scenarios with small max_num_seqs, and limits capture of large graphs that
+> increase startup time and memory usage. Uniform decode sizes are appended
+> only within this default ceiling.
+
+同段还写明这条路**已废弃**（`:910-913` 原文）：
+
+> Deprecated with model runner V2, which takes
+> `max_prefill_cudagraph_capture_tokens` (tokens) and
+> `max_decode_cudagraph_capture_requests` (requests) instead. After config
+> resolution it holds the token count of the widest captured graph.
+
+所以「老路径的 `[1,2,4]+…` 网格」与「MRv2 的 0.65·n^(2/3) 网格」是**两条不同的路径**，
+不能混着引用。
+
+**对我们的意义**：4GB 卡上讨论「桶要不要补密」时，上游给的默认上界是 **512**
+（数据中心 Blackwell 才 1024），不是无限捕——这直接关系到我们 `{1,2,4,8}` 要不要补 bs=3
+这个待办：补密本身有上游的默认上界做参照，不是「能捕多大就捕多大」。
 
 - 上游（已核）：`compilation.py:121-123` 原文（函数 `decode_cudagraph_capture_grid` 在 `:120`）
   > The request-count grid up to `max_requests`: every count up to 6, then a
@@ -266,6 +314,11 @@ class CUDAGraphMode(enum.Enum):
 
 **上游**
 
+- **官方 continuous batching 文档页在 v0.35.0 上没有定位到**：Research 试过
+  `serving/optimization/continuous_batching`、`features/continuous_batching`、
+  `design/continuous_batching` 三个路径与 repo 里对应的 `.md`，均 404。
+  快照里两份留档可作旁证：`docs_cb.html` 的 `<h1>` 是 `404 - Not found`，
+  `docs_continuous_batching.html` 是 0 字节。以后有人问「有没有官方文档」，答案是「我们找过，没有」。
 - 块哈希的**默认函数是不是 sha256**：只有 `kv_cache_utils.py:54` 的注释与 `:672` 的
   embeds 用法，赋值行未定位 → 不写成结论。
 

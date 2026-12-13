@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # nanovllm-omni pre-commit hook.
 #
-# Runs the same lint + format + public-API checks the CI does, but
-# across the source tree; file size checks use staged content. Heavy
-# checks (pytest, torch-requiring unit tests) are NOT run here -- they
-# are too slow for a commit-time hook and live in the GitHub Actions
-# workflow instead.
+# Runs lint + format on the staged Python files and the public-API import
+# smoke. File size checks also use staged content. Heavy checks (pytest,
+# torch-requiring unit tests) are NOT run here -- they are too slow for a
+# commit-time hook and live in the GitHub Actions workflow instead.
+#
+# Set PRE_COMMIT_ALL_FILES=1 to lint the whole source tree instead of the
+# staged set (useful for a manual sweep before a release).
 #
 # Install: this script is symlinked into .git/hooks/pre-commit (see
 # scripts/install-hooks.sh). To reinstall after a clean clone:
@@ -32,12 +34,28 @@ BLACK=".venv/bin/black"
 [[ -x "$RUFF" ]] || RUFF="ruff"
 [[ -x "$BLACK" ]] || BLACK="black"
 
-# 1. Lint + format (full repo, fast on Python source).
-echo "[pre-commit] ruff"
-"$RUFF" check nanovllm_omni/ tests/ tools/
+# 1. Lint + format. Default: staged Python files only, so a half-written
+# file elsewhere in the worktree cannot block someone else's commit.
+PY_FILES=()
+while IFS= read -r -d '' path; do
+  case "$path" in
+    *.py) [[ -f "$path" ]] && PY_FILES+=("$path") ;;
+  esac
+done < <(git diff --cached --name-only -z --diff-filter=ACM)
 
-echo "[pre-commit] black"
-"$BLACK" --check nanovllm_omni/ tests/ tools/
+if [[ "${PRE_COMMIT_ALL_FILES:-0}" == "1" ]]; then
+  echo "[pre-commit] ruff (all files)"
+  "$RUFF" check nanovllm_omni/ tests/ tools/
+  echo "[pre-commit] black (all files)"
+  "$BLACK" --check nanovllm_omni/ tests/ tools/
+elif (( ${#PY_FILES[@]} == 0 )); then
+  echo "[pre-commit] ruff/black skipped (no staged Python files)"
+else
+  echo "[pre-commit] ruff (staged: ${#PY_FILES[@]} files)"
+  "$RUFF" check "${PY_FILES[@]}"
+  echo "[pre-commit] black (staged: ${#PY_FILES[@]} files)"
+  "$BLACK" --check "${PY_FILES[@]}"
+fi
 
 # 2. Public-API import smoke. This is fast (a few imports) but catches
 # the most common regression class: a renamed or removed public symbol

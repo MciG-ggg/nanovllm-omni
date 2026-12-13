@@ -58,12 +58,15 @@ if importlib.util.find_spec("triton") is None:
 #    Python 3.12+: find_spec raises ValueError if __spec__ is None.
 #    We need a real ModuleSpec for the stub to work with
 #    importlib.util.find_spec checks (diffusers, etc.).
+#
+#    Only the top-level package is registered. Registering
+#    `flash_attn.flash_attn_varlen_func` / `..._with_kvcache` as submodules
+#    makes `from flash_attn import flash_attn_with_kvcache` succeed with a
+#    module object, so fork's `_HAS_FLASH_ATTN` becomes True and decode
+#    crashes with "'module' object is not callable". Leave them absent so
+#    the import raises ImportError and the fork takes the SDPA path.
 # ---------------------------------------------------------------------------
-for _mod in (
-    "flash_attn",
-    "flash_attn.flash_attn_varlen_func",
-    "flash_attn.flash_attn_with_kvcache",
-):
+for _mod in ("flash_attn",):
     if _mod not in sys.modules:
         _m = types.ModuleType(_mod)
         _m.__spec__ = importlib.machinery.ModuleSpec(

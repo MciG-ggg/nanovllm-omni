@@ -373,6 +373,10 @@ known（有实测）：
 - 混批步整步 eager，`join_a_inter_join` 21–26 ms，A′ 之后没有改善（A′ 只覆盖「无 decode
   行」的批，见 perf 文档第 10 节）。
 - 分桶捕获不是这件事的瓶颈：纯 decode 的图命中没丢（`missing=0 window=0`）。
+- **chunked prefill 的代价**（2026-12-13 首次直接量到）：600 token、`budget=128` 切 5 块时
+  TTFT `min` 65.198 / `median` 80.689 ms，整块不切是 12.603 / 15.077 ms，min 差 52.594 ms，
+  两分布不重叠。但这是 **SDPA 回退 paged 路径的上界**（累计 gather 1880 token、无 `flash_attn`），
+  见 [`docs/perf/cuda-chunked-prefill-2026-12-13.md`](../perf/cuda-chunked-prefill-2026-12-13.md)。
 
 后续可做（都**不给收益预测**）：
 
@@ -381,6 +385,12 @@ known（有实测）：
    还剩 MLX 轨的 `_schedule_legacy()` 没改（5.2）。
 2. **APC 默认开**：需要块哈希 + 跨 session 的块池，比上面的改动大。
 3. **piecewise graph**：要拿到「混批步也进图」的收益只能走这条，不是把桶补密。
+4. **技术债：`tools/bench_cuda_scheduler.py` 已 38,481 B**，超过仓库 20 KB 单文件闸门
+   （它在闸门之前就存在，所以历史提交没有被拦）。它应该按 bench 形状拆包
+   （serial / join / concurrent / chunk），**未做**。
+   **不为它豁免 `tools/`**：`tools/` 里的脚本正是以后要被 agent 反复读的东西，
+   削弱闸门会伤到它自己保护的对象。为此，2026-12-13 已放弃把 `serial_ttft` 采集塞进
+   这个文件的方案，改由独立探针 `tools/probe_serial_ttft.py` 承担。
 
 ## 9. 两条被推翻的旧说法（留档，避免再犯）
 

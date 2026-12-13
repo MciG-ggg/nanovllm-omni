@@ -16,6 +16,11 @@ DEVICE = os.environ.get("SMOLVLM_DEVICE", "cuda")
 REF_DEVICE = os.environ.get("SMOLVLM_REF_DEVICE", DEVICE)
 
 
+def _stage_dtype(reference_dtype: str) -> str:
+    """NPU production runs bf16; the CPU reference may be fp32."""
+    return "bfloat16" if DEVICE == "npu" else reference_dtype
+
+
 def _device_ready(device: str) -> bool:
     if device == "cuda":
         return torch.cuda.is_available()
@@ -129,7 +134,7 @@ def test_smolvlm_greedy_matches_hf() -> None:
     del model
     _empty_cache(REF_DEVICE)
 
-    stage = _stage(dtype)
+    stage = _stage(_stage_dtype(dtype))
     actual = [_our_answer(stage, prompt, image) for prompt, image in cases]
 
     assert actual == expected
@@ -185,7 +190,7 @@ def test_smolvlm_prefill_logits_match_the_reference() -> None:
     del model
     _empty_cache(REF_DEVICE)
 
-    stage = _stage(dtype)
+    stage = _stage(_stage_dtype(dtype))
     our_logits, our_ids = _our_prefill_logits(stage, prompt)
 
     assert torch.equal(our_ids, ref_ids), "tokenizer/chat-template input ids diverged"

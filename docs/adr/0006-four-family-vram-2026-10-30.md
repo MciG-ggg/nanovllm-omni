@@ -31,12 +31,22 @@
 | 族 | dtype | steady MiB | **peak MiB** | reserved MiB | wall p50 ms | 3 次是否全成功 |
 |---|---|---:|---:|---:|---:|---|
 | `minimind_omni` | fp16 | 990.6 | **1086.7** | 1120.0 | 7637.9 | 3/3 |
-| `smolvla` | fp32（加载器固定） | 1195.1 | **1217.6** | 1242.0 | 937.8 | 3/3 |
+| `smolvla` | 由 lerobot 决定（**非 fp32 固定**，见下注） | 1195.1 | **1217.6** | 1242.0 | 937.8 | 3/3 |
 | `smolvlm` | bf16 | 2188.9 | **2189.3** | 2270.0 | 241.4 | 3/3 |
 | `sd_turbo` | fp16 | 2487.3 | **3097.6** | 3646.0 | 518.5 | 3/3 |
 
 `steady` 是 warmup 之后的常驻占用（权重 + fork 的 paged KV 池）；`peak` 是单次请求
 跑完整个 pipeline 过程中的最高分配。
+
+> **2026-12-13 更正（smolvla 的 dtype）**：原文写「fp32（加载器固定）」不准确。
+> `nanovllm_omni/models/smolvla/policy.py:64-66` 只向 `SmolVLAPolicy.from_pretrained`
+> 传 `strict` / `local_files_only`，**不传 dtype**；checkpoint 张量以 BF16 为主
+> （Code 核实：746 个 BF16 + 42 个 F32；本机无该 checkpoint，此分布**未复核**），
+> 运行时 dtype 由 lerobot 决定，**本次测量也没有记录实际运行 dtype**。
+> 上表数字按原值保留，**不因此重测**：smolvla 走 lerobot 的
+> `policy.model.vlm_with_expert.forward`，**不经过 fork 的 `RMSNorm`**，所以不受
+> 2026-12-13 那次 `RMSNorm` fp32 修复（子模块 `4c6e354`）影响。
+> 其它三族的 dtype 表述未动。
 
 > 注意：`smolvlm` 这一行的 2189 MiB 是 `d1406e5` **之前**的数（当时 stage 持有一份
 > 重复模型副本，KV 池只剩 1 个 block）。修复后同机实测：加载后 1587.6 MiB，
@@ -75,7 +85,7 @@ KV 池都不会把卡吃满，两族的 deploy 预算差异不会扭曲这张表
 | `smolvla` | 1217.6 MiB | 2021 MiB（ADR-0003，3050） | −803 MiB，未定位 |
 
 前两项对得上，说明探针与 ADR-0003 的口径一致。`smolvla` 的 803 MiB 差异**尚未解释**：
-两次的代码路径、dtype（均为 fp32 policy）与显存口径相同，差异可能来自
+两次的代码路径、dtype（两次都由 lerobot 从同一个 checkpoint 决定，非「固定 fp32」，见上注）与显存口径相同，差异可能来自
 instrumentation（ADR-0003 的 baseline 带 `torch.profiler` / Kineto 记录阶段区间，
 本文不开 profiler）或权重解析路径（HF snapshot 对本地目录），未做定位。
 在复跑 `bench_smolvla` 之前，本文的 1217.6 只代表"无 profiler 时的峰值"。

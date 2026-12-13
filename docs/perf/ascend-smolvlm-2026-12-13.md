@@ -1,4 +1,4 @@
-# 昇腾 910B 上跑通 SmolVLM：环境、profiling 对照与三个真 bug（2026-12-13）
+# 昇腾 910B 上跑通 SmolVLM：环境、profiling 对照与五个真 bug（2026-12-13）
 
 一句话：SmolVLM 在 910B2 上**跑通**；数值 parity 在修掉**两个真 bug** 后达成
 （`fp32/fp32` 与 `bf16/fp32` 各 2 passed，第 6 节）。一共挖出**五个真 bug**——GQA 没扩头、
@@ -7,6 +7,8 @@ SmolVLM 首层残差走错分支、fork `RMSNorm` 在 fp32 下就地毁输入（
 性能上昇腾 decode 比 3050 慢 **4.25×**，其中约 **2.22×** 来自「3050 有 CUDA Graph、昇腾没接
 ACL Graph」，**1.92×** 来自实现/硬件（这一拆分是 B0 之前的 v1 基线）；B0 之后（v2+B0
 2784.041 ms）同一个实现/硬件项降到 **1.84×**、总比值降到 **4.09×**（第 3、8、9 节）。
+原因是两边卡在不同处境：3050 开图后 **99.98% 的时间在算**（device-bound），昇腾 **94% 在等 CPU**
+派发（第 9、10 节）。
 
 代码：父仓库 `0e0c97f`、子模块 `4c6e354`。环境：910B2 / CANN 9.3.0 / torch 2.11.0+cpu /
 torch_npu 2.11.0.post3 / transformers 5.15.0 / bf16。
@@ -73,6 +75,9 @@ python -c "from triton.compiler.compiler import triton_key; print(triton_key())"
 - 合起来：`2.22 × 1.92 = 4.25` ✓
 - **B0 之后重算**（v2+B0 decode 2784.041 ms，第 8 节）：`2784.041 / 1511.427 = 1.84×`，
   乘积 `2.22 × 1.84 = 4.09×`，图那一项占比更大。
+- **同 commit 复测**（第 10.1 节，`fa3c94d`/`d3af617`）：3050 graph/eager 是
+  `1507.553 / 681.051 = 2.213×`，与上面的 2.22× 差 0.3%。本节的 4.25× / 4.09× 链条**仍用上面
+  这批数**（§2 的 3050 全表同源），两批不混算。
 
 **限定必须写死**：这个 **2.22×** 是 **3050 自己的 graph/eager 差**，**不是「昇腾加图后能拿回
 2.22×」**。昇腾 ACL Graph 的 launch 开销、算子覆盖度都和 CUDA 不同，收益必须实测
@@ -182,7 +187,8 @@ PASS（graph 与 eager 的 WAV SHA256 相同）。
 
 **影响面（重要）**：这个 bug **不是昇腾独有**——`SmolVLMStage.__call__` 四个设备
 （CUDA / Ascend / CPU / MLX）共用同一条路径，**CUDA 轨同样存在**，只是 fp16/fp32 下没出现严格
-tie。所以 WSL 侧的 parity 也受这次修复影响、需要重测；但 **WSL 当前不可达**（独立事故），
+tie。所以 WSL 侧的 parity 也受这次修复影响、需要重测；WSL 后来已恢复（第 10 节的 CUDA profiling
+就是在 WSL 上跑的），但**恢复后没有重跑 parity**，
 因此「WSL 的 P1 之前为什么能过」**仍是未验证**，不写成结论。
 
 **结论口径**：`fp32/fp32` 与 `bf16/fp32` 的 parity 在修复后**达成**（卡上实测）。greedy 修复的
@@ -352,9 +358,118 @@ B0 把 `_decode` 里的 `.item()` / `.tolist()` 换成 Context 里的 host 字�
 fp32/fp32 **2 passed**（`ascend-b0-parity-fp32.log:14`）；layernorm + multiseq **20 passed**
 （`ascend-b0-layernorm.log:15`）。
 
-## 10. 未验证 / 待办
+## 10. CUDA 侧对照：开图之后是 device-bound，昇腾是 dispatch-bound
 
-- **昇腾 decode 图捕获：未实施**（工作量 2.5–4.5 人日，**推算**），收益**未实测**。
+同一把尺子量两条轨：SmolVLM、batch=1、`--max-new-tokens 32 --ignore-eos`，比 decode 的
+**每步 wall** 与 **每步 device 时间**。
+
+### 10.1 CUDA 两档 profiling（runs=5，同 commit）
+
+三份日志头部 `:1` 都是 **父 `fa3c94d` / 子模块 `d3af617`**、WSL2 / RTX 3050 4GB /
+torch 2.11.0+cu130——profiling 与诊断**同源**。
+
+| 指标（median，runs=5） | CUDA Graph | `--eager` | 行号（graph / eager） |
+|---|---:|---:|---|
+| ttft | 803.294 ms | 818.019 ms | `:26` / `:26` |
+| total | 1484.714 ms | 2316.724 ms | `:27` / `:27` |
+| tok/s | 21.55 | 13.81 | `:28` / `:28` |
+| **decode tok/s** | **45.52** | **20.56** | `:29` / `:29` |
+| encode | 248.930 ms | 272.524 ms | `:31` / `:31` |
+| vision_connector | 426.197 ms | 426.315 ms | `:32` / `:32` |
+| prefill | 117.026 ms | 117.766 ms | `:33` / `:33` |
+| **decode phase** | **681.051 ms** | **1507.553 ms** | `:34` / `:34` |
+| peak alloc / reserved | 1921.6 / 2090.0 MiB | 1913.5 / 2068.0 MiB | `:30` / `:30` |
+
+文件：`wsl-cuda-profile-graph.log`、`wsl-cuda-profile-eager.log`（summary 块都在 `:25-35`）。
+
+**3050 自己的 graph/eager 收益**：`1507.553 / 681.051 = 2.213×`（decode phase，**算式**）；
+tok/s 侧 `45.52 / 20.56 = 2.214×`（**算式**），两条路给出同一个数。
+
+**§2/§3 用的是另一批 3050 数据，先说清关系**：§2 的 3050 全表出自 `wsl-smolvlm-profile.log` /
+`wsl-smolvlm-profile-eager.log`，那批的头部是 `c372420` / 子模块 `4c6e354`，decode phase
+**680.783 / 45.54**（`:35`、`:30`）与 **1511.427 / 20.51**（`:35`、`:30`）。两批的差距：
+graph 档 `680.783 → 681.051`（+0.04%）、eager 档 `1511.427 → 1507.553`（−0.26%）——**两批可比，
+只是 commit 不同**。因此 3050 的 graph/eager 有两个带出处的值：**2.22×**（早前批，§3 的链条用这个）
+与 **2.213×**（同 commit 批，本节用这个）。**不混算**：§3 的 `4.25 = 2.22 × 1.92` 保持原样，
+本节所有比值只用本表这批数。
+
+**一次作废的运行留档**：中间还有一次跑在 `c372420` + 子模块 `d3af617`（父子不匹配，原因是 WSL 上
+一个残留的 `tests/conftest.py` 挡住 `git checkout --`），那次的 eager decode phase 是 **1575.288 ms**。
+它**不在本文任何比值里**，只作为「父/子不匹配时数字会漂 4%」的记录。
+
+### 10.2 CUDA decode 诊断（`wsl-cuda-diag-cpu-vs-device.log`）
+
+- mode B 每步 sync：min 21.563 / **median 21.968** / max 23.040 ms（`:16`）
+- mode A 只 enqueue：`21.852` / `21.926` ms per step（`:24`、`:25`）
+- verdict：`B_median=21.968 ms  A_enqueue=21.852 ms`、**`A_enqueue / B_median = 0.995`**（`:55`、`:56`）
+- device：`device_time_total_ms=175.714`（`:31`）、**`device_time_per_step_ms=21.964`**（`:32`）
+- 事件：`device_events 8144`、`device_events_per_step 1018.0`（`:33`、`:34`）
+- launch：`cudaLaunchKernel count=48 cpu_ms=0.818`（`:35`）、**`cudaGraphLaunch count=8 cpu_ms=6.744`**（`:36`）、
+  `cuLaunchKernel count=40 cpu_ms=0.393`（`:37`）
+
+**判读**：
+
+- `21.968`（wall）≈ `21.964`（device per step），差 0.02% → **图已经把派发完全消掉，墙钟就是设备时间**。
+- `A/B = 0.995`：只 enqueue 反而快 0.5%，**在噪声量级内**——没有可再省的派发，这是同一件事的第二种证法
+  （对照昇腾 B0 前是 0.952、B0 后 1.014，那边 A 与 B 都在 93–94 ms，说明省不掉）。
+- 8 步里只有 **8 次** `cudaGraphLaunch`（`6.744 / 8 = 0.843 ms/step` CPU，**算式**），
+  图外核只剩每步 6 次 `cudaLaunchKernel` + 5 次 `cuLaunchKernel`（`48/8`、`40/8`，**算式**）。
+- 交叉验算：10.1 的 decode phase `681.051 ÷ 31 = 21.970 ms/step`，与诊断的 `21.968` 对得上（差 0.01%；
+  除 31 而不是 32：首 token 由 prefill 产出，见 §8 的分母说明）。
+
+### 10.3 核心对照：一条轨在算，一条轨在等 CPU
+
+| | 每步 wall | 每步 device | device 占比 | device 事件/步 | 每事件 device 时间 |
+|---|---:|---:|---:|---:|---:|
+| **CUDA + CUDA Graph**（3050，fp16，`fa3c94d`） | **21.968 ms** | **21.964 ms** | **约 100%** | **1018** | 21.58 µs |
+| **昇腾 910B2**（eager，B0 之后，bf16） | **93.126 ms** | **5.561 ms** | **约 6%** | **1848** | 3.01 µs |
+
+出处：CUDA 行全部来自 `wsl-cuda-diag-cpu-vs-device.log`（wall `:16`、device `:32`、事件 `:33-34`）；
+昇腾 wall `ascend-diag-cpu-vs-device-b0.log:15`、device 总量 `44.490 ms`（同文件 `:33`）、
+`device event count: 14784`（同文件 `:37`）。
+
+- **占比**：`21.964 / 21.968 = 99.98%`、`5.561 / 93.126 = 6.0%`（**算式**）。
+- **分母 8 步的来路**：ops 段只覆盖 8 步。B0 前那份 `ascend-diag-cpu-vs-device.log` 可反推
+  （`10.473 ms` 总量在 `:40`、`per_step=1.309 ms` 在 `:62`，`10.473 / 1.309 = 8`）；B0 那份没打印
+  `per_step` 列，但有同一个 `14784` 事件数和几乎相同的 device 总量（`44.490` vs `44.683`，−0.4%），
+  按同一窗口折算。CUDA 侧不需要反推，`device_events_per_step` 是脚本直接打印的（`:34`）。
+- **device 时间比**：`21.964 / 5.561 = 3.95×`（**算式**）——同样的 decode 步，910B2 真正在算的时间
+  只有 3050 的 1/3.95。换成 B0 之前的 `44.683 / 8 = 5.59` 则是 `3.93×`（device 时间 B0 前后基本没变）。
+- **每事件 device 时间**：`21.964 / 1018 = 21.58 µs`、`5.561 / 1848 = 3.01 µs`（**算式**）。
+- **事件数比**：`1848 / 1018 = 1.82×`（**算式**）——昇腾每个 decode 步要多下发 1.82 倍的核。
+
+**结论分三级，不许混**：
+
+1. **实测**：CUDA 开图后 `A/B = 0.995`、墙钟 ≈ device 时间，**纯 device-bound**；昇腾 device 只占
+   6%、**94% 在等 CPU**（§9）。
+2. **算式**：昇腾 device 时间比 CUDA 少 **3.95×**，事件数却多 **1.82×**。
+3. **推算（未验证）**：若派发被彻底消掉，昇腾 decode 的**理论下界约 5.56 ms/步**。这**不是预测**——
+   它假定 `update` 的 CPU 成本可忽略、且 1848 个算子能全部进图，两个前提都还没测（§11）。
+   所以**不能写成「昇腾加图能到 ~6 ms/步」**。
+
+**跨卡比值互相印证**：诊断给 `93.126 / 21.968 = 4.24×`（**算式**）；同 commit 的 profiling 给
+`2895.324 / 681.051 = 4.25×`，与 §3 用早前批算出的 `2895.324 / 680.783 = 4.25×` 一致
+（两批 3050 数字只差 0.04–0.26%，所以 §3 的 4.25× / 4.09× 拆分**不改**）。三类独立路径都落在
+4.24–4.25，说明这几次运行可比。**2.22×（与本节 2.213×）都是 3050 自己的 graph/eager 差**，
+不是昇腾加图能拿回的收益。
+
+## 11. 未验证 / 待办
+
+- **昇腾实例已由用户关闭**（2026-12-13，不是故障）：C1 修复版的验证**暂停，恢复开机后继续**；
+  这与「C1 没跑通」「`update` 成本没测」「图收益没测」三件事的结论无关，只是排期。
+- **昇腾 decode 图捕获：未实施，且单层 C1 还没跑通**（工作量 2.5–4.5 人日，**推算**）。
+  C1 首次上卡（`ascend-c1-single-layer.log`，**日志仍在卡上、没取回 Mac，本文未核对原始行号**）：
+  ① 捕获用 `[L0]=256` 定 workspace，应改成 `[S_MAX]=2048`；
+  ② `graph.update()` 报 `The current graph configuration does not support update, Try to capture
+  by setting auto_dispatch_capture=True during capture`；
+  ③ 只 `replay()` 不 `update()` 会挂死——组内定位是 `auto_dispatch_capture=True` 捕获时图里会插一个
+  `ExternalEvent`，它的 `record` 只发生在 `graph.update()` 里，捕获后直接 replay 则该 event 永不 signal，
+  NPU 流永久卡住（**按 API 行为推的定位，修复版未跑，未验证**）。修复版至今未上卡。
+- **`update` 的每步 CPU 成本未测**：C2 每步要给 32 层各下发一次 task update，若 `update` 本身就
+  几十毫秒，图就白做了。这是 C2 的准入闸门，**至今没有实测**。
+- **「每步改 device tensor 再 replay」这条路不成立**：`actual_seq_qlen` / `actual_seq_kvlen` 的
+  schema 是 `SymInt[]?`（host 侧整型数组），吃不了 device tensor，所以 `update` 绕不开。
+  **这是按 API schema 判的，未在本仓日志里复现**。
 - **B0 已完成并实测**（第 9 节），但它只清掉图捕获的前置阻塞，**图捕获本身的收益仍未实测**。
 - **v2 没有 fp32 精度证据**：算子直接报 `561103`（第 8 节），所以 v2 的数值证据只有 bf16/fp16。
 - **B0 的代码已提交**（fork `d3af617` / 父仓库 `fa3c94d`），但本文的 v2+B0 数据来自卡上
@@ -365,16 +480,17 @@ fp32/fp32 **2 passed**（`ascend-b0-parity-fp32.log:14`）；layernorm + multise
 - **`npu_fusion_attention`（v1）能否进 ACL Graph 未验证**：v1 报
   `AclmdlRICaptureEnd error 107025`（流未 join origin stream）；**只有 IFA v2 被验证过**。
 - **flash 路径 `q_len < kv_len` 因果对齐未验证**（WSL / NPU 均无 flash_attn）。
-- **WSL 侧未重测**：WSL 当前不可达（独立事故）。greedy 修复对 CUDA 轨同样生效，所以
-  「WSL 的 P1 之前为什么能过」**仍是未验证**，不是「fp16 没有 tie」这种推断。
+- **WSL 侧 parity 未重跑**：WSL 已恢复（§10.1 的 CUDA profiling 就是在 WSL 上跑的），但恢复后
+  **没有重跑 parity**。greedy 修复对 CUDA 轨同样生效，所以「WSL 的 P1 之前为什么能过」**仍是未验证**，
+  不是「fp16 没有 tie」这种推断。
 - **parity 覆盖面窄**：只覆盖 text-only prefill（P2）与图像 case 的 greedy（P1）；
   **多图 / 长序列 / chunked prefill 未验证**。
-- **本轮没有覆盖的**：Step A（decode 改 IFA v2）的实测是另一批数据、另一轮结论，**不在本文**；
-  本文的 profiling 与 parity 全部是 batch=1 单序列。
+- **本文没有覆盖的**：ACL Graph 的捕获、`update` 成本与图收益（C1/C2，见上）；
+  本文所有 profiling、parity 与诊断全部是 batch=1 单序列。
 - **`ascend-numerics.log` 无头部、commit 未标注**：这份 03:00 的旧日志只能证明
   「decode 的 maxdiff 与本次逐位相同」，不能当成某个 commit 的可复现记录。
 
-## 11. 证据索引
+## 12. 证据索引
 
 **日志清单**（都在 `.bench/2026-12-13/`；`.bench/` 已被 `.gitignore:120` 忽略，本地可回查）
 
@@ -410,6 +526,10 @@ fp32/fp32 **2 passed**（`ascend-b0-parity-fp32.log:14`）；layernorm + multise
 | `ascend-b0-parity-bf16.log` | B0 后 bf16 parity | `:14` `2 passed` |
 | `ascend-b0-parity-fp32.log` | B0 后 fp32 parity | `:14` `2 passed` |
 | `ascend-b0-layernorm.log` | B0 后 layernorm + multiseq | `:15` `20 passed` |
+| `wsl-cuda-profile-graph.log` | 3050 + CUDA Graph profiling（父 `fa3c94d` / 子 `d3af617`） | `:1` 头部；`:25-35` summary |
+| `wsl-cuda-profile-eager.log` | 3050 `--eager` profiling（同 commit） | `:1` 头部；`:25-35` summary |
+| `wsl-cuda-diag-cpu-vs-device.log` | 3050 decode 诊断（同 commit） | `:1` 头部；`:16` mode B；`:24-25` mode A；`:31-37` device/launch；`:55-56` verdict |
+| `ascend-c1-single-layer.log` | C1 单层图捕获（**仍在卡上、未取回 Mac**） | 未核对 |
 
 **逐个数字 → 出处**
 
@@ -447,6 +567,14 @@ fp32/fp32 **2 passed**（`ascend-b0-parity-fp32.log:14`）；layernorm + multise
 | B0 后 mode B median 93.126 ms（B0 前 99.406） | `ascend-diag-cpu-vs-device-b0.log:15`；`ascend-diag-cpu-vs-device.log:16` | 实测 |
 | B0 后 A_enqueue 94.455 / 94.468、比值 1.014 | `ascend-diag-cpu-vs-device-b0.log:19`、`:20`、`:23` | 实测 |
 | v2+B0 decode 2784.041 ms / 11.13 tok/s / total 3413.351 | `ascend-b0-profile-osl32.log:37`、`:32`、`:30` | 实测（runs=5） |
+| 3050 graph：decode phase 681.051 / tok/s 45.52 / total 1484.714 / ttft 803.294 | `wsl-cuda-profile-graph.log:34`、`:29`、`:27`、`:26` | 实测（runs=5，`fa3c94d`） |
+| 3050 `--eager`：decode phase 1507.553 / tok/s 20.56 / total 2316.724 | `wsl-cuda-profile-eager.log:34`、`:29`、`:27` | 实测（runs=5，`fa3c94d`） |
+| 3050 每步 wall 21.968、device 21.964、占比 99.98%、事件 1018/步 | `wsl-cuda-diag-cpu-vs-device.log:16`、`:32`、`:34` | 实测 |
+| 3050 `A_enqueue / B_median = 0.995`、`cudaGraphLaunch` 8 次 / 6.744 ms | 同上 `:56`、`:36` | 实测 |
+| 昇腾 每步 device 5.561（`44.490/8`）、事件 1848/步、占比 6.0% | `ascend-diag-cpu-vs-device-b0.log:33`、`:37`、`:15` | 实测（分母见 §10.3 注） |
+| 3.95× = 21.964/5.561；1.82× = 1848/1018；21.58 µs = 21.964/1018；3.01 µs = 5.561/1848 | 上述各行 | **算式** |
+| 2.213× = 1507.553/681.051（同 commit）；4.24× = 93.126/21.968（诊断跨卡） | 上表两行；§3 的 2.22× 属早前批，不混算 | **算式** |
+| 昇腾理论下界 5.56 ms/步 | 由 5.561 推 | **推算（未验证）** |
 | −6.3%（99.406→93.126）、−3.84%（2895.324→2784.041）、B0 拿回 222.266 ms | 各自相减 | 算式 |
 | 多序列 + decode 三条失败（commit 未标注） | `ascend-numerics.log:22-25` | 实测（无头部，commit 未知） |
 | 3050 parity `2 passed` | `wsl-smolvlm-parity.log:25` | 实测 |

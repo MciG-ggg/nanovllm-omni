@@ -37,6 +37,27 @@ from .smolvlm import SmolVLMForConditionalGeneration
 
 _MODEL_ID = "HuggingFaceTB/SmolVLM-500M-Instruct"
 _DTYPE_ALLOWED = ("bfloat16", "float16", "float32")
+# The fork rejects temperature <= 1e-10. Below this threshold the request is
+# greedy and must not touch the RNG: bf16 can round two logits to an exact
+# tie, and the fork's Gumbel path then picks between them at random.
+_GREEDY_TEMPERATURE = 1e-10
+
+
+def _next_token_ids(
+    logits: Any,
+    temperatures: Any,
+    temperature: float,
+    sample_fn: Any,
+) -> Any:
+    """Deterministic argmax for greedy; the sampler for temperature > 0."""
+    if temperature <= _GREEDY_TEMPERATURE:
+        import torch
+
+        if isinstance(logits, torch.Tensor):
+            return logits.argmax(dim=-1)
+        # MLX arrays spell the reduction axis ``axis``.
+        return logits.argmax(axis=-1)
+    return sample_fn(logits, temperatures)
 
 
 def _vlm_stage(deploy: Any, args: Any, model_class: Any = None) -> Any:
@@ -324,13 +345,9 @@ class SmolVLMStage(StageEngine):
             # Fork scheduler path — mirrors minimind decode_minimind shape.
             stage_runner = self.stage_runner
             config = stage_runner.config
-            # Fork SamplingParams forbids temperature=0 (assert > 1e-10).
-            # Map greedy (temperature=0 from omni params) to the fork's
-            # argmax path: pass temperature=1e-5 so the assert passes but
-            # Gumbel-max still collapses to the same argmax (highest logit
-            # wins). True temperature=0 greedy would require a separate
-            # sampler path; this is enough for the e2e smoke until we
-            # expose the right fork knob.
+            # Fork SamplingParams asserts temperature > 1e-10. The value
+            # is unused on the greedy branch (_next_token_ids takes argmax
+            # without RNG); it only has to be a valid fork value.
             _fork_temp = max(float(temperature), 1e-5)
             fork_sp = ForkSamplingParams(
                 temperature=_fork_temp,
@@ -355,7 +372,9 @@ class SmolVLMStage(StageEngine):
                 )
             else:
                 logits = stage_runner.forward(prefill_ids, prefill_positions, is_prefill)
-            token_ids = stage_runner.sample(logits, temperatures).tolist()
+            token_ids = _next_token_ids(
+                logits, temperatures, temperature, stage_runner.sample
+            ).tolist()
             scheduler.postprocess(seqs, token_ids)
             stage_runner.reset_context()
             generated: list[int] = list(token_ids)
@@ -368,7 +387,9 @@ class SmolVLMStage(StageEngine):
                 decode_ids, decode_positions = stage_runner.prepare_decode(seqs)
                 temperatures = stage_runner.prepare_sample(seqs)
                 logits = stage_runner.forward(decode_ids, decode_positions, is_prefill)
-                token_ids = stage_runner.sample(logits, temperatures).tolist()
+                token_ids = _next_token_ids(
+                    logits, temperatures, temperature, stage_runner.sample
+                ).tolist()
                 scheduler.postprocess(seqs, token_ids)
                 stage_runner.reset_context()
                 generated.extend(token_ids)

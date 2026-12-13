@@ -157,11 +157,6 @@ def _causal_mask(max_q: int, max_kv: int, *, device: torch.device) -> torch.Tens
     return cols > rows + (max_kv - max_q)
 
 
-def _decode_mask(max_kv: int, *, device: torch.device) -> torch.Tensor:
-    """All-False ``[1, max_kv]`` mask: a decode query sees its whole prefix."""
-    return torch.zeros((1, max_kv), dtype=torch.bool, device=device)
-
-
 def _npu_fusion_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -182,10 +177,15 @@ def _npu_fusion_attention(
 
     q_seq = _npu_seq_lengths(q_lens)
     kv_seq = _npu_seq_lengths(kv_lens)
+    mask_kwargs = {}
     if causal:
-        mask = _causal_mask(max(q_lens), max(kv_lens), device=q.device)
-    else:
-        mask = _decode_mask(max(kv_lens), device=q.device)
+        mask_kwargs = {
+            "atten_mask": _causal_mask(max(q_lens), max(kv_lens), device=q.device),
+            "gen_mask_parallel": False,
+        }
+    # Decode has q_len=1 and sees the whole prefix: no mask is the
+    # full-attention mode, and rows are segmented by actual_seq_kvlen.
+    # An all-False SS mask is the card-side alternative if needed.
 
     output = torch_npu.npu_fusion_attention(
         q,
@@ -198,8 +198,7 @@ def _npu_fusion_attention(
         actual_seq_qlen=q_seq,
         actual_seq_kvlen=kv_seq,
         sparse_mode=0,
-        atten_mask=mask,
-        gen_mask_parallel=False,
+        **mask_kwargs,
     )
     return output[0]
 

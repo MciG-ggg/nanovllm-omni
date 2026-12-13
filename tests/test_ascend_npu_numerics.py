@@ -15,7 +15,6 @@ from torch.nn import functional
 
 from nanovllm_omni.backend.ascend_attention import (
     _causal_mask,
-    _decode_mask,
     _npu_fusion_attention,
     _npu_seq_lengths,
     _repeat_kv,
@@ -100,12 +99,6 @@ def test_causal_mask_is_bottom_right_aligned() -> None:
         ]
     )
     assert torch.equal(mask, expected)
-
-
-def test_decode_mask_is_all_false() -> None:
-    mask = _decode_mask(4, device=torch.device("cpu"))
-    assert mask.shape == (1, 4)
-    assert not bool(mask.any())
 
 
 @requires_npu

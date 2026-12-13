@@ -45,10 +45,10 @@ class SmolLM2Attention(nn.Module):
         rms_norm_eps: float = 1e-5,
         rope_theta: float = 100000,
         rope_scaling: dict | None = None,
+        attention_cls: type[nn.Module] | None = None,
     ) -> None:
         super().__init__()
         # Lazy fork imports — see module docstring.
-        from nanovllm.layers.attention import Attention
         from nanovllm.layers.linear import (
             QKVParallelLinear,
             RowParallelLinear,
@@ -87,7 +87,12 @@ class SmolLM2Attention(nn.Module):
             max_position=max_position,
             base=rope_theta,
         )
-        self.attn = Attention(
+        attn_cls = attention_cls
+        if attn_cls is None:
+            from nanovllm.layers.attention import Attention
+
+            attn_cls = Attention
+        self.attn = attn_cls(
             self.num_heads,
             self.head_dim,
             self.scaling,
@@ -141,7 +146,7 @@ class SmolLM2MLP(nn.Module):
 
 
 class SmolLM2DecoderLayer(nn.Module):
-    def __init__(self, config) -> None:
+    def __init__(self, config, attention_cls: type[nn.Module] | None = None) -> None:
         super().__init__()
         from nanovllm.layers.layernorm import RMSNorm
 
@@ -154,6 +159,7 @@ class SmolLM2DecoderLayer(nn.Module):
             head_dim=getattr(config, "head_dim", None),
             rope_theta=getattr(config, "rope_theta", 100000),
             rope_scaling=getattr(config, "rope_scaling", None),
+            attention_cls=attention_cls,
         )
         self.mlp = SmolLM2MLP(
             hidden_size=config.hidden_size,
@@ -185,14 +191,17 @@ class SmolLM2DecoderLayer(nn.Module):
 
 
 class SmolLM2Model(nn.Module):
-    def __init__(self, config) -> None:
+    def __init__(self, config, attention_cls: type[nn.Module] | None = None) -> None:
         super().__init__()
         from nanovllm.layers.embed_head import VocabParallelEmbedding
         from nanovllm.layers.layernorm import RMSNorm
 
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
-            [SmolLM2DecoderLayer(config) for _ in range(config.num_hidden_layers)]
+            [
+                SmolLM2DecoderLayer(config, attention_cls=attention_cls)
+                for _ in range(config.num_hidden_layers)
+            ]
         )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -235,7 +244,7 @@ class SmolLM2ForCausalLM(nn.Module):
         "up_proj": ("gate_up_proj", 1),
     }
 
-    def __init__(self, config) -> None:
+    def __init__(self, config, attention_cls: type[nn.Module] | None = None) -> None:
         super().__init__()
         from nanovllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
         from nanovllm.layers.layernorm import RMSNorm
@@ -245,7 +254,10 @@ class SmolLM2ForCausalLM(nn.Module):
         # ``model.text_model.embed_tokens`` resolve in one dot-walk.
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
-            [SmolLM2DecoderLayer(config) for _ in range(config.num_hidden_layers)]
+            [
+                SmolLM2DecoderLayer(config, attention_cls=attention_cls)
+                for _ in range(config.num_hidden_layers)
+            ]
         )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
@@ -368,8 +380,18 @@ def _resolve_siglip_backbone():
 class SmolVLMModel(nn.Module):
     """Holds vision_model + connector + language_model (mirror of HF keys)."""
 
-    def __init__(self, config) -> None:
+    def __init__(
+        self,
+        config,
+        attention_cls: type[nn.Module] | None = None,
+        vision_attn_implementation: str | None = None,
+    ) -> None:
         super().__init__()
+        if vision_attn_implementation is not None:
+            # The vision tower is plain transformers. NPU gets eager
+            # attention (matmul + softmax) so it does not depend on an
+            # SDPA/flash backend being registered for torch.npu.
+            config.vision_config._attn_implementation = vision_attn_implementation
         # Lazy + patchable: construction calls ``_resolve_siglip_backbone()``
         # each time so tests can ``monkeypatch.setattr(module,
         # "_resolve_siglip_backbone", lambda: MagicMock)`` without
@@ -378,7 +400,7 @@ class SmolVLMModel(nn.Module):
         self.connector = SmolVLMConnector(config)
         # HF key prefix is ``model.text_model.*`` (SmolVLM wraps a SmolLM2
         # text backbone under that name, not ``language_model``).
-        self.text_model = SmolLM2ForCausalLM(config.text_config)
+        self.text_model = SmolLM2ForCausalLM(config.text_config, attention_cls=attention_cls)
 
 
 class SmolVLMForConditionalGeneration(nn.Module):
@@ -391,7 +413,12 @@ class SmolVLMForConditionalGeneration(nn.Module):
     to pick it up (see ``_resolve_packed_modules_mapping``).
     """
 
-    def __init__(self, config) -> None:
+    def __init__(
+        self,
+        config,
+        attention_cls: type[nn.Module] | None = None,
+        vision_attn_implementation: str | None = None,
+    ) -> None:
         super().__init__()
         from nanovllm.layers.embed_head import ParallelLMHead
 
@@ -414,7 +441,11 @@ class SmolVLMForConditionalGeneration(nn.Module):
         # hf_config = self.config.hf_config; after Config.__post_init__
         # it is already the mounted text_config Proxy that SmolVLM passes
         # via model.config assignment in Config.__post_init__.)
-        self.model = SmolVLMModel(config)
+        self.model = SmolVLMModel(
+            config,
+            attention_cls=attention_cls,
+            vision_attn_implementation=vision_attn_implementation,
+        )
         text_config = config.text_config
         self.lm_head = ParallelLMHead(text_config.vocab_size, text_config.hidden_size)
         if getattr(text_config, "tie_word_embeddings", False):

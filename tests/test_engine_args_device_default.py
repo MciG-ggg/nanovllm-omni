@@ -8,6 +8,8 @@ on CPU -- which is what bit SD-Turbo on the 4 GB card earlier.
 """
 
 import builtins
+import sys
+import types
 
 from nanovllm_omni.config import params
 from nanovllm_omni.config.params import OmniEngineArgs
@@ -17,12 +19,20 @@ def test_device_default_prefers_cuda_when_available():
     args = OmniEngineArgs()
     # Whatever the host has, the default must be one of the two valid
     # backends; never the legacy ``None``.
-    assert args.device in {"cuda", "cpu"}
+    assert args.device in {"cuda", "npu", "cpu"}
     try:
         import torch
     except ImportError:
         return  # no torch -> default fell back to cpu, nothing more to assert
-    expected = "cuda" if torch.cuda.is_available() else "cpu"
+    if torch.cuda.is_available():
+        expected = "cuda"
+    else:
+        try:
+            import torch_npu  # noqa: F401
+        except ImportError:
+            expected = "cpu"
+        else:
+            expected = "npu" if torch.npu.is_available() else "cpu"
     assert args.device == expected
 
 
@@ -48,3 +58,27 @@ def test_default_device_helper_falls_back_without_torch(monkeypatch):
 
     monkeypatch.setattr(builtins, "__import__", fake_import)
     assert params._default_device() == "cpu"
+
+
+def test_default_device_helper_prefers_npu_over_cpu(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setitem(sys.modules, "torch_npu", types.ModuleType("torch_npu"))
+    monkeypatch.setattr(
+        torch, "npu", types.SimpleNamespace(is_available=lambda: True), raising=False
+    )
+
+    assert params._default_device() == "npu"
+
+
+def test_default_device_helper_keeps_cuda_ahead_of_npu(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setitem(sys.modules, "torch_npu", types.ModuleType("torch_npu"))
+    monkeypatch.setattr(
+        torch, "npu", types.SimpleNamespace(is_available=lambda: True), raising=False
+    )
+
+    assert params._default_device() == "cuda"

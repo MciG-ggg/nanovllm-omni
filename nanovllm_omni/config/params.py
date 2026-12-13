@@ -8,14 +8,22 @@ def _default_device() -> str:
 
     Lazy torch import: ``config/params.py`` is imported by stages and
     entrypoints that may not have torch installed yet, so we never let a
-    top-level ``import torch`` settle here. Returns ``"cpu"`` if torch
-    is missing or CUDA is unavailable.
+    top-level ``import torch`` settle here. Order: cuda, npu, cpu.
+    ``mps`` is intentionally absent: this value feeds the fork device
+    string, and the fork has no MPS execution path. Returns ``"cpu"``
+    when torch is missing or no accelerator is available.
     """
     try:
         import torch  # noqa: PLC0415 -- lazy by design
     except ImportError:
         return "cpu"
-    return "cuda" if torch.cuda.is_available() else "cpu"
+    if torch.cuda.is_available():
+        return "cuda"
+    try:
+        import torch_npu  # noqa: F401, PLC0415 -- registers torch.npu
+    except ImportError:
+        return "cpu"
+    return "npu" if torch.npu.is_available() else "cpu"
 
 
 type OmniPromptType = str | dict[str, Any]

@@ -73,6 +73,7 @@ def main() -> None:
     )
     parser.add_argument("--max-new-tokens", type=int, default=128)
     parser.add_argument("--device", default=None)
+    parser.add_argument("--backend", default=None, help="torch / ascend / mlx-vlm")
     parser.add_argument(
         "--allow-download", action="store_true", help="allow Hub download (default: local-only)"
     )
@@ -91,7 +92,8 @@ def main() -> None:
     }
     if Path(args.model).is_dir():
         extra["checkpoint_path"] = args.model
-    omni = Omni(args.model, device=args.device, extra=extra)
+    backend_kwargs = {} if args.backend is None else {"backend": args.backend}
+    omni = Omni(args.model, device=args.device, **backend_kwargs, extra=extra)
     sp_extra: dict[str, Any] = {
         "images": [image],
         "max_new_tokens": args.max_new_tokens,

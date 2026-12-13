@@ -27,6 +27,7 @@ below is the same on both tracks.
 
 from __future__ import annotations
 
+import functools
 from typing import Any
 
 from nanovllm_omni.engine.stage_engine import StageEngine
@@ -153,7 +154,9 @@ class SmolVLMStage(StageEngine):
             )
         self.dtype = dtype_str
         model_id = getattr(args, "model", None) or _MODEL_ID
-        backend_name = str(getattr(args, "backend", None) or extra.get("backend", "torch"))
+        # ``None`` keeps the registry default: torch on CUDA/Mac, ascend
+        # when torch.npu is live. An explicit ``args.backend`` still wins.
+        backend_name = getattr(args, "backend", None) or extra.get("backend")
         backend_kwargs: dict[str, Any] = {"dtype": dtype_str}
         if not get_backend(backend_name).capabilities.dense_kv:
             # ``args.device`` is a torch knob and reads "cpu" on a host
@@ -205,10 +208,12 @@ class SmolVLMStage(StageEngine):
         # the fork default (512) sends every image decode step to the
         # eager path. 2048 covers one image plus 512 generated tokens.
         config.graph_max_seq_len = 2048
-        self.stage_runner = backend.make_stage_runner(
-            model_class=model_class or SmolVLMForConditionalGeneration,
-            config=config,
-        )
+        model_cls = model_class or SmolVLMForConditionalGeneration
+        if backend.name == "ascend":
+            # Plain transformers vision tower: eager attention avoids an
+            # SDPA/flash backend dependency on torch.npu.
+            model_cls = functools.partial(model_cls, vision_attn_implementation="eager")
+        self.stage_runner = backend.make_stage_runner(model_class=model_cls, config=config)
         self.model = self.stage_runner.model
         self.model.eval()
 

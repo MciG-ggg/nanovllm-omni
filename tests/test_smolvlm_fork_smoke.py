@@ -106,6 +106,43 @@ def test_smolvlm_packed_modules_mapping():
     assert not hasattr(SmolVLMForConditionalGeneration, "packed_modules_mapping")
 
 
+def test_smolvlm_attention_seam_skips_the_fork_triton_module(monkeypatch):
+    """``attention_cls`` must replace the fork Attention without importing it."""
+    from unittest.mock import MagicMock
+
+    from torch import nn
+
+    class DummyAttention(nn.Module):
+        def __init__(self, num_heads, head_dim, scale, num_kv_heads) -> None:
+            super().__init__()
+            self.num_heads = num_heads
+            self.head_dim = head_dim
+            self.scale = scale
+            self.num_kv_heads = num_kv_heads
+
+    config = _mock_smolvlm_config()
+    monkeypatch.setattr(
+        "nanovllm_omni.models.smolvlm.smolvlm._resolve_siglip_backbone",
+        lambda: MagicMock(),
+    )
+    # A ``None`` entry makes ``import nanovllm.layers.attention`` fail.
+    monkeypatch.setitem(sys.modules, "nanovllm.layers.attention", None)
+
+    model = SmolVLMForConditionalGeneration(
+        config,
+        attention_cls=DummyAttention,
+        vision_attn_implementation="eager",
+    )
+
+    first = model.model.text_model.layers[0].self_attn.attn
+    second = model.model.text_model.layers[1].self_attn.attn
+    assert isinstance(first, DummyAttention)
+    assert (first.num_heads, first.head_dim, first.num_kv_heads) == (9, 64, 3)
+    assert isinstance(second, DummyAttention)
+    assert second is not first
+    assert config.vision_config._attn_implementation == "eager"
+
+
 def test_smolvlm_connector_shape():
     """Connector wraps a Linear under ``proj`` to mirror HF key path."""
     config = _mock_smolvlm_config()

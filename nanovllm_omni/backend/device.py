@@ -25,4 +25,19 @@ def default_torch_device() -> str:
     return "cpu"
 
 
-__all__ = ["default_torch_device"]
+def disable_dynamo_for_device(device: str) -> None:
+    """Disable ``torch.compile`` on Ascend NPU.
+
+    The fork decorates layernorm/activation/rotary/sampler with
+    ``torch.compile``. Inductor on NPU needs ``triton-ascend``'s
+    ``triton_key``; the stock PyPI triton does not provide it. Until
+    ``triton-ascend`` is installed and verified, NPU runs eager.
+    """
+    if device != "npu":
+        return
+    import torch
+
+    torch._dynamo.config.disable = True
+
+
+__all__ = ["default_torch_device", "disable_dynamo_for_device"]

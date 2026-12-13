@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
-from nanovllm_omni.backend.device import default_torch_device
+from nanovllm_omni.backend.device import default_torch_device, disable_dynamo_for_device
 from nanovllm_omni.backend.torch_backend import TorchBackend
 from nanovllm_omni.engine import stage_runner
+
+REPO = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
@@ -55,6 +58,34 @@ def test_default_device_is_cpu_without_npu(monkeypatch):
     assert default_torch_device() == "cpu"
 
 
+def test_disable_dynamo_only_applies_to_npu(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch._dynamo.config, "disable", False)
+
+    disable_dynamo_for_device("cuda")
+    assert torch._dynamo.config.disable is False
+
+    disable_dynamo_for_device("npu")
+    assert torch._dynamo.config.disable is True
+
+
+def test_npu_dynamo_disable_skips_the_compile_backend(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch._dynamo.config, "disable", False)
+    disable_dynamo_for_device("npu")
+
+    def exploding_backend(gm, example_inputs):
+        raise AssertionError("inductor ran despite dynamo being disabled")
+
+    @torch.compile(backend=exploding_backend)
+    def add_one(x):
+        return x + 1
+
+    assert add_one(torch.tensor(1)).item() == 2
+
+
 def test_npu_capabilities_disable_graph_only_for_npu():
     npu_caps = TorchBackend(device="npu").capabilities
     cuda_caps = TorchBackend(device="cuda").capabilities
@@ -71,6 +102,9 @@ class _FakeRunner:
 
 
 def test_npu_stage_runner_forces_eager_and_forwards_device(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch._dynamo.config, "disable", False)
     monkeypatch.setattr(stage_runner, "StageRunner", _FakeRunner)
     config = types.SimpleNamespace(enforce_eager=False)
 
@@ -78,6 +112,7 @@ def test_npu_stage_runner_forces_eager_and_forwards_device(monkeypatch):
 
     assert config.enforce_eager is True
     assert runner.kwargs["device"] == "npu"
+    assert torch._dynamo.config.disable is True
 
 
 def test_cuda_stage_runner_keeps_previous_arguments(monkeypatch):
@@ -88,6 +123,56 @@ def test_cuda_stage_runner_keeps_previous_arguments(monkeypatch):
 
     assert config.enforce_eager is False
     assert "device" not in runner.kwargs
+
+
+def test_npu_make_config_derives_num_blocks(monkeypatch):
+    fake = types.SimpleNamespace(
+        max_model_len=4096,
+        kvcache_block_size=256,
+        max_num_seqs=4,
+        num_blocks=None,
+    )
+    monkeypatch.setattr(stage_runner, "get_stage_config", lambda *a, **k: fake)
+
+    config = TorchBackend(device="npu").make_config("model")
+
+    assert config.num_blocks == (4096 // 256) * 4
+
+
+def test_cuda_make_config_keeps_automatic_sizing(monkeypatch):
+    fake = types.SimpleNamespace(
+        max_model_len=4096,
+        kvcache_block_size=256,
+        max_num_seqs=4,
+        num_blocks=None,
+    )
+    monkeypatch.setattr(stage_runner, "get_stage_config", lambda *a, **k: fake)
+
+    config = TorchBackend(device="cuda").make_config("model")
+
+    assert config.num_blocks is None
+
+
+def test_ascend_stage_runner_disables_dynamo(monkeypatch):
+    import torch
+
+    from nanovllm_omni.backend import ascend_attention, ascend_backend
+
+    monkeypatch.setattr(torch._dynamo.config, "disable", False)
+    monkeypatch.setitem(sys.modules, "torch_npu", types.ModuleType("torch_npu"))
+    monkeypatch.setattr(stage_runner, "StageRunner", _FakeRunner)
+    monkeypatch.setattr(ascend_attention, "configure", lambda **kwargs: None)
+    config = types.SimpleNamespace(
+        max_num_seqs=1,
+        max_model_len=256,
+        kvcache_block_size=256,
+        enforce_eager=False,
+    )
+
+    runner = ascend_backend.AscendBackend().make_stage_runner(object, config)
+
+    assert torch._dynamo.config.disable is True
+    assert runner.kwargs["device"] == "npu"
 
 
 def _capture_dist_init(monkeypatch, device: str) -> dict:
@@ -138,3 +223,17 @@ def test_the_fork_uses_the_same_helper(monkeypatch):
     assert dist_env.dist_backend_for_device("cpu") == "gloo"
     monkeypatch.setenv("NANOVLLM_RENDEZVOUS_URL", "tcp://127.0.0.1:2555")
     assert dist_env.rendezvous_url() == "tcp://127.0.0.1:2555"
+
+
+def test_end2end_example_exposes_a_backend_switch():
+    import subprocess
+
+    result = subprocess.run(
+        [sys.executable, "examples/offline_inference/minimind_o/end2end.py", "--help"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert "--backend" in result.stdout

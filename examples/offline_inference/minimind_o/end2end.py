@@ -27,6 +27,7 @@ def main() -> None:
     parser.add_argument("--prompt", default="你好，请用一句话介绍你自己。")
     parser.add_argument("--max-tokens", type=int, default=None)
     parser.add_argument("--device", default=None)
+    parser.add_argument("--backend", default=None, help="torch / ascend / mlx / mlx-vlm")
     parser.add_argument("--deploy-config", default=None)
     parser.add_argument("--out", default="audio.wav")
     args = parser.parse_args()
@@ -37,7 +38,8 @@ def main() -> None:
     if args.deploy_config:
         extra["deploy_config_path"] = args.deploy_config
 
-    omni = Omni(args.model, device=args.device, **extra)
+    backend_kwargs = {} if args.backend is None else {"backend": args.backend}
+    omni = Omni(args.model, device=args.device, **backend_kwargs, **extra)
 
     kwargs: dict[str, object] = {}
     if args.max_tokens is not None:

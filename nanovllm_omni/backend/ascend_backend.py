@@ -58,6 +58,12 @@ class AscendBackend:
         """Build the fork-backed runner with Ascend attention bound in."""
         import torch_npu  # noqa: F401
 
+        from .device import disable_dynamo_for_device
+
+        # Inductor on NPU needs triton-ascend's triton_key; the stock
+        # PyPI triton lacks it, so the NPU path runs eager until that is
+        # installed and verified.
+        disable_dynamo_for_device(self.device)
         from ..engine.stage_runner import StageRunner
         from .ascend_attention import AscendAttention, configure
 

@@ -55,13 +55,22 @@ class TorchBackend:
         # The fork Config has no ``device`` field; ModelRunner selects CUDA
         # during initialization, so discard this backend option here.
         kwargs.pop("device", None)
-        return get_stage_config(model_path, **kwargs)
+        config = get_stage_config(model_path, **kwargs)
+        if self.device == "npu":
+            # The fork sizes paged KV from CUDA memory stats. NPU needs a
+            # deterministic block count, same derivation as AscendBackend.
+            blocks_per_sequence = -(-config.max_model_len // config.kvcache_block_size)
+            config.num_blocks = blocks_per_sequence * config.max_num_seqs
+        return config
 
     def make_stage_runner(self, model_class: type, config: Any) -> Any:
         """Build the fork-backed runner for one stage."""
         from ..engine.stage_runner import StageRunner
 
         if self.device == "npu":
+            from .device import disable_dynamo_for_device
+
+            disable_dynamo_for_device(self.device)
             # CUDA Graph capture is CUDA-only; the npu path is eager-only.
             config.enforce_eager = True
             return StageRunner(model_class=model_class, config=config, device=self.device)

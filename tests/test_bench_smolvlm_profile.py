@@ -78,6 +78,21 @@ def test_profile_totals_split_out_one_time_events():
     )
 
 
+def test_top_cpu_ops_sorts_by_cpu_time():
+    tool = _load_tool()
+    events = [
+        SimpleNamespace(
+            key="a", count=1, self_cpu_time_total=3000.0, self_device_time_total=1000.0
+        ),
+        SimpleNamespace(key="b", count=2, self_cpu_time_total=5000.0),
+    ]
+
+    rows = tool._top_cpu_ops(SimpleNamespace(key_averages=lambda: events))
+
+    assert [row[0] for row in rows] == ["b", "a"]
+    assert rows[0][2] == 5.0
+
+
 def test_cli_exposes_the_required_flags():
     result = subprocess.run(
         [sys.executable, "tools/bench_smolvlm_profile.py", "--help"],

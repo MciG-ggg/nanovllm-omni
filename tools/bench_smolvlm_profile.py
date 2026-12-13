@@ -256,6 +256,23 @@ def _top_ops(prof: Any, limit: int = 20) -> list[tuple[str, int, float, float]]:
     return rows[:limit]
 
 
+def _top_cpu_ops(prof: Any, limit: int = 15) -> list[tuple[str, int, float, float]]:
+    rows: list[tuple[str, int, float, float]] = []
+    for event in prof.key_averages():
+        cpu_ms = float(getattr(event, "self_cpu_time_total", 0.0)) / 1000.0
+        if cpu_ms <= 0.0:
+            continue
+        device_ms = 0.0
+        for attr in ("self_device_time_total", "self_npu_time_total", "self_cuda_time_total"):
+            value = getattr(event, attr, None)
+            if value:
+                device_ms = float(value) / 1000.0
+                break
+        rows.append((str(event.key), int(event.count), cpu_ms, device_ms))
+    rows.sort(key=lambda row: row[2], reverse=True)
+    return rows[:limit]
+
+
 def _profile_totals(prof: Any) -> dict[str, float]:
     """CPU/device totals and the one-time part of each.
 
@@ -343,6 +360,9 @@ def _run_profile(
     print("  top ops by self device time:")
     for name, count, device_ms, cpu_ms in _top_ops(prof):
         print(f"    {device_ms:10.3f} ms  x{count:<6} cpu={cpu_ms:9.3f} ms  {name}")
+    print("  top ops by self CPU time:")
+    for name, count, cpu_ms, device_ms in _top_cpu_ops(prof):
+        print(f"    {cpu_ms:10.3f} ms  x{count:<6} device={device_ms:9.3f} ms  {name}")
     return trace_path
 
 

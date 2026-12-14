@@ -58,32 +58,31 @@ def test_default_device_is_cpu_without_npu(monkeypatch):
     assert default_torch_device() == "cpu"
 
 
-def test_disable_dynamo_only_applies_to_npu(monkeypatch):
+def test_disable_dynamo_only_applies_to_npu():
     import torch
 
-    monkeypatch.setattr(torch._dynamo.config, "disable", False)
+    with torch._dynamo.config.patch(disable=False):
+        disable_dynamo_for_device("cuda")
+        assert torch._dynamo.config.disable is False
 
-    disable_dynamo_for_device("cuda")
-    assert torch._dynamo.config.disable is False
-
-    disable_dynamo_for_device("npu")
-    assert torch._dynamo.config.disable is True
+        disable_dynamo_for_device("npu")
+        assert torch._dynamo.config.disable is True
 
 
-def test_npu_dynamo_disable_skips_the_compile_backend(monkeypatch):
+def test_npu_dynamo_disable_skips_the_compile_backend():
     import torch
 
-    monkeypatch.setattr(torch._dynamo.config, "disable", False)
-    disable_dynamo_for_device("npu")
+    with torch._dynamo.config.patch(disable=False):
+        disable_dynamo_for_device("npu")
 
-    def exploding_backend(gm, example_inputs):
-        raise AssertionError("inductor ran despite dynamo being disabled")
+        def exploding_backend(gm, example_inputs):
+            raise AssertionError("inductor ran despite dynamo being disabled")
 
-    @torch.compile(backend=exploding_backend)
-    def add_one(x):
-        return x + 1
+        @torch.compile(backend=exploding_backend)
+        def add_one(x):
+            return x + 1
 
-    assert add_one(torch.tensor(1)).item() == 2
+        assert add_one(torch.tensor(1)).item() == 2
 
 
 def test_npu_capabilities_disable_graph_only_for_npu():
@@ -104,15 +103,15 @@ class _FakeRunner:
 def test_npu_stage_runner_forces_eager_and_forwards_device(monkeypatch):
     import torch
 
-    monkeypatch.setattr(torch._dynamo.config, "disable", False)
     monkeypatch.setattr(stage_runner, "StageRunner", _FakeRunner)
     config = types.SimpleNamespace(enforce_eager=False)
 
-    runner = TorchBackend(device="npu").make_stage_runner(object, config)
+    with torch._dynamo.config.patch(disable=False):
+        runner = TorchBackend(device="npu").make_stage_runner(object, config)
 
-    assert config.enforce_eager is True
-    assert runner.kwargs["device"] == "npu"
-    assert torch._dynamo.config.disable is True
+        assert config.enforce_eager is True
+        assert runner.kwargs["device"] == "npu"
+        assert torch._dynamo.config.disable is True
 
 
 def test_cuda_stage_runner_keeps_previous_arguments(monkeypatch):
@@ -158,7 +157,6 @@ def test_ascend_stage_runner_disables_dynamo(monkeypatch):
 
     from nanovllm_omni.backend import ascend_attention, ascend_backend
 
-    monkeypatch.setattr(torch._dynamo.config, "disable", False)
     monkeypatch.setitem(sys.modules, "torch_npu", types.ModuleType("torch_npu"))
     monkeypatch.setattr(stage_runner, "StageRunner", _FakeRunner)
     monkeypatch.setattr(ascend_attention, "configure", lambda **kwargs: None)
@@ -169,10 +167,11 @@ def test_ascend_stage_runner_disables_dynamo(monkeypatch):
         enforce_eager=False,
     )
 
-    runner = ascend_backend.AscendBackend().make_stage_runner(object, config)
+    with torch._dynamo.config.patch(disable=False):
+        runner = ascend_backend.AscendBackend().make_stage_runner(object, config)
 
-    assert torch._dynamo.config.disable is True
-    assert runner.kwargs["device"] == "npu"
+        assert torch._dynamo.config.disable is True
+        assert runner.kwargs["device"] == "npu"
 
 
 def _capture_dist_init(monkeypatch, device: str) -> dict:

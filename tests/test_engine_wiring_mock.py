@@ -47,7 +47,7 @@ def test_stage_runner_lifecycle_methods() -> None:
         assert callable(getattr(stage_runner, name)), f"StageRunner.{name} is not callable"
 
 
-def test_stage_runner_constructs_with_mocked_runner() -> None:
+def test_stage_runner_constructs_with_mocked_runner(monkeypatch) -> None:
     """StageRunner.__init__ accepts (model_class, config, rank=0).
 
     We mock ModelRunner so the constructor never hits CUDA / triton.
@@ -60,9 +60,12 @@ def test_stage_runner_constructs_with_mocked_runner() -> None:
     fake_mr.return_value.run_model = mock.MagicMock(
         return_value=mock.MagicMock(name="logits"),
     )
-    sys.modules["nanovllm.engine.model_runner"] = mock.MagicMock(ModelRunner=fake_mr)
-    sys.modules["nanovllm.layers.sampler"] = mock.MagicMock()
-    sys.modules["nanovllm.layers.sampler"].Sampler = mock.MagicMock(name="Sampler")
+    fake_sampler = mock.MagicMock()
+    fake_sampler.Sampler = mock.MagicMock(name="Sampler")
+    monkeypatch.setitem(
+        sys.modules, "nanovllm.engine.model_runner", mock.MagicMock(ModelRunner=fake_mr)
+    )
+    monkeypatch.setitem(sys.modules, "nanovllm.layers.sampler", fake_sampler)
 
     model_class = mock.MagicMock(name="ModelClass")
     config = mock.MagicMock(name="Config")
@@ -73,7 +76,7 @@ def test_stage_runner_constructs_with_mocked_runner() -> None:
     assert fake_mr.called, "StageRunner.__init__ did not invoke ModelRunner"
 
 
-def test_forward_calls_underlying_runner() -> None:
+def test_forward_calls_underlying_runner(monkeypatch) -> None:
     """StageRunner.forward delegates to ModelRunner.run_model."""
     stage_runner_cls = _get_stage_runner()
     if stage_runner_cls is None:
@@ -83,9 +86,12 @@ def test_forward_calls_underlying_runner() -> None:
     fake_mr.return_value.run_model = mock.MagicMock(
         return_value=mock.MagicMock(name="logits"),
     )
-    sys.modules["nanovllm.engine.model_runner"] = mock.MagicMock(ModelRunner=fake_mr)
-    sys.modules["nanovllm.layers.sampler"] = mock.MagicMock()
-    sys.modules["nanovllm.layers.sampler"].Sampler = mock.MagicMock(name="Sampler")
+    fake_sampler = mock.MagicMock()
+    fake_sampler.Sampler = mock.MagicMock(name="Sampler")
+    monkeypatch.setitem(
+        sys.modules, "nanovllm.engine.model_runner", mock.MagicMock(ModelRunner=fake_mr)
+    )
+    monkeypatch.setitem(sys.modules, "nanovllm.layers.sampler", fake_sampler)
 
     model_class = mock.MagicMock(name="ModelClass")
     config = mock.MagicMock(name="Config")

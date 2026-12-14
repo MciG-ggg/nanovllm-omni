@@ -33,8 +33,15 @@ def _config() -> SimpleNamespace:
 
 
 def test_first_layer_matches_post_norm_reference() -> None:
+    torch.manual_seed(0)
     config = _config()
     layer = SmolLM2DecoderLayer(config, attention_cls=_DummyAttention)
+    # This layer is built without loading a checkpoint, so its custom
+    # parallel linears keep their empty init. Fill every parameter so the
+    # test cannot inherit NaN/inf from uninitialised memory.
+    with torch.no_grad():
+        for parameter in layer.parameters():
+            parameter.normal_(0.0, 0.02)
     positions = torch.arange(5)
     hidden = torch.randn(5, config.hidden_size)
 

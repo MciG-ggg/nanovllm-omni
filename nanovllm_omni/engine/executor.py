@@ -65,15 +65,12 @@ class PipelineExecutor:
         """Run one request on the calling thread (``Omni`` path)."""
         request_id = self.submit_request(prompt, sampling)
         while True:
-            item = self.take_completed(request_id)
+            item, unfinished = self._take_completed_or_unfinished(request_id)
             if item is not None:
                 return item.payload, item.stage_ms
-            self.step_once()
-            item = self.take_completed(request_id)
-            if item is not None:
-                return item.payload, item.stage_ms
-            if not self.has_unfinished():
+            if not unfinished:
                 raise RuntimeError(f"request {request_id!r} never finished")
+            self.step_once()
 
     def submit_request(
         self,
@@ -97,6 +94,27 @@ class PipelineExecutor:
     def take_completed(self, request_id: str) -> Any | None:
         with self._lock:
             return self._completed.pop(request_id, None)
+
+    def _take_many_or_unfinished(self, request_ids: list[str]) -> tuple[dict[str, Any], bool]:
+        """Pop completions and report in-flight status under one lock.
+
+        ``take_completed`` followed by ``has_unfinished`` is not atomic:
+        another caller's step can finish this request between the two
+        calls, so the caller sees "nothing in flight" and raises although
+        its completion is already buffered. Keep both reads under the same
+        lock so a request is either completed or still in flight.
+        """
+        with self._lock:
+            found: dict[str, Any] = {}
+            for request_id in request_ids:
+                item = self._completed.pop(request_id, None)
+                if item is not None:
+                    found[request_id] = item
+            return found, bool(self._runner.has_unfinished())
+
+    def _take_completed_or_unfinished(self, request_id: str) -> tuple[Any | None, bool]:
+        found, unfinished = self._take_many_or_unfinished([request_id])
+        return found.get(request_id), unfinished
 
     def drain_completed(self) -> list[Any]:
         with self._lock:
@@ -130,24 +148,16 @@ class PipelineExecutor:
             raise
         results: dict[str, tuple[Any, dict[str, float]]] = {}
         while len(results) < len(request_ids):
-            for request_id in request_ids:
-                if request_id in results:
-                    continue
-                item = self.take_completed(request_id)
-                if item is not None:
-                    results[request_id] = (item.payload, item.stage_ms)
+            missing = [rid for rid in request_ids if rid not in results]
+            found, unfinished = self._take_many_or_unfinished(missing)
+            for request_id, item in found.items():
+                results[request_id] = (item.payload, item.stage_ms)
             if len(results) == len(request_ids):
                 break
-            self.step_once()
-            for request_id in request_ids:
-                if request_id in results:
-                    continue
-                item = self.take_completed(request_id)
-                if item is not None:
-                    results[request_id] = (item.payload, item.stage_ms)
-            if len(results) < len(request_ids) and not self.has_unfinished():
+            if not unfinished:
                 missing = [rid for rid in request_ids if rid not in results]
                 raise RuntimeError(f"requests never finished: {missing}")
+            self.step_once()
         return [results[request_id] for request_id in request_ids]
 
     async def submit(

@@ -89,7 +89,7 @@ def _build_sampling(family: str, args: argparse.Namespace) -> Any:
         img = Image.new("RGB", (w, h))
         img.putdata(px)
         extra["images"] = [img]
-        extra["max_new_tokens"] = args.max_new_tokens
+        return SamplingParams(max_tokens=args.max_new_tokens, extra=extra)
     elif family == "sd_turbo":
         extra["num_inference_steps"] = args.steps
     elif family == "smolvla":

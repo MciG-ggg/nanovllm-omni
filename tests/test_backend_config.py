@@ -8,6 +8,9 @@ and the deploy YAML can override it per stage.
 
 from __future__ import annotations
 
+import subprocess
+import sys
+
 import pytest
 
 from nanovllm_omni.config.params import OmniEngineArgs
@@ -18,9 +21,42 @@ def test_the_default_is_each_stage_s_own_choice() -> None:
     assert OmniEngineArgs("x").backend is None
 
 
-@pytest.mark.parametrize("name", ["torch", "mlx", "mlx-vlm"])
+@pytest.mark.parametrize("name", ["torch", "mlx"])
 def test_a_registered_backend_is_accepted(name: str) -> None:
     assert OmniEngineArgs("x", backend=name).backend == name
+
+
+def test_mlx_vlm_is_rejected_with_a_migration_hint() -> None:
+    with pytest.raises(ValueError, match="use 'mlx'"):
+        OmniEngineArgs("smolvlm", backend="mlx-vlm")
+
+
+def test_mlx_vlm_rejection_does_not_depend_on_a_prior_model_import() -> None:
+    """A clean process has not imported any model family; the error must still be clear."""
+    code = (
+        "from nanovllm_omni.config.params import OmniEngineArgs\n"
+        "try:\n"
+        "    OmniEngineArgs('smolvlm', backend='mlx-vlm')\n"
+        "except ValueError as exc:\n"
+        "    assert \"use 'mlx'\" in str(exc), exc\n"
+        "else:\n"
+        "    raise SystemExit('expected ValueError')\n"
+    )
+
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_mlx_backend_is_accepted_in_a_clean_process() -> None:
+    code = (
+        "from nanovllm_omni.config.params import OmniEngineArgs\n"
+        "assert OmniEngineArgs('smolvlm', backend='mlx').backend == 'mlx'\n"
+    )
+
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+
+    assert result.returncode == 0, result.stderr
 
 
 def test_an_unknown_backend_fails_at_the_argument_boundary() -> None:
@@ -33,15 +69,15 @@ def test_the_deploy_yaml_carries_a_backend(tmp_path) -> None:
     path.write_text(
         "stages:\n"
         "  - name: vlm\n"
-        "    backend: mlx-vlm\n"
+        "    backend: mlx\n"
         "    default_sampling_params:\n"
-        "      max_new_tokens: 32\n"
+        "      max_tokens: 32\n"
     )
 
     stage = load_deploy_config(path).stages[0]
 
-    assert stage.backend == "mlx-vlm"
-    assert stage.default_sampling_params == {"max_new_tokens": 32}
+    assert stage.backend == "mlx"
+    assert stage.default_sampling_params == {"max_tokens": 32}
 
 
 def test_a_deploy_stage_without_a_backend_leaves_it_open() -> None:
@@ -60,5 +96,5 @@ def test_the_declared_backend_wins_over_the_extra_escape_hatch() -> None:
     args = OmniEngineArgs("x", backend="mlx")
 
     assert _stage_backend(args, {"backend": "torch"}) == "mlx"
-    assert _stage_backend(OmniEngineArgs("x"), {"backend": "mlx-vlm"}) == "mlx-vlm"
+    assert _stage_backend(OmniEngineArgs("x"), {"backend": "ascend"}) == "ascend"
     assert _stage_backend(OmniEngineArgs("x"), {}) == "torch"

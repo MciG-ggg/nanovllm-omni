@@ -49,8 +49,17 @@ def test_deploy_yaml_schema_locked():
     stages = cfg["stages"]
     assert len(stages) == 1
     assert stages[0]["name"] == "vlm"
-    # max_new_tokens is the one knob callers actually tune.
-    assert "max_new_tokens" in stages[0]["default_sampling_params"]
+    # max_tokens is the one knob callers actually tune.
+    params = stages[0]["default_sampling_params"]
+    assert params["max_tokens"] == 512
+    assert "max_new_tokens" not in params
+
+
+def test_legacy_max_new_tokens_key_is_rejected() -> None:
+    from nanovllm_omni.engine.runner import PipelineRunner
+
+    with pytest.raises(ValueError, match="use 'max_tokens'"):
+        PipelineRunner._stage_sampling(None, {"max_new_tokens": 512}, None)
 
 
 def test_vlm_stage_import_guards(monkeypatch):

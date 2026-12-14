@@ -116,6 +116,11 @@ class OmniEngineArgs:
         """
         from nanovllm_omni.backend import available_backends
 
+        if self.backend == "mlx-vlm":
+            raise ValueError(
+                "backend 'mlx-vlm' was removed; use 'mlx'. SmolVLM selects its "
+                "own runner and processor on the MLX hardware backend."
+            )
         known = available_backends()
         if self.backend not in known:
             raise ValueError(f"unknown backend {self.backend!r}; available: {known}")

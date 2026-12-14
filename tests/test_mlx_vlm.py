@@ -23,7 +23,6 @@ import pytest
 
 from nanovllm_omni.backend import get_backend
 from nanovllm_omni.config.params import OmniEngineArgs, SamplingParams
-from nanovllm_omni.models.smolvlm.vlm_mlx import MlxVlmBackend
 
 MODEL_DIR = os.environ.get(
     "SMOLVLM_MLX_MODEL_DIR", os.path.expanduser("~/models/smolvlm-500m-instruct")
@@ -51,29 +50,24 @@ def stage():
         pytest.skip(f"MLX SmolVLM weights not found at {MODEL_DIR}")
     from nanovllm_omni.models.smolvlm.stage import SmolVLMStage
 
-    args = OmniEngineArgs(
-        model=MODEL_DIR, dtype="float16", device="cpu", extra={"backend": "mlx-vlm"}
-    )
+    args = OmniEngineArgs(model=MODEL_DIR, dtype="float16", device="cpu", extra={"backend": "mlx"})
     return SmolVLMStage(deploy=None, args=args)
 
 
-def test_capabilities_are_the_mlx_vlm_ones() -> None:
-    capabilities = get_backend("mlx-vlm").capabilities
+def test_capabilities_are_the_mlx_ones() -> None:
+    capabilities = get_backend("mlx").capabilities
 
     assert capabilities.dense_kv is True
 
 
-def test_a_cuda_device_request_lands_on_the_mlx_gpu() -> None:
-    # MLX has no CUDA device, so the substitution is explicit instead of a
-    # surprise on the first forward.
-    assert MlxVlmBackend(device="cuda").device == "gpu"
-    assert MlxVlmBackend(device="cpu").device == "cpu"
+def test_the_mlx_backend_defaults_to_the_gpu() -> None:
+    assert get_backend("mlx").device == "gpu"
 
 
 def test_the_vlm_backend_has_no_talker_runner() -> None:
     # SmolVLM is one stage; the talker contract belongs to the MiniMind
     # family, so the MLX VLM track carries none.
-    assert not hasattr(get_backend("mlx-vlm"), "make_talker_runner")
+    assert not hasattr(get_backend("mlx"), "make_talker_runner")
 
 
 def test_prefill_returns_one_full_vocabulary_logit_row(stage) -> None:

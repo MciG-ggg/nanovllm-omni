@@ -9,10 +9,10 @@ The default is ``torch`` unless ``torch.npu`` is live, and selecting
 ``torch`` must leave the pipeline byte-identical to the pre-backend path.
 
 This package holds the seam and nothing else. Model-family code -- a
-family's own runner, its payload, its recipe, even a family-specific
-backend such as SmolVLM's ``mlx-vlm`` -- lives in the
-``models/<family>/`` tree and registers itself through
-``register_backend``. This module never imports a model family.
+family's own runner, its payload and its recipe live in the
+``models/<family>/`` tree; those pieces may compose a backend's runner but
+do not add a second hardware backend. This module never imports a model
+family.
 """
 
 from __future__ import annotations

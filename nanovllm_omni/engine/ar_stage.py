@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-import time
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
+from nanovllm_omni.engine.ar_sampling import (
+    _GREEDY_TEMPERATURE,
+    _sample_mlx_default,
+    _sample_torch_default,
+)
+from nanovllm_omni.engine.ar_state import _ARSeqState
 from nanovllm_omni.engine.stage_engine import StageEngine, StageRequest
-
-# The fork rejects temperature <= 1e-10. Below this threshold a request is
-# greedy and must not touch the RNG (bf16 ties would otherwise flip at random).
-_GREEDY_TEMPERATURE = 1e-10
 
 
 @dataclass(frozen=True)
@@ -31,21 +32,6 @@ class ARRequest:
     stop_hit: Callable[[list[int]], bool] | None = None
     inputs_embeds: Any = None  # [T, hidden] for multimodal prompts, or None
     extra: Any = None
-
-
-@dataclass
-class _ARSeqState:
-    """Mutable per-sequence state tracked across incremental steps."""
-
-    request: Any
-    generated: list[int] = field(default_factory=list)
-    generator: Any = None
-    mlx_key: Any = None
-    bridge_hidden: Any = None
-    text_state: Any = None
-    text_finished: bool = False
-    emitted_filler: bool = False
-    content_len: int | None = None
 
 
 def _install_image_cache_guard(block_manager: Any, image_sequences: set[Any]) -> None:
@@ -67,86 +53,6 @@ def _install_image_cache_guard(block_manager: Any, image_sequences: set[Any]) ->
     block_manager.hash_blocks = hash_blocks
 
 
-def _sample_torch_default(
-    seqs: list[Any],
-    states: dict[Any, _ARSeqState],
-    logits: Any,
-    temperatures: Any,
-) -> Any:
-    """Per-sequence greedy argmax or isolated-generator multinomial sampling.
-
-    ``top_p`` is applied through ``filter_logits_torch`` for temperature > 0.
-    ``top_k`` is not implemented on this path.
-    """
-    import torch
-
-    from nanovllm_omni.engine.sampling import filter_logits_torch
-
-    chosen = []
-    for position, sequence in enumerate(seqs):
-        state = states[sequence]
-        if state.request.temperature <= _GREEDY_TEMPERATURE:
-            chosen.append(logits[position : position + 1].argmax(dim=-1))
-            continue
-        if state.generator is None:
-            state.generator = torch.Generator(device=logits.device)
-            if state.request.seed is not None:
-                state.generator.manual_seed(int(state.request.seed))
-            else:
-                state.generator.manual_seed(
-                    int(torch.empty((), dtype=torch.int64).random_().item())
-                )
-        scaled = filter_logits_torch(
-            logits[position],
-            [],
-            temperature=float(temperatures[position]),
-            repetition_penalty=1.0,
-            top_p=float(getattr(state.request, "top_p", 1.0)),
-        )
-        probs = torch.softmax(scaled, dim=-1)
-        chosen.append(torch.multinomial(probs, 1, generator=state.generator).view(-1))
-    return torch.cat(chosen)
-
-
-def _sample_mlx_default(
-    mx: Any,
-    seqs: list[Any],
-    states: dict[Any, _ARSeqState],
-    logits: Any,
-    temperatures: Any,
-) -> Any:
-    """Per-sequence greedy argmax or isolated-key categorical sampling on MLX.
-
-    ``top_p`` is applied through ``filter_logits_mlx`` for temperature > 0.
-    ``top_k`` is not implemented on this path.
-    """
-    from nanovllm_omni.engine.sampling import filter_logits_mlx
-
-    chosen: list[int] = []
-    for position, sequence in enumerate(seqs):
-        state = states[sequence]
-        if state.request.temperature <= _GREEDY_TEMPERATURE:
-            chosen.append(int(mx.argmax(logits[position], axis=-1).item()))
-            continue
-        if state.mlx_key is None:
-            seed = (
-                int(state.request.seed)
-                if state.request.seed is not None
-                else time.time_ns() % (2**31)
-            )
-            state.mlx_key = mx.random.key(seed)
-        state.mlx_key, subkey = mx.random.split(state.mlx_key)
-        scaled = filter_logits_mlx(
-            logits[position],
-            [],
-            temperature=float(temperatures[position]),
-            repetition_penalty=1.0,
-            top_p=float(getattr(state.request, "top_p", 1.0)),
-        )
-        chosen.append(int(mx.random.categorical(scaled, axis=-1, key=subkey).item()))
-    return mx.array(chosen, dtype=mx.int32)
-
-
 class ARStage(StageEngine):
     """Autoregressive stage with a persistent fork ``Scheduler`` and runner."""
 
@@ -157,13 +63,13 @@ class ARStage(StageEngine):
         backend: str,
         eos_id: int | None = None,
     ) -> None:
-        if backend not in ("torch", "ascend", "mlx", "mlx-vlm"):
+        if backend not in ("torch", "ascend", "mlx"):
             raise ValueError(
-                f"unknown AR backend {backend!r}; expected 'torch', 'ascend', 'mlx', or 'mlx-vlm'"
+                f"unknown AR backend {backend!r}; expected 'torch', 'ascend', or 'mlx'"
             )
         self._runner = stage_runner
         self._ar_backend = backend
-        self._is_mlx = backend in ("mlx", "mlx-vlm")
+        self._is_mlx = backend == "mlx"
         self._mixed_batch = backend == "torch"
         self._eos_id = getattr(stage_runner.config, "eos", None) if eos_id is None else eos_id
         self._scheduler_inst: Any = None

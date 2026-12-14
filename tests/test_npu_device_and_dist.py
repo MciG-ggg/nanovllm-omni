@@ -161,6 +161,7 @@ def test_ascend_stage_runner_disables_dynamo(monkeypatch):
         runner = ascend_backend.AscendBackend().make_stage_runner(object, config)
 
         assert torch._dynamo.config.disable is True
+        assert config.enforce_eager is True
         assert runner.kwargs["device"] == "npu"
 
 

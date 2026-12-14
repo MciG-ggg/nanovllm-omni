@@ -74,7 +74,7 @@ def resolve_model_path(backend: Any, checkpoint: str, role: str = "thinker") -> 
     the MLX track reads a converted ``mlx-thinker`` / ``mlx-talker``
     directory next to the checkpoint.
     """
-    if backend.name in ("mlx", "mlx-vlm"):
+    if backend.name == "mlx":
         import os
 
         subdir = "mlx-talker" if role == "talker" else "mlx-thinker"

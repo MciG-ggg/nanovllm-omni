@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -291,6 +292,44 @@ def test_ascend_backend_stays_on_two_phase_schedule() -> None:
     assert set(results) == {"a", "b"}
 
 
+def test_deploy_yaml_512_reaches_the_fork_sequence_limit() -> None:
+    from nanovllm_omni.config.registry import load_deploy_config
+    from nanovllm_omni.engine.runner import PipelineRunner
+
+    deploy = Path(__file__).resolve().parents[1] / "nanovllm_omni" / "deploy" / "smolvlm.yaml"
+    defaults = load_deploy_config(deploy).stages[0].default_sampling_params
+    sampling = PipelineRunner._stage_sampling(None, defaults, None)
+
+    assert sampling.max_tokens == 512
+
+    runner = _FakeTorchRunner()
+    stage = object.__new__(SmolVLMStage)
+    StageEngine.__init__(stage)
+    stage.eos_token_id = 31
+    stage.stage_runner = runner
+    stage.processor = SimpleNamespace(batch_decode=lambda batch, skip_special_tokens=True: [""])
+    stage.vlm = SimpleNamespace(
+        encode=lambda prompt, images: (torch.tensor([[1, 2]]), None),
+        merged_embeddings=lambda ids, pixels: None,
+    )
+    stage._init_ar(runner, backend="torch", eos_id=31)
+
+    prepared = stage.prepare_ar_request("fast", sampling)
+    sequence = stage.enqueue_ar(prepared, "long")
+
+    assert prepared.max_tokens == 512
+    assert sequence.max_tokens == 512
+
+
+def test_a_512_token_request_runs_to_512_tokens() -> None:
+    # The fork Sequence default block size is 256; four blocks cover 512+ tokens.
+    stage = _DummyARStage(_FakeTorchRunner(block_size=256, num_blocks=4))
+
+    generated = stage(ARRequest([1, 2], max_tokens=512, temperature=0.0), None)
+
+    assert len(generated) == 512
+
+
 def test_smolvlm_stage_incremental_step_joins_stops_and_drops_cleanly() -> None:
     runner = _FakeTorchRunner()
     stage = object.__new__(SmolVLMStage)
@@ -342,7 +381,7 @@ def mlx_smolvlm_stage() -> SmolVLMStage:
         dtype="float16",
         device="cpu",
         max_num_seqs=4,
-        extra={"backend": "mlx-vlm"},
+        extra={"backend": "mlx"},
     )
     return SmolVLMStage(deploy=None, args=args)
 

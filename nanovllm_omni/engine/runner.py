@@ -143,6 +143,14 @@ class PipelineRunner:
         caller passes ``None``, deploy defaults also populate the top-level
         SamplingParams fields (temperature / top_p / max_tokens / …).
         """
+        legacy = "max_new_tokens"
+        if legacy in per_stage_defaults or (
+            request is not None and legacy in (request.extra or {})
+        ):
+            raise ValueError(
+                f"{legacy!r} is no longer a sampling key; use 'max_tokens'. "
+                "A silent 16-token truncation is worse than a startup error."
+            )
         extras = dict(per_stage_defaults)
         if request is None:
             # Deploy YAML is untyped; cast strictly-typed fields so

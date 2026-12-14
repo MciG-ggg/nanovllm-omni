@@ -133,7 +133,7 @@ def _infer_one(pipeline: Any, prompt: str, max_new_tokens: int) -> str:
 
     Returns the decoded text (informational; not part of the timing).
     """
-    sampling = SimpleNamespace(extra={"max_new_tokens": max_new_tokens, "images": []})
+    sampling = SimpleNamespace(max_tokens=max_new_tokens, extra={"images": []})
     with profile_range(":vlm-decode"):
         return pipeline({"prompt": prompt}, sampling)
 

@@ -157,9 +157,6 @@ class SmolVLMStage(ARStage):
         # ``None`` keeps the registry default: torch on CUDA/Mac, ascend
         # when torch.npu is live. An explicit ``args.backend`` still wins.
         backend_name = getattr(args, "backend", None) or extra.get("backend")
-        if backend_name == "mlx-vlm":
-            # The family registers this backend; ``backend/`` never imports it.
-            from . import vlm_mlx  # noqa: F401
 
         backend_kwargs: dict[str, Any] = {"dtype": dtype_str}
         if not get_backend(backend_name).capabilities.dense_kv:
@@ -216,14 +213,24 @@ class SmolVLMStage(ARStage):
             # Plain transformers vision tower: eager attention avoids an
             # SDPA/flash backend dependency on torch.npu.
             model_cls = functools.partial(model_cls, vision_attn_implementation="eager")
-        self.stage_runner = backend.make_stage_runner(model_class=model_cls, config=config)
+        if backend.name == "mlx":
+            # SmolVLM's MLX arm owns the model/processor adapter; the
+            # hardware backend still supplies config, capabilities and the
+            # dense step execution.
+            from .vlm_mlx import MlxVlmStageRunner
+
+            self.stage_runner = MlxVlmStageRunner(model_class=model_cls, config=config)
+        else:
+            self.stage_runner = backend.make_stage_runner(model_class=model_cls, config=config)
         self.model = self.stage_runner.model
         self.model.eval()
 
         # 2) Processor + image-token metadata. The MLX track takes both
         # from mlx-vlm; the torch track keeps transformers'.
-        if backend.name == "mlx-vlm":
-            self.vlm = backend.make_stage_support(self, model_id=model_id, allow_hf=allow_hf)
+        if backend.name == "mlx":
+            from .vlm_mlx import MlxVlmSupport
+
+            self.vlm = MlxVlmSupport(self.stage_runner)
         else:
             self.vlm = self._make_torch_support(
                 model_id=model_id, dtype_str=dtype_str, allow_hf=allow_hf, transformers=transformers
@@ -291,7 +298,7 @@ class SmolVLMStage(ARStage):
         images = list(extras.get("images") or [])
         max_new_tokens = getattr(sampling, "max_tokens", None)
         if max_new_tokens is None:
-            max_new_tokens = extras.get("max_new_tokens", 512)
+            max_new_tokens = 512
         max_new_tokens = int(max_new_tokens)
         temperature = float(getattr(sampling, "temperature", 0.0) or 0.0)
         top_p = float(getattr(sampling, "top_p", 1.0) or 1.0)

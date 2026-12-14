@@ -63,13 +63,18 @@ def test_registry_import_does_not_load_a_framework() -> None:
     assert result.stdout.split() == ["False", "False"]
 
 
-def test_model_family_registers_its_own_backend() -> None:
-    """``backend/`` never imports the family; the family registers itself."""
+def test_mlx_vlm_is_not_a_registered_backend() -> None:
+    """SmolVLM reuses the MLX hardware backend; the pseudo-backend is gone."""
     code = (
         "from nanovllm_omni.backend import available_backends\n"
         "assert 'mlx-vlm' not in available_backends(), available_backends()\n"
-        "import nanovllm_omni.models.smolvlm.vlm_mlx\n"
-        "assert 'mlx-vlm' in available_backends(), available_backends()\n"
+        "from nanovllm_omni.config.params import OmniEngineArgs\n"
+        "try:\n"
+        "    OmniEngineArgs('smolvlm', backend='mlx-vlm')\n"
+        "except ValueError as exc:\n"
+        "    assert \"use 'mlx'\" in str(exc), exc\n"
+        "else:\n"
+        "    raise SystemExit('expected ValueError')\n"
     )
 
     subprocess.run([sys.executable, "-c", code], check=True, cwd=REPO)

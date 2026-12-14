@@ -26,6 +26,7 @@ def _load_tool():
 
 
 def test_synthetic_image_matches_the_example_size(tmp_path):
+    pytest.importorskip("PIL.Image")
     from PIL import Image
 
     tool = _load_tool()

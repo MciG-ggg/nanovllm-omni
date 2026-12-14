@@ -97,12 +97,26 @@ class MlxVlmStageRunner(MlxRunnerBase):
                 for _ in range(len(self._model.language_model.layers))
             ]
             outputs = self._language_forward(input_ids, inputs_embeds, new_cache)
-            self._cache = new_cache
+            if self._cache is None:
+                self._cache = new_cache
+            else:
+                for cached_layer, new_layer in zip(self._cache, new_cache, strict=True):
+                    cached_layer.extend(new_layer)
             return outputs.logits[:, -1, :]
         if self._cache is None:
             raise RuntimeError("the MLX VLM backend needs a prefill before its first decode step")
         outputs = self._language_forward(input_ids, inputs_embeds, self._cache)
         return outputs.logits[:, -1, :]
+
+    def filter_cache_rows(self, batch_indices: list[int]) -> None:
+        """Keep the cache rows for the still-running sequences."""
+        if self._cache is None:
+            return
+        if not batch_indices:
+            self._cache = None
+            return
+        for cache in self._cache:
+            cache.filter(batch_indices)
 
     def _language_forward(self, input_ids: Any, inputs_embeds: Any | None, cache: Any) -> Any:
         """The text decoder. Rank-2 embeds are one unpadded sequence."""

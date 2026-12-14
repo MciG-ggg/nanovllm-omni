@@ -30,34 +30,13 @@ from __future__ import annotations
 import functools
 from typing import Any
 
-from nanovllm_omni.engine.stage_engine import StageEngine
+from nanovllm_omni.engine.ar_stage import ARRequest, ARStage
 from nanovllm_omni.utils.profiling import profile_range
 
 from .smolvlm import SmolVLMForConditionalGeneration
 
 _MODEL_ID = "HuggingFaceTB/SmolVLM-500M-Instruct"
 _DTYPE_ALLOWED = ("bfloat16", "float16", "float32")
-# The fork rejects temperature <= 1e-10. Below this threshold the request is
-# greedy and must not touch the RNG: bf16 can round two logits to an exact
-# tie, and the fork's Gumbel path then picks between them at random.
-_GREEDY_TEMPERATURE = 1e-10
-
-
-def _next_token_ids(
-    logits: Any,
-    temperatures: Any,
-    temperature: float,
-    sample_fn: Any,
-) -> Any:
-    """Deterministic argmax for greedy; the sampler for temperature > 0."""
-    if temperature <= _GREEDY_TEMPERATURE:
-        import torch
-
-        if isinstance(logits, torch.Tensor):
-            return logits.argmax(dim=-1)
-        # MLX arrays spell the reduction axis ``axis``.
-        return logits.argmax(axis=-1)
-    return sample_fn(logits, temperatures)
 
 
 def _vlm_stage(deploy: Any, args: Any, model_class: Any = None) -> Any:
@@ -150,8 +129,8 @@ class TorchVlmSupport:
         return merged.flatten(0, 1)  # [T, t_dim]
 
 
-class SmolVLMStage(StageEngine):
-    """Vision prefill + fork AR decode loop for SmolVLM-500M-Instruct."""
+class SmolVLMStage(ARStage):
+    """Vision prefill + persistent fork-AR continuous-batching stage for SmolVLM."""
 
     def __init__(self, deploy: Any, args: Any, model_class: Any = None) -> None:
         super().__init__()
@@ -221,10 +200,9 @@ class SmolVLMStage(StageEngine):
             **stage_kwargs_from_args(args),
         )
         config.enforce_eager = not extra.get("use_cuda_graph", True)
-        # A stage call schedules exactly one Sequence, so only the bs=1
-        # decode graph is ever replayed and the bs=2/4/8 graphs cost
-        # memory the KV cache needs more.
-        config.max_capture_bs = 1
+        # Default 1 matches deploy/smolvlm.yaml (max_num_seqs: 1) so larger
+        # decode graphs do not take KV memory unless a multi-seq caller opts in.
+        config.max_capture_bs = int(extra.get("vlm_max_capture_bs", 1))
         # An image request is 1088 vision tokens before the prompt, so
         # the fork default (512) sends every image decode step to the
         # eager path. 2048 covers one image plus 512 generated tokens.
@@ -249,6 +227,7 @@ class SmolVLMStage(StageEngine):
         self.processor = self.vlm.processor
         self.image_token_id = self.vlm.image_token_id
         self.eos_token_id = self.vlm.eos_token_id
+        self._init_ar(self.stage_runner, backend=backend.name, eos_id=self.eos_token_id)
 
     def _make_torch_support(
         self, model_id: str, dtype_str: str, allow_hf: bool, transformers: Any
@@ -293,11 +272,8 @@ class SmolVLMStage(StageEngine):
         """Return [T, hidden] merged embeddings, or None for text-only."""
         return self.vlm.merged_embeddings(input_ids, pixel_values)
 
-    def __call__(self, payload: Any, sampling: Any) -> str:
-        from nanovllm.engine.scheduler import Scheduler
-        from nanovllm.engine.sequence import Sequence
-        from nanovllm.sampling_params import SamplingParams as ForkSamplingParams
-
+    def prepare_ar_request(self, payload: Any, sampling: Any) -> ARRequest:
+        """Tokenize and run vision prefill for one SmolVLM request."""
         prompt_text = (
             payload.get("prompt", "")
             if isinstance(payload, dict)
@@ -309,98 +285,52 @@ class SmolVLMStage(StageEngine):
             else {}
         )
         images = list(extras.get("images") or [])
-        # ``SamplingParams.max_tokens`` is the public knob; the deploy
-        # YAML and the bench harness use ``extra["max_new_tokens"]``.
-        # Read the public field first, fall back to the extra key.
         max_new_tokens = getattr(sampling, "max_tokens", None)
         if max_new_tokens is None:
             max_new_tokens = extras.get("max_new_tokens", 512)
         max_new_tokens = int(max_new_tokens)
         temperature = float(getattr(sampling, "temperature", 0.0) or 0.0)
-        # Seed the sampler so the same seed reproduces the same tokens.
+        top_p = float(getattr(sampling, "top_p", 1.0) or 1.0)
         seed = getattr(sampling, "seed", None)
-        if seed is not None:
-            self.vlm.seed(int(seed))
-        # Stop strings: stop as soon as one of them appears in the text
-        # generated so far.
         stop_strings = list(getattr(sampling, "stop", None) or [])
-        # Throughput measurements need a fixed output length: with EOS
-        # enabled a short prompt answers in two tokens, so a wall time
-        # labelled "64 new tokens" would measure a two-token request.
         ignore_eos = bool(extras.get("ignore_eos", False))
 
-        def _stop_hit(ids: list[int]) -> bool:
-            text = self.processor.batch_decode([ids], skip_special_tokens=True)[0]
-            return any(s in text for s in stop_strings)
+        stop_hit = None
+        if stop_strings:
+
+            def stop_hit(ids: list[int]) -> bool:
+                text = self.processor.batch_decode([ids], skip_special_tokens=True)[0]
+                return any(s in text for s in stop_strings)
 
         with profile_range(":tokenize"):
-            # Build chat-template input; processor expands <image> placeholders
-            # into the right number of patch tokens per image.
             input_ids, pixel_values = self.vlm.encode(prompt_text, images)
 
         with profile_range(":vlm-prefill"):
-            # Vision + connector + merge (or None for text-only).
             merged_embeds = self._build_merged_embeddings(input_ids, pixel_values)
 
-            # Fork scheduler path — mirrors minimind decode_minimind shape.
-            stage_runner = self.stage_runner
-            config = stage_runner.config
-            # Fork SamplingParams asserts temperature > 1e-10. The value
-            # is unused on the greedy branch (_next_token_ids takes argmax
-            # without RNG); it only has to be a valid fork value.
-            _fork_temp = max(float(temperature), 1e-5)
-            fork_sp = ForkSamplingParams(
-                temperature=_fork_temp,
-                max_tokens=max_new_tokens,
-                ignore_eos=ignore_eos,
-            )
-            sequence = Sequence(input_ids[0].tolist(), fork_sp)
-            scheduler = Scheduler(config)
-            scheduler.add(sequence)
+        return ARRequest(
+            token_ids=input_ids[0].tolist(),
+            max_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            ignore_eos=ignore_eos,
+            seed=seed,
+            stop_hit=stop_hit,
+            inputs_embeds=merged_embeds,
+        )
 
-            # Prefill step (one shot)
-            seqs = scheduler.schedule()
-            is_prefill = seqs[0].is_prefill
-            prefill_ids, prefill_positions = stage_runner.prepare_prefill(seqs)
-            temperatures = stage_runner.prepare_sample(seqs)
-            if merged_embeds is not None:
-                logits = stage_runner.forward(
-                    prefill_ids,
-                    prefill_positions,
-                    is_prefill,
-                    inputs_embeds=merged_embeds,
-                )
-            else:
-                logits = stage_runner.forward(prefill_ids, prefill_positions, is_prefill)
-            token_ids = _next_token_ids(
-                logits, temperatures, temperature, stage_runner.sample
-            ).tolist()
-            scheduler.postprocess(seqs, token_ids)
-            stage_runner.reset_context()
-            generated: list[int] = list(token_ids)
-
+    def step_ar(self) -> list[tuple[str, Any, Any]]:
+        """Profile each incremental VLM decode step."""
         with profile_range(":vlm-decode"):
-            # AR decode loop
-            while not scheduler.is_finished():
-                seqs = scheduler.schedule()
-                is_prefill = seqs[0].is_prefill
-                decode_ids, decode_positions = stage_runner.prepare_decode(seqs)
-                temperatures = stage_runner.prepare_sample(seqs)
-                logits = stage_runner.forward(decode_ids, decode_positions, is_prefill)
-                token_ids = _next_token_ids(
-                    logits, temperatures, temperature, stage_runner.sample
-                ).tolist()
-                scheduler.postprocess(seqs, token_ids)
-                stage_runner.reset_context()
-                generated.extend(token_ids)
-                if not ignore_eos and generated[-1] == self.eos_token_id:
-                    break
-                if sequence.num_completion_tokens >= max_new_tokens:
-                    break
-                if stop_strings and _stop_hit(generated):
-                    break
+            return super().step_ar()
 
-        return self.processor.batch_decode([generated], skip_special_tokens=True)[0]
+    def format_ar_output(self, request: Any, state: Any) -> str:
+        """Decode one finished request's generated tokens into text."""
+        return self.processor.batch_decode([state.generated], skip_special_tokens=True)[0]
 
 
-__all__ = ["SmolVLMStage", "TorchVlmSupport", "_vlm_stage"]
+__all__ = [
+    "SmolVLMStage",
+    "TorchVlmSupport",
+    "_vlm_stage",
+]

@@ -1,36 +1,12 @@
-"""MiniMind-O continuous decode session on the unified fork-AR engine.
-
-The fork-attention lifecycle lives in ``engine/stage_runner.py``. This
-module owns the MiniMind-O token and bridge state around that runner.
-
-The decode is continuous: ``ThinkerDecodeSession`` owns one fork
-``Scheduler`` for the life of the batch, and ``step`` advances it by one
-``schedule()`` round. A request added between steps waits in the
-scheduler and joins the running batch on the next round: that round holds
-the running decode and the new prefill in one batch, as in vLLM. Two
-things make that safe per request:
-
-- each sequence draws from its own ``torch.Generator`` (CUDA) or RNG key
-  (MLX), so a request's tokens do not depend on which requests share its
-  batch;
-- the bridge rows are accumulated per sequence, so a batched step
-  appends one row per sequence instead of only row 0.
-
-``decode_minimind`` drains one session. The stage calls ``step`` directly
-so requests can join mid-generation. The MLX wrapper lives in
-``decode_mlx.py``.
-
-The MLX track shares the scheduler with the CUDA track and forks only at
-the physical step: MLX has no paged KV, so a joining request is prefilled
-into a fresh ``BatchKVCache`` and ``extend``-ed onto the running one
-(ADR 0025).
-"""
+"""MiniMind-O thinker hooks on ``ARStage`` and the ``ThinkerDecodeSession`` compatibility facade."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
+
+from nanovllm_omni.engine.ar_stage import ARRequest, ARStage, _ARSeqState
 
 from .bridge import recapture_bridge_minimind
 
@@ -57,20 +33,6 @@ class ThinkerDecoded:
     text_state: Any
 
 
-@dataclass
-class _SeqState:
-    """Mutable per-sequence state inside the decode loop."""
-
-    request: ThinkerDecode
-    generated: list[int] = field(default_factory=list)
-    bridge_hidden: Any = None
-    generator: Any = None
-    text_state: Any = None
-    text_finished: bool = False
-    emitted_filler: bool = False
-    content_len: int | None = None
-
-
 @dataclass(frozen=True)
 class _MlxSampling:
     """The sampling fields the backend's MLX sampler reads."""
@@ -80,27 +42,13 @@ class _MlxSampling:
     seed: int | None = None
 
 
-def _sampler_with_rp(scheduled: list[Any], states: dict[Any, _SeqState]) -> Any:
+def _sampler_with_rp(scheduled: list[Any], states: dict[Any, _ARSeqState]) -> Any:
     """Vendor sampler for one CUDA step: last row, penalty, top-p, multinomial."""
 
     def sampler(logits: Any, temperatures: Any) -> Any:
         import torch
 
         from nanovllm_omni.engine.sampling import filter_logits_torch
-
-        # Match vendor stream_generate: take the LAST position of each row
-        # only, divide by temperature, apply the full-history penalty and
-        # top-p filter, then call torch.multinomial directly. Gumbel-max
-        # is distributionally equivalent but consumes a different RNG
-        # path; a different text token changes every later
-        # bridge/audio-buffer row.
-        #
-        # ``.float()`` is load-bearing on RTX 3050 / torch 2.11: the
-        # minimind-3o lm_head emits BF16 logits that overflow
-        # ``torch.softmax`` in low precision (NaN/inf), then
-        # ``torch.multinomial`` rejects with ``device-side assert:
-        # probability tensor contains inf, nan or element < 0``.
-        # Vendor's reference is FP32 throughout; we mirror that here.
 
         sampled = []
         for position, sequence in enumerate(scheduled):
@@ -114,40 +62,120 @@ def _sampler_with_rp(scheduled: list[Any], states: dict[Any, _SeqState]) -> Any:
             )
             probs = torch.softmax(logits_i, dim=-1)
             if state.generator is None:
-                # One generator per sequence: the draw a request gets must
-                # not depend on how many other requests share its batch.
                 state.generator = torch.Generator(device=logits.device)
                 if state.request.seed is not None:
                     state.generator.manual_seed(int(state.request.seed))
                 else:
-                    # A fresh generator has a fixed default seed, so leaving
-                    # it alone would make every unseeded request draw the
-                    # same stream. Draw from the global RNG instead, which
-                    # advances per request the way it did before.
                     state.generator.manual_seed(
                         int(torch.empty((), dtype=torch.int64).random_().item())
                     )
             sampled.append(torch.multinomial(probs, 1, generator=state.generator).view(-1))
-        # Flat ``[batch]`` of token ids, matching the fork sampler's shape:
-        # ``stage_runner.sample(...).tolist()`` is read as one id per
-        # sequence.
         return torch.cat(sampled)
 
     return sampler
 
 
-class ThinkerDecodeSession:
-    """One continuous thinker batch: a fork ``Scheduler`` plus its state.
+def _collect_bridge_torch(runner: Any, seqs: list[Any], states: dict[Any, _ARSeqState]) -> None:
+    """Append this step's packed bridge rows (``num_scheduled_tokens`` per sequence)."""
+    import torch
 
-    ``step`` schedules one round, runs it, and returns the requests that
-    finished in that round. ``add`` may be called between steps; the new
-    sequence stays in the scheduler's waiting queue until the next
-    ``schedule()``, which admits it into the same batch as the running
-    decode and gives it the remaining token budget. A finished sequence
-    leaves ``scheduler.running`` in ``postprocess`` and its KV row is
-    recycled in the same step, so the batch never waits for the slowest
-    member.
-    """
+    bridge = runner.bridge_hidden()
+    offset = 0
+    for sequence in seqs:
+        width = sequence.num_scheduled_tokens
+        if bridge is not None:
+            rows = bridge[offset : offset + width].detach().clone()
+            state = states[sequence]
+            state.bridge_hidden = (
+                rows if state.bridge_hidden is None else torch.cat([state.bridge_hidden, rows], 0)
+            )
+        offset += width
+
+
+def _advance_thinker_token(
+    sequence: Any,
+    state: _ARSeqState,
+    sampled_id: int,
+    position: int,
+    is_prefill: bool,
+    logits: Any,
+    *,
+    per_sequence_decode: bool,
+    eos_id: int | None,
+    enter_token: int,
+    pad_token: int,
+    talker_tail: int,
+    mlx_helper: Any,
+) -> int:
+    """Apply vendor post-EOS filler clocking, text_state capture, and stop rules."""
+    if state.text_finished:
+        effective = pad_token if state.emitted_filler else enter_token
+        state.emitted_filler = True
+    else:
+        effective = sampled_id
+        if sampled_id == eos_id:
+            state.text_finished = True
+            state.content_len = len(state.generated)
+    state.generated.append(effective)
+    update_text_state = not sequence.is_prefill if per_sequence_decode else not is_prefill
+    if update_text_state:
+        state.text_state = (
+            mlx_helper.text_state(logits, position)
+            if mlx_helper is not None
+            else logits[position].detach()
+        )
+    if state.request.stop_hit is not None and state.request.stop_hit(state.generated):
+        sequence.max_tokens = sequence.num_completion_tokens + 1
+    if (
+        state.text_finished
+        and state.content_len is not None
+        and len(state.generated) >= state.content_len + talker_tail
+    ):
+        sequence.max_tokens = sequence.num_completion_tokens + 1
+    return effective
+
+
+def _build_thinker_decoded(runner: Any, state: _ARSeqState, mlx_helper: Any) -> ThinkerDecoded:
+    """Re-capture full-sequence bridge rows and package ``ThinkerDecoded``."""
+    full_ids = list(state.request.token_ids) + list(state.generated)
+    if mlx_helper is not None:
+        bridge_hidden = mlx_helper.bridge(full_ids, state.bridge_hidden)
+    else:
+        bridge_hidden = recapture_bridge_minimind(runner, full_ids, state.bridge_hidden)
+    return ThinkerDecoded(
+        generated=state.generated,
+        bridge_hidden=bridge_hidden,
+        text_state=state.text_state,
+    )
+
+
+def _as_ar_request(request: ThinkerDecode) -> ARRequest:
+    return ARRequest(
+        token_ids=request.token_ids,
+        max_tokens=request.max_tokens,
+        temperature=request.temperature,
+        ignore_eos=True,
+        seed=request.seed,
+        stop_hit=request.stop_hit,
+        extra=request,
+    )
+
+
+def _track_mlx_thinker(mlx_helper: Any, sequence: Any, request: ThinkerDecode) -> None:
+    if mlx_helper is None:
+        return
+    mlx_helper.track(
+        sequence,
+        _MlxSampling(
+            top_p=request.top_p,
+            extra={"repetition_penalty": request.repetition_penalty},
+            seed=request.seed,
+        ),
+    )
+
+
+class ThinkerDecodeSession(ARStage):
+    """Thin ``ARStage`` facade for direct session callers (benchmarks and tests)."""
 
     def __init__(
         self,
@@ -159,255 +187,85 @@ class ThinkerDecodeSession:
         pad_token: int = 0,
         talker_tail: int = 8,
     ) -> None:
-        from nanovllm.engine.scheduler import Scheduler
-
         if backend not in ("torch", "mlx"):
             raise ValueError(f"unknown thinker backend {backend!r}; expected 'torch' or 'mlx'")
-        self._runner = stage_runner
-        self._backend = backend
+        super().__init__()
         self._enter_token = enter_token
         self._pad_token = pad_token
         self._talker_tail = talker_tail
-
-        config = stage_runner.config
-        if eos_id is None:
-            eos_id = getattr(config, "eos", None)
-        if eos_id is None and self._mlx is not None:
-            # A hand-built MlxConfig (the fake-model test) leaves ``eos``
-            # None; the runner fills it from the tokenizer when it can.
-            eos_id = self._mlx.eos_id(stage_runner)
-        self._eos_id = eos_id
-
-        # MLX keeps the two-phase schedule: its dense cache step assumes a
-        # homogeneous batch. The torch track admits prefills and decodes in
-        # the same schedule() and runs them as two forwards until the
-        # unified varlen batch lands.
-        self._scheduler = Scheduler(config, mixed_batch=backend != "mlx")
-        self._states: dict[Any, _SeqState] = {}
-        self._requests: dict[Any, ThinkerDecode] = {}
-        self._request_ids: dict[Any, str] = {}
-
         self._mlx = None
         if backend == "mlx":
             from .mlx_decode import MlxDecode
 
             self._mlx = MlxDecode(stage_runner)
-
-    # -- queue -------------------------------------------------------------
+        if eos_id is None:
+            eos_id = getattr(stage_runner.config, "eos", None)
+        if eos_id is None and self._mlx is not None:
+            eos_id = self._mlx.eos_id(stage_runner)
+        self._init_ar(stage_runner, backend=backend, eos_id=eos_id)
 
     def add(self, request: ThinkerDecode, request_id: str) -> None:
-        """Queue one request; it joins the batch on the next step."""
-        from nanovllm.engine.sequence import Sequence
-        from nanovllm.sampling_params import SamplingParams as ForkSamplingParams
-
-        sequence = Sequence(
-            request.token_ids,
-            ForkSamplingParams(
-                temperature=request.temperature,
-                max_tokens=request.max_tokens,
-                ignore_eos=True,
-            ),
-        )
-        self._scheduler.add(sequence)
-        self._states[sequence] = _SeqState(request=request)
-        self._requests[sequence] = request
-        self._request_ids[sequence] = request_id
-        if self._mlx is not None:
-            self._mlx.track(
-                sequence,
-                _MlxSampling(
-                    top_p=request.top_p,
-                    extra={"repetition_penalty": request.repetition_penalty},
-                    seed=request.seed,
-                ),
-            )
-
-    def has_work(self) -> bool:
-        """Whether any added request has not finished."""
-        return not self._scheduler.is_finished()
-
-    def active_request_ids(self) -> list[str]:
-        """Ids of every request still waiting or running."""
-        sequences = (*self._scheduler.waiting, *self._scheduler.running)
-        return [self._request_ids[sequence] for sequence in sequences]
-
-    # -- one incremental step ---------------------------------------------
+        """Queue one ``ThinkerDecode``; it joins the batch on the next step."""
+        self.enqueue_ar(_as_ar_request(request), request_id, state_request=request)
 
     def step(self) -> list[tuple[str, ThinkerDecode, ThinkerDecoded]]:
-        """Run one ``schedule()`` round; return the requests that finished."""
+        """Run one ``ARStage`` round and return finished ``(id, request, decoded)``."""
         if not self.has_work():
             return []
-
-        seqs = self._scheduler.schedule()
         if self._mlx is None:
             import torch
 
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
-            return self._step_torch(seqs)
-        return self._step_mlx(seqs)
+        return [
+            (request_id, request, _build_thinker_decoded(self._runner, state, self._mlx))
+            for request_id, request, state in self.step_ar()
+        ]
 
-    def _step_torch(self, seqs: list[Any]) -> list[tuple[str, ThinkerDecode, ThinkerDecoded]]:
-        """One unified step: prefills and decodes share a single forward."""
-        input_ids, positions, is_prefill = self._runner.prepare_step(seqs)
-        temperatures = self._runner.prepare_sample(seqs)
-        logits = self._runner.forward(input_ids, positions, is_prefill)
-        self._collect_bridge_torch(seqs)
-        sample_logits = self._runner.select_sample_logits(seqs, logits)
-        token_ids = self._runner.sample(
-            sample_logits, temperatures, sampler=_sampler_with_rp(seqs, self._states)
+    def _on_sequence_added(self, sequence: Any, request: ARRequest) -> None:
+        _track_mlx_thinker(self._mlx, sequence, request.extra)
+
+    def _on_forward_torch(self, seqs: list[Any], is_prefill: bool) -> None:
+        _collect_bridge_torch(self._runner, seqs, self._states)
+
+    def _on_forward_mlx(self, seqs: list[Any], is_prefill: bool) -> None:
+        if self._mlx is not None:
+            self._mlx.collect_bridge(seqs, is_prefill, self._states)
+
+    def _sample_torch(self, seqs: list[Any], logits: Any, temperatures: Any) -> list[int]:
+        return self._runner.sample(
+            logits, temperatures, sampler=_sampler_with_rp(seqs, self._states)
         ).tolist()
-        effective_ids = self._advance_states(
-            seqs, token_ids, is_prefill, sample_logits, per_sequence_decode=True
-        )
-        self._scheduler.postprocess(seqs, effective_ids)
-        self._runner.reset_context()
-        return self._take_finished(seqs)
 
-    def _step_mlx(self, seqs: list[Any]) -> list[tuple[str, ThinkerDecode, ThinkerDecoded]]:
-        """Legacy two-phase step for the MLX dense cache."""
-        # The cache rows must match ``seqs`` before ``prepare_*``; a
-        # sequence that finished or was preempted last step is gone
-        # from ``scheduler.running`` and must lose its row here.
-        self._mlx.prepare_step(self._scheduler)
-        prefill = [seq for seq in seqs if seq.is_prefill]
-        decode = [seq for seq in seqs if not seq.is_prefill]
-        effective: dict[Any, int] = {}
-        for group, is_prefill in ((prefill, True), (decode, False)):
-            if not group:
-                continue
-            self._runner.set_context(is_prefill=is_prefill)
-            input_ids, positions = (
-                self._runner.prepare_prefill(group)
-                if is_prefill
-                else self._runner.prepare_decode(group)
-            )
-            temperatures = self._runner.prepare_sample(group)
-            logits = self._runner.forward(input_ids, positions, is_prefill)
-            self._mlx.collect_bridge(group, is_prefill, self._states)
-            token_ids = self._mlx.sample(group, logits, temperatures)
-            effective_ids = self._advance_states(group, token_ids, is_prefill, logits)
-            effective.update(zip(group, effective_ids, strict=True))
-            if is_prefill:
-                self._mlx.after_prefill(group)
-            self._runner.reset_context()
-        self._scheduler.postprocess(seqs, [effective[seq] for seq in seqs])
-        self._mlx.finish_step(self._scheduler)
-        return self._take_finished(seqs)
+    def _sample_mlx(self, mx: Any, seqs: list[Any], logits: Any, temperatures: Any) -> list[int]:
+        return self._mlx.sample(seqs, logits, temperatures)
 
-    # -- backend physical work --------------------------------------------
+    def _partial_chunk_token(self) -> int:
+        return self._pad_token
 
-    def _collect_bridge_torch(self, seqs: list[Any]) -> None:
-        """Bridge rows are packed by token, not by sequence.
-
-        Sequence i owns ``num_scheduled_tokens`` consecutive rows of the
-        buffer: a prefill chunk may add several, a decode row adds one.
-        """
-        import torch
-
-        bridge = self._runner.bridge_hidden()
-        offset = 0
-        for sequence in seqs:
-            width = sequence.num_scheduled_tokens
-            if bridge is not None:
-                rows = bridge[offset : offset + width].detach().clone()
-                state = self._states[sequence]
-                state.bridge_hidden = (
-                    rows
-                    if state.bridge_hidden is None
-                    else torch.cat([state.bridge_hidden, rows], dim=0)
-                )
-            offset += width
-
-    # -- per-request bookkeeping ------------------------------------------
-
-    def _advance_states(
+    def _advance_token(
         self,
-        seqs: list[Any],
-        token_ids: list[int],
+        sequence: Any,
+        state: _ARSeqState,
+        sampled_id: int,
+        position: int,
         is_prefill: bool,
         logits: Any,
-        *,
-        per_sequence_decode: bool = False,
-    ) -> list[int]:
-        """Append this step's token per sequence and apply the stop rules.
-
-        ``per_sequence_decode`` selects the torch mixed path: whether a
-        request updates ``text_state`` is decided by its own row, because
-        one batch can hold both decode and prefill rows. The MLX path
-        stays batch-level (its batches are homogeneous).
-        """
-        effective_ids = []
-        for position, (sequence, sampled_id) in enumerate(zip(seqs, token_ids, strict=True)):
-            state = self._states[sequence]
-            # A partial prefill chunk samples a logits row that the
-            # scheduler discards; do not advance the request's stream.
-            if sequence.num_cached_tokens + sequence.num_scheduled_tokens < sequence.num_tokens:
-                effective_ids.append(self._pad_token)
-                continue
-            # Vendor ``stream_generate`` does NOT end the loop at text EOS:
-            # it sets ``text_finished`` and keeps clocking the forward pass
-            # with throwaway filler so the talker tail can drain. The
-            # sampler still runs on those steps so the RNG stream advances
-            # identically.
-            if state.text_finished:
-                effective = self._pad_token if state.emitted_filler else self._enter_token
-                state.emitted_filler = True
-            else:
-                effective = sampled_id
-                if sampled_id == self._eos_id:
-                    state.text_finished = True
-                    state.content_len = len(state.generated)
-            effective_ids.append(effective)
-            state.generated.append(effective)
-            update_text_state = not sequence.is_prefill if per_sequence_decode else not is_prefill
-            if update_text_state:
-                state.text_state = (
-                    self._mlx.text_state(logits, position)
-                    if self._mlx is not None
-                    else logits[position].detach()
-                )
-            if state.request.stop_hit is not None and state.request.stop_hit(state.generated):
-                # Cap this sequence at the token it just produced so the
-                # fork's own postprocess finishes it; the rest of the
-                # batch keeps decoding.
-                sequence.max_tokens = sequence.num_completion_tokens + 1
-            if (
-                state.text_finished
-                and state.content_len is not None
-                and len(state.generated) >= state.content_len + self._talker_tail
-            ):
-                # The talker only needs ``content_len + tail`` bridge rows;
-                # stop the post-EOS filler clock for this sequence.
-                sequence.max_tokens = sequence.num_completion_tokens + 1
-        return effective_ids
-
-    def _take_finished(self, seqs: list[Any]) -> list[tuple[str, ThinkerDecode, ThinkerDecoded]]:
-        finished = []
-        for sequence in seqs:
-            if not sequence.is_finished:
-                continue
-            state = self._states[sequence]
-            finished.append(
-                (self._request_ids[sequence], self._requests[sequence], self._result(state))
-            )
-        return finished
-
-    def _result(self, state: _SeqState) -> ThinkerDecoded:
-        full_ids = list(state.request.token_ids) + list(state.generated)
-        if self._mlx is not None:
-            # The decode loop forwarded one token per step against the
-            # dense cache, but the vendor runs full-sequence attention
-            # every step. The rows are not bit-equal and the talker
-            # cross-attends to them, so the bridge comes from a full-
-            # sequence re-run (ADR 0025).
-            bridge_hidden = self._mlx.bridge(full_ids, state.bridge_hidden)
-        else:
-            bridge_hidden = recapture_bridge_minimind(self._runner, full_ids, state.bridge_hidden)
-        return ThinkerDecoded(
-            generated=state.generated,
-            bridge_hidden=bridge_hidden,
-            text_state=state.text_state,
+        per_sequence_decode: bool,
+    ) -> int:
+        return _advance_thinker_token(
+            sequence,
+            state,
+            sampled_id,
+            position,
+            is_prefill,
+            logits,
+            per_sequence_decode=per_sequence_decode,
+            eos_id=self._eos_id,
+            enter_token=self._enter_token,
+            pad_token=self._pad_token,
+            talker_tail=self._talker_tail,
+            mlx_helper=self._mlx,
         )
 
 
@@ -433,16 +291,7 @@ def decode_minimind(
     pad_token: int = 0,
     talker_tail: int = 8,
 ) -> list[ThinkerDecoded]:
-    """Run the vendor decode dance for ``requests`` on one ``StageRunner``.
-
-    One-shot drain of ``ThinkerDecodeSession``; the stage calls the
-    session directly so requests can join between steps.
-
-    ``enter_token`` is emitted on a sequence's first post-EOS step (the
-    talker tail needs a stable anchor) and ``pad_token`` on every later
-    one. ``stop_hit`` ends the one request that matched; the rest of the
-    batch keeps decoding.
-    """
+    """Drain one isolated ``ThinkerDecodeSession`` for ``requests``."""
     if not requests:
         return []
     session = ThinkerDecodeSession(

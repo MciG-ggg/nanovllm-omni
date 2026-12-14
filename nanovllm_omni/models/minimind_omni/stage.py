@@ -35,14 +35,20 @@ nano-vllm is installed as an editable package via ``uv``
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
 from nanovllm_omni.backend import get_backend
-from nanovllm_omni.engine.batched_stage import BatchedStage
+from nanovllm_omni.engine.ar_stage import ARRequest, ARStage, _ARSeqState
 from nanovllm_omni.engine.stage_runner import _ensure_dist, stage_kwargs_from_args
 from nanovllm_omni.models.minimind_omni.hf_config import register_minimind_config
-from nanovllm_omni.models.minimind_omni.stage_runner import ThinkerDecodeSession
+from nanovllm_omni.models.minimind_omni.stage_runner import (
+    _advance_thinker_token,
+    _as_ar_request,
+    _build_thinker_decoded,
+    _collect_bridge_torch,
+    _sampler_with_rp,
+    _track_mlx_thinker,
+)
 
 # ---------------------------------------------------------------------------
 # ThinkerStage.
@@ -227,32 +233,11 @@ def _format_prompt(tokenizer: Any, prompt: str, open_thinking: bool) -> str:
     )
 
 
-@dataclass
-class _ThinkerRow:
-    """One admitted thinker request, waiting on the shared session."""
-
-    request_id: str
-    prepared: Any
-    tokenizer: Any
-    decoded: Any = None
-
-
-class ThinkerStage(BatchedStage):
-    """Stage 0 — MiniMind thinker AR decode via fork ``ModelRunner``.
-
-    The factory ``_thinker_stage`` (in ``thinker.py``) constructs this
-    class; ``PipelineRunner`` then drives decoding by calling the
-    instance with ``(payload, sampling)``.
-
-    ``extra["backend"]`` picks the track: ``"torch"`` (default) runs the
-    fork CUDA path, ``"mlx"`` runs the Apple Silicon path.
-    """
+class ThinkerStage(ARStage):
+    """Stage 0 — MiniMind thinker AR decode on persistent ``ARStage``."""
 
     def __init__(self, deploy: Any, args: Any, model_class: Any = None) -> None:
-        # The fork scheduler enforces this cap. ``step`` still admits every
-        # queued request so a newcomer joins the live batch.
-        cap = getattr(args, "max_num_seqs", None)
-        super().__init__(512 if cap is None else int(cap))
+        super().__init__()
         self.deploy = deploy
         self.args = args
         extra = dict(getattr(args, "extra", None) or {})
@@ -265,21 +250,8 @@ class ThinkerStage(BatchedStage):
         register_minimind_config()
         stage_kwargs = stage_kwargs_from_args(args)
         stage_kwargs["trust_remote_code"] = False
-        # ``max_capture_bs`` selects which decode batch sizes get a CUDA
-        # graph. Default 1 is the ADR-0005 / ADR-0007 baseline pinned by
-        # tests/test_minimind_graph_parity.py. Deploy ``max_num_seqs`` is
-        # 1, and the fork mins this cap with it, so a higher default would
-        # still capture only bs=1.
-        #
-        # ``extra["thinker_max_capture_bs"]`` raises the cap. The fork then
-        # captures 1, 2, 4 and 8 into one pool. The pool is not what moves
-        # the bs=1 bridge bytes: the default dynamo cache (8) evicts the
-        # bs=1 RMS reduction once the larger buckets are compiled.
-        # ModelRunner raises that cache when the effective cap is above 1.
-        # The choice stays on the stage, out of DeployConfig (ADR-0005).
-        # The effective cap is ``min(max_capture_bs, max_num_seqs)``, so
-        # ``deploy/minimind_omni.yaml``'s ``max_num_seqs: 1`` clamps it back
-        # to 1: raising ``thinker_max_capture_bs`` alone captures nothing.
+        # Effective cap is min(max_capture_bs, max_num_seqs); deploy yaml
+        # pins max_num_seqs=1 so larger buckets stay opt-in.
         stage_kwargs["max_capture_bs"] = int(extra.get("thinker_max_capture_bs", 1))
         # Official eval_omni.py runs the released weights in fp16 (`.half()`).
         if stage_kwargs.get("dtype") is None:
@@ -293,30 +265,15 @@ class ThinkerStage(BatchedStage):
             raise ValueError("OmniEngineArgs.model is required to construct a StageRunner")
         model_path = backend.model_path(_resolve_snapshot(checkpoint), role="thinker")
         if backend.capabilities.dense_kv:
-            # The MLX runner loads an ``mlx_lm`` directory and ignores the
-            # torch model class.
             self.model_class = model_class
         else:
-            # ``args.device`` is a torch knob and reads "cpu" on a host
-            # without CUDA, while a dense-KV backend runs on its own device.
             stage_kwargs["device"] = getattr(args, "device", None)
         self.config = backend.make_config(
             model_path=model_path,
             **stage_kwargs,
         )
         if not backend.capabilities.dense_kv:
-            # The decode graph is the default: on the RTX 3050 it cuts the
-            # thinker stage from ~2250 ms to ~595 ms per request (ADR-0007),
-            # and eager and graph produce byte-identical audio for the same
-            # seed (tests/test_minimind_graph_parity.py). The fork falls back
-            # to eager when capture fails, so a device that cannot capture
-            # still runs.
-            #
-            # ``extra["use_thinker_cuda_graph"] = False`` opts back out; that
-            # is the bench harness's comparison knob (ADR-0005 keeps the
-            # choice at the stage, out of DeployConfig).
             self.config.enforce_eager = not extra.get("use_thinker_cuda_graph", True)
-            # Ensure NCCL process group exists before ModelRunner tries to init.
             _ensure_dist()
         self.stage_runner = backend.make_stage_runner(
             model_class=self.model_class,
@@ -324,137 +281,90 @@ class ThinkerStage(BatchedStage):
         )
         self._tokenizer_path = model_path
         self._tokenizer: Any = None
-        self._session: ThinkerDecodeSession | None = None
+        self._mlx = None
+        if self._backend_name == "mlx":
+            from .mlx_decode import MlxDecode
 
-    def __call__(self, payload: Any, sampling: Any) -> Any:
-        """Decode one prompt end to end (direct-call form of ``step``)."""
-        return self._decode([payload], [sampling])[0]
+            self._mlx = MlxDecode(self.stage_runner)
+        eos_id = getattr(self.config, "eos", None)
+        if eos_id is None and self._mlx is not None:
+            eos_id = self._mlx.eos_id(self.stage_runner)
+        self._init_ar(self.stage_runner, backend=self._backend_name, eos_id=eos_id)
 
-    def step(self) -> list[tuple[str, Any]]:
-        """One scheduler round, after every queued request is admitted.
-
-        ``BatchedStage.step`` would leave the surplus above ``max_num_seqs``
-        in ``_pending``. The fork scheduler already applies that cap, and a
-        request left outside the session misses the prefill that joins a
-        running batch. Admit all, then one ``forward``.
-        """
-        if not self._pending and not self._active:
-            return []
-        held = self.max_num_seqs
-        self.max_num_seqs = len(self._active) + len(self._pending)
-        try:
-            finished = super().step()
-        finally:
-            self.max_num_seqs = held
-        if self._session is not None and not self._session.has_work():
-            self._session = None
-        return finished
-
-    def begin(self, request: Any) -> _ThinkerRow:
-        """Prepare one request and add it to the shared decode session."""
+    def prepare_ar_request(self, payload: Any, sampling: Any) -> ARRequest:
+        """Tokenize one prompt and return an ``ARRequest`` carrying ``ThinkerDecode``."""
         tokenizer = self._get_tokenizer()
-        if self._session is None:
-            self._session = self._new_session(tokenizer)
-        prepared = self._prepare_decode(request.payload, request.sampling, tokenizer)
-        self._session.add(prepared, request.request_id)
-        return _ThinkerRow(request.request_id, prepared, tokenizer)
+        return _as_ar_request(self._prepare_decode(payload, sampling, tokenizer))
 
-    def build_batch(self, states: list[Any]) -> Any:
-        """The batch is the session. Per-request rows stay on each state."""
-        if not states:
-            raise RuntimeError("thinker forward with an empty batch")
-        if self._session is None:
-            raise RuntimeError("thinker forward with no decode session")
-        return self._session
-
-    def forward(self, batch: Any) -> Any:
-        """One ``ThinkerDecodeSession.step``: schedule, run, collect bridge."""
-        return batch.step()
-
-    def advance(self, states: list[Any], result: Any) -> list[str]:
-        """Attach each finished decode to its row; return those ids."""
-        by_id = {request_id: decoded for request_id, _request, decoded in result}
-        finished: list[str] = []
-        for state in states:
-            decoded = by_id.pop(state.request_id, None)
-            if decoded is None:
-                continue
-            state.decoded = decoded
-            finished.append(state.request_id)
-        if by_id:
-            raise RuntimeError(f"thinker finished unknown requests: {sorted(by_id)}")
-        return finished
-
-    def finish(self, state: Any) -> Any:
-        """ThinkerStageOutput for one request that finished this round."""
-        return self._stage_output(state.prepared, state.decoded, state.tokenizer)
+    def format_ar_output(self, request: Any, state: _ARSeqState) -> Any:
+        """Re-capture bridge rows and build ``ThinkerStageOutput``."""
+        decoded = _build_thinker_decoded(self._runner, state, self._mlx)
+        return self._stage_output(request, decoded, self._get_tokenizer())
 
     def state_slice(self, request_id: str) -> Any:
-        """Bridge rows collected so far for ``request_id``.
-
-        Length is the rows captured across steps. A prefill step appends
-        ``num_scheduled_tokens`` rows and a decode step appends one
-        (``ThinkerDecodeSession._collect_bridge_torch``).
-        """
-        session = self._session
-        if session is None:
-            raise KeyError(request_id)
-        for sequence, rid in session._request_ids.items():
+        """Bridge rows collected so far for ``request_id``."""
+        for sequence, rid in self._request_ids.items():
             if rid != request_id:
                 continue
-            bridge = session._states[sequence].bridge_hidden
+            bridge = self._states[sequence].bridge_hidden
             if bridge is None:
                 raise KeyError(request_id)
             return bridge
         raise KeyError(request_id)
 
-    def drop_pending(self) -> list[str]:
-        """Forget queued and in-flight requests; returns their ids."""
-        request_ids = super().drop_pending()
-        if self._session is not None:
-            for request_id in self._session.active_request_ids():
-                if request_id not in request_ids:
-                    request_ids.append(request_id)
-            self._session = None
-        return request_ids
+    def _on_sequence_added(self, sequence: Any, request: ARRequest) -> None:
+        _track_mlx_thinker(self._mlx, sequence, request.extra)
+
+    def _on_forward_torch(self, seqs: list[Any], is_prefill: bool) -> None:
+        _collect_bridge_torch(self._runner, seqs, self._states)
+
+    def _on_forward_mlx(self, seqs: list[Any], is_prefill: bool) -> None:
+        if self._mlx is not None:
+            self._mlx.collect_bridge(seqs, is_prefill, self._states)
+
+    def _sample_torch(self, seqs: list[Any], logits: Any, temperatures: Any) -> list[int]:
+        return self._runner.sample(
+            logits, temperatures, sampler=_sampler_with_rp(seqs, self._states)
+        ).tolist()
+
+    def _sample_mlx(self, mx: Any, seqs: list[Any], logits: Any, temperatures: Any) -> list[int]:
+        return self._mlx.sample(seqs, logits, temperatures)
+
+    def _partial_chunk_token(self) -> int:
+        return _THINKER_PAD_TOKEN
+
+    def _advance_token(
+        self,
+        sequence: Any,
+        state: _ARSeqState,
+        sampled_id: int,
+        position: int,
+        is_prefill: bool,
+        logits: Any,
+        per_sequence_decode: bool,
+    ) -> int:
+        return _advance_thinker_token(
+            sequence,
+            state,
+            sampled_id,
+            position,
+            is_prefill,
+            logits,
+            per_sequence_decode=per_sequence_decode,
+            eos_id=self._eos_id,
+            enter_token=_THINKER_ENTER_TOKEN,
+            pad_token=_THINKER_PAD_TOKEN,
+            talker_tail=_TALKER_TAIL,
+            mlx_helper=self._mlx,
+        )
 
     def _get_tokenizer(self) -> Any:
         if self._tokenizer is None:
             self._tokenizer = _load_tokenizer(self._tokenizer_path)
+            tok_eos = getattr(self._tokenizer, "eos_token_id", None)
+            if tok_eos is not None:
+                self._eos_id = tok_eos
         return self._tokenizer
-
-    def _new_session(self, tokenizer: Any) -> ThinkerDecodeSession:
-        eos_id = getattr(tokenizer, "eos_token_id", None)
-        if eos_id is None:
-            eos_id = getattr(self.config, "eos", None)
-        return ThinkerDecodeSession(
-            self.stage_runner,
-            backend=self._backend_name,
-            eos_id=eos_id,
-            enter_token=_THINKER_ENTER_TOKEN,
-            pad_token=_THINKER_PAD_TOKEN,
-            talker_tail=_TALKER_TAIL,
-        )
-
-    def _decode(self, payloads: list[Any], samplings: list[Any]) -> list[Any]:
-        """Tokenize every prompt and drain one isolated session."""
-        tokenizer = self._get_tokenizer()
-        prepared = [
-            self._prepare_decode(payload, sampling, tokenizer)
-            for payload, sampling in zip(payloads, samplings, strict=True)
-        ]
-        session = self._new_session(tokenizer)
-        request_ids = [str(index) for index in range(len(prepared))]
-        for request, request_id in zip(prepared, request_ids, strict=True):
-            session.add(request, request_id)
-        decoded: dict[str, Any] = {}
-        while session.has_work():
-            for request_id, _, result in session.step():
-                decoded[request_id] = result
-        return [
-            self._stage_output(request, decoded[request_id], tokenizer)
-            for request, request_id in zip(prepared, request_ids, strict=True)
-        ]
 
     def _stage_output(
         self,

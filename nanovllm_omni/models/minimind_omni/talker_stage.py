@@ -8,11 +8,11 @@ family's talker contract in ``talker_recipe`` and the per-device runners in
 
 from __future__ import annotations
 
+from collections import Counter, deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from nanovllm_omni.engine.batched_stage import BatchedStage
 from nanovllm_omni.engine.stage_engine import StageEngine
 
 from .stage import _stage_backend
@@ -45,12 +45,17 @@ class _TalkerRow:
     cursor: int
 
 
-class TalkerStage(BatchedStage):
+class TalkerStage(StageEngine):
     """Stage 1 — dense steps share a batch; windowed KV still serves one request."""
 
     def __init__(self, deploy: Any, args: Any) -> None:
+        super().__init__()
         cap = getattr(args, "max_num_seqs", None)
-        super().__init__(512 if cap is None else int(cap))
+        self.max_num_seqs = 512 if cap is None else int(cap)
+        if self.max_num_seqs < 1:
+            raise ValueError(f"max_num_seqs must be >= 1, got {self.max_num_seqs}")
+        self._active: deque[_TalkerRow] = deque()
+        self._batch_sizes: Counter[int] = Counter()
         self.deploy = deploy
         self.args = args
         self._runner: Any = None
@@ -116,11 +121,46 @@ class TalkerStage(BatchedStage):
             raise ValueError(f"no MiniMind talker runner for backend {backend_name!r}")
         return self._runner
 
+    @property
+    def batch_size_histogram(self) -> Counter[int]:
+        """How many steps ran at each batch size."""
+        return self._batch_sizes
+
+    def has_pending(self) -> bool:
+        """Queued requests plus the batch already in flight."""
+        return bool(self._pending) or bool(self._active)
+
+    def drop_pending(self) -> list[str]:
+        """Forget queued and in-flight requests; returns their ids."""
+        request_ids = super().drop_pending()
+        request_ids.extend(state.request_id for state in self._active)
+        self._active.clear()
+        return request_ids
+
     def step(self) -> list[tuple[str, Any]]:
         """One dense token for the batch; windowed KV still runs one whole request."""
         if self._kv == "windowed":
-            return StageEngine.step(self)
-        return super().step()
+            return super().step()
+        room = self.max_num_seqs - len(self._active)
+        while room > 0 and self._pending:
+            state = self.begin(self._pending[0])
+            self._pending.popleft()
+            self._active.append(state)
+            room -= 1
+        if not self._active:
+            return []
+        states = list(self._active)
+        self._batch_sizes[len(states)] += 1
+        finished = set(self.advance(states, self.forward(self.build_batch(states))))
+        done: list[tuple[str, Any]] = []
+        staying: deque[_TalkerRow] = deque()
+        for state in states:
+            if state.request_id in finished:
+                done.append((state.request_id, self.finish(state)))
+            else:
+                staying.append(state)
+        self._active = staying
+        return done
 
     def begin(self, request: Any) -> _TalkerRow:
         """Validate one payload and open its code buffer and generator."""

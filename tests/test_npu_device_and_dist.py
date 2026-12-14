@@ -85,16 +85,6 @@ def test_npu_dynamo_disable_skips_the_compile_backend():
         assert add_one(torch.tensor(1)).item() == 2
 
 
-def test_npu_capabilities_disable_graph_only_for_npu():
-    npu_caps = TorchBackend(device="npu").capabilities
-    cuda_caps = TorchBackend(device="cuda").capabilities
-
-    assert npu_caps.varlen is True
-    assert npu_caps.graph is False
-    assert cuda_caps.varlen is True
-    assert cuda_caps.graph is True
-
-
 class _FakeRunner:
     def __init__(self, **kwargs) -> None:
         self.kwargs = kwargs

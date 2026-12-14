@@ -11,7 +11,8 @@ the batch tensors, ``forward`` runs the model, ``sample`` draws a token.
 Those three are CUDA-only today, because the fork's attention kernel is.
 
 This package names that seam. A backend supplies the device, the dtype,
-what shapes it can batch, and a ``StageRunner`` that runs one step.
+whether its KV cache is dense or paged, and a ``StageRunner`` that runs
+one step.
 
 See ``docs/adr/0013-backend-abstraction.md`` for why the seam is drawn
 here and not one level up.
@@ -26,31 +27,6 @@ from typing import Any, Protocol, runtime_checkable
 @dataclass(frozen=True)
 class BackendCapabilities:
     """What a backend can do. Stages read this instead of guessing."""
-
-    varlen: bool
-    """Can one forward carry ragged sequences?
-
-    True means the backend builds ``cu_seqlens`` + a paged KV cache and
-    runs a variable-length attention kernel, so a batch of different
-    lengths costs no padding. False means the backend pads to the longest
-    member of the batch.
-    """
-
-    graph: bool
-    """Has a graph-capture equivalent.
-
-    CUDA Graph on CUDA, ``mx.compile`` on MLX. False means every step
-    re-dispatches its ops, which is the dominant cost on the small models
-    this project runs (ADR-0007).
-
-    True means the mechanism exists, not that the current path uses it.
-    On MLX the measured benefit is 7-10% and it only holds when the cache
-    offset is an ``mx.array``; a Python ``int`` offset makes every step
-    retrace (ADR 0023).
-    """
-
-    max_batch: int | None = None
-    """How many sequences one forward may carry; ``None`` means no limit."""
 
     dense_kv: bool = False
     """Whether the KV cache is one dense batch, not paged blocks."""
@@ -116,13 +92,6 @@ class StageRunner(Protocol):
         reaching into the runner.
         """
 
-    def bridge_hidden(self) -> Any:
-        """Hidden states the model produced this step, if it produces any.
-
-        MiniMind-O's thinker hands these to the talker stage; families
-        without a second stage return ``None``.
-        """
-
     @property
     def model(self) -> Any:
         """The model object behind this runner.
@@ -151,9 +120,6 @@ class Backend(Protocol):
 
     def make_stage_runner(self, model_class: type, config: Any) -> StageRunner:
         """Build the runner that executes AR steps for one stage."""
-
-    def model_path(self, checkpoint: str, *, role: str = "thinker") -> str:
-        """The weight directory this backend loads for one role."""
 
 
 __all__ = ["Backend", "BackendCapabilities", "StageRunner"]

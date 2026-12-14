@@ -15,7 +15,7 @@ from typing import Any
 
 from nanovllm_omni.engine.stage_engine import StageEngine
 
-from .stage import _stage_backend
+from .stage import _stage_backend, resolve_model_path
 
 
 @dataclass
@@ -94,7 +94,7 @@ class TalkerStage(StageEngine):
             checkpoint = getattr(self.args, "model", None)
             if not checkpoint:
                 raise ValueError("OmniEngineArgs.model is required to construct a StageRunner")
-            model_path = backend.model_path(_resolve_snapshot(checkpoint), role="talker")
+            model_path = resolve_model_path(backend, _resolve_snapshot(checkpoint), "talker")
             self._runner = MlxTalkerRunner(
                 model_path,
                 device="gpu",
@@ -107,8 +107,10 @@ class TalkerStage(StageEngine):
             from .talker_torch import TorchTalkerRunner
 
             device = getattr(self.args, "device", None) or default_torch_device()
-            model_path = backend.model_path(
-                _resolve_snapshot(getattr(self.args, "model", None)), role="talker"
+            model_path = resolve_model_path(
+                backend,
+                _resolve_snapshot(getattr(self.args, "model", None)),
+                "talker",
             )
             self._runner = TorchTalkerRunner(
                 model_path,

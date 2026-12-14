@@ -37,24 +37,7 @@ class MlxBackend:
 
     @property
     def capabilities(self) -> BackendCapabilities:
-        return BackendCapabilities(
-            varlen=False,
-            graph=True,
-            max_batch=None,
-            dense_kv=True,
-        )
-
-    def model_path(self, checkpoint: str, *, role: str = "thinker") -> str:
-        """The converted MLX directory next to an already resolved checkpoint."""
-        import os
-
-        subdir = "mlx-talker" if role == "talker" else "mlx-thinker"
-        path = os.path.join(checkpoint, subdir)
-        if not os.path.isdir(path):
-            raise FileNotFoundError(
-                f"no {subdir} at {path}; run scripts/convert_minimind_{subdir.split('-')[-1]}_mlx.py"
-            )
-        return path
+        return BackendCapabilities(dense_kv=True)
 
     def make_config(self, model_path: str, **kwargs: Any) -> MlxConfig:
         # These shared stage kwargs belong to CUDA; MLX uses one device,

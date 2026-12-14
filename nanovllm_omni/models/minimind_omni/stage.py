@@ -9,9 +9,8 @@ The fork-AR-Engine adapter layer (``StageRunner`` /
 only the MiniMind-O specific bits:
 
   - weight slicing for the thinker-only safetensors
-    (``_THINKER_KEEP_PREFIX`` / ``_thinker_only_dir`` /
-    ``_resolve_model_path``) and the converted ``mlx_lm`` directory
-    (``_resolve_mlx_model_path``)
+    (``_THINKER_KEEP_PREFIX`` / ``_thinker_only_dir``) and the converted
+    ``mlx_lm`` directory (``resolve_model_path``)
   - HuggingFace tokenizer loader for the MiniMind-3o snapshot
   - ``ThinkerStage`` and ``TalkerStage`` high-level stage classes
     invoked by ``PipelineRunner``'s ``_stage_factory``.
@@ -67,26 +66,28 @@ _THINKER_PAD_TOKEN = 0
 _TALKER_TAIL = 64
 
 
-def _resolve_model_path(args: Any) -> str:
-    """Pull the model directory from ``OmniEngineArgs.model``.
+def resolve_model_path(backend: Any, checkpoint: str, role: str = "thinker") -> str:
+    """Shape one checkpoint for this backend and role.
 
-    Fork ``Config.__post_init__`` asserts ``os.path.isdir(self.model)``.
-    Resolves Hub IDs (``jingyaogong/minimind-3o``) to a local snapshot
-    via ``_resolve_snapshot`` from ``bundle``. Local paths pass through.
-
-    The directory is then shaped to the thinker: ``_thinker_only_dir``
-    keeps only the keys ``MiniMindThinker`` consumes, because fork
-    ``load_model`` walks every key and crashes on unknowns.
+    The backend only names its track. MiniMind's weight layout is a family
+    concern: the torch/Ascend thinker keeps only the thinker keys, while
+    the MLX track reads a converted ``mlx-thinker`` / ``mlx-talker``
+    directory next to the checkpoint.
     """
-    from .bundle import _resolve_snapshot
+    if backend.name in ("mlx", "mlx-vlm"):
+        import os
 
-    model = getattr(args, "model", None)
-    if not model:
-        raise ValueError(
-            "OmniEngineArgs.model is required to construct a StageRunner "
-            "(fork Config validates the model path is a real directory)."
-        )
-    return _thinker_only_dir(_resolve_snapshot(model))
+        subdir = "mlx-talker" if role == "talker" else "mlx-thinker"
+        path = os.path.join(checkpoint, subdir)
+        if not os.path.isdir(path):
+            raise FileNotFoundError(
+                f"no {subdir} at {path}; run "
+                f"scripts/convert_minimind_{subdir.split('-')[-1]}_mlx.py"
+            )
+        return path
+    if role == "thinker":
+        return _thinker_only_dir(checkpoint)
+    return checkpoint
 
 
 def _stage_backend(args: Any, extra: dict[str, Any]) -> str:
@@ -101,29 +102,6 @@ def _stage_backend(args: Any, extra: dict[str, Any]) -> str:
     if declared:
         return str(declared)
     return str(extra.get("backend", "torch"))
-
-
-def _resolve_mlx_model_path(args: Any, subdir: str = "mlx-thinker") -> str:
-    """A converted MLX directory next to the checkpoint.
-
-    ``scripts/convert_minimind_thinker_mlx.py`` writes ``<checkpoint>/mlx-thinker``
-    and ``scripts/convert_minimind_talker_mlx.py`` writes
-    ``<checkpoint>/mlx-talker``; the MLX backend loads those directories
-    instead of the torch checkpoint.
-    """
-    import os
-
-    from .bundle import _resolve_snapshot
-
-    model = getattr(args, "model", None)
-    if not model:
-        raise ValueError("OmniEngineArgs.model is required to construct a StageRunner")
-    path = os.path.join(_resolve_snapshot(model), subdir)
-    if not os.path.isdir(path):
-        raise FileNotFoundError(
-            f"no {subdir} at {path}; run scripts/convert_minimind_{subdir.split('-')[-1]}_mlx.py"
-        )
-    return path
 
 
 def _thinker_only_dir(src: str) -> str:
@@ -263,7 +241,7 @@ class ThinkerStage(ARStage):
         checkpoint = getattr(args, "model", None)
         if not checkpoint:
             raise ValueError("OmniEngineArgs.model is required to construct a StageRunner")
-        model_path = backend.model_path(_resolve_snapshot(checkpoint), role="thinker")
+        model_path = resolve_model_path(backend, _resolve_snapshot(checkpoint), "thinker")
         if backend.capabilities.dense_kv:
             self.model_class = model_class
         else:

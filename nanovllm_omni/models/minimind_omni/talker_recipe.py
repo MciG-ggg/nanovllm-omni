@@ -67,6 +67,14 @@ class TalkerRequest:
 class TalkerRunner(Protocol):
     """Decodes one talker request on one device."""
 
+    supports_batched_dense: bool
+    """Whether ``TalkerStage``'s batched dense loop may drive this runner.
+
+    The torch runner exposes the per-step batch primitives; the MLX runner
+    owns the whole dense decode in ``generate`` and must be driven one
+    request at a time.
+    """
+
     def generate(self, request: TalkerRequest) -> list[list[int]]:
         """Return the emitted frames; one list of eight codes per frame."""
 

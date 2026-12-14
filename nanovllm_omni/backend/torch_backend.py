@@ -1,9 +1,8 @@
 """The torch backend: the fork's CUDA path, unchanged.
 
 Every method here forwards to the fork's ``ModelRunner`` / ``Sampler``.
-This file decides only what the backend *says* it can do -- ``varlen``
-because the fork's attention is a variable-length kernel over a paged KV
-cache, ``graph`` because the fork captures CUDA Graphs.
+This file decides only what the backend *says* it can do: the fork's KV
+cache is paged, so ``dense_kv`` is false.
 
 Selecting this backend must leave the pipeline byte-identical to the
 pre-backend code path: the fork's config, sampler and KV pool are the
@@ -40,13 +39,7 @@ class TorchBackend:
 
     @property
     def capabilities(self) -> BackendCapabilities:
-        npu = self.device == "npu"
-        return BackendCapabilities(
-            varlen=True,
-            # CUDA Graph has no Ascend equivalent; torch_npu runs eager.
-            graph=not npu,
-            max_batch=None,
-        )
+        return BackendCapabilities()
 
     def make_config(self, model_path: str, **kwargs: Any) -> Any:
         """Build the fork ``Config`` for one stage."""
@@ -75,14 +68,6 @@ class TorchBackend:
             config.enforce_eager = True
             return StageRunner(model_class=model_class, config=config, device=self.device)
         return StageRunner(model_class=model_class, config=config)
-
-    def model_path(self, checkpoint: str, *, role: str = "thinker") -> str:
-        """A thinker-shaped weight dir, or the checkpoint itself for a talker."""
-        if role == "talker":
-            return checkpoint
-        from ..models.minimind_omni.stage import _thinker_only_dir
-
-        return _thinker_only_dir(checkpoint)
 
 
 __all__ = ["TorchBackend"]

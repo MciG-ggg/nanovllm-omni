@@ -52,12 +52,13 @@ def _load(model: str, max_num_seqs: int):
     from nanovllm_omni.backend.torch_backend import TorchBackend
     from nanovllm_omni.engine.stage_runner import _ensure_dist
     from nanovllm_omni.models.minimind_omni.hf_config import register_minimind_config
+    from nanovllm_omni.models.minimind_omni.stage import resolve_model_path
     from nanovllm_omni.models.minimind_omni.thinker import MiniMindThinker
 
     register_minimind_config()
     _ensure_dist()
     backend = TorchBackend(dtype="float16")
-    path = backend.model_path(os.path.expanduser(model), role="thinker")
+    path = resolve_model_path(backend, os.path.expanduser(model), "thinker")
     # Same knobs as ThinkerStage: fp16 weights, CUDA graph only at bs=1.
     config = backend.make_config(
         model_path=path,

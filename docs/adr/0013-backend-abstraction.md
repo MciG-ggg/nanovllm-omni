@@ -87,6 +87,15 @@ talker 契约（`TalkerRequest` / `TalkerRunner` / `make_talker_runner`）是 Mi
 任何模型族。SmolVLM 的 MLX 轨同理搬到 `models/smolvlm/vlm_mlx.py`，注册表按名字
 懒加载它。
 
+**修订（2026-12-14）：注册也归模型族，协议只留跨族能力。**
+`backend/__init__.py` 不再为 `mlx-vlm` 写转发工厂：`models/smolvlm/vlm_mlx.py`
+在导入时自己调用 `register_backend`，`backend/` 对 `models/` 的引用为零。
+`Backend.model_path`（权重目录是模型族的形状）与 `StageRunner.bridge_hidden`
+（只有 MiniMind 的 thinker→talker 桥需要）从协议里删除，由
+`models/minimind_omni/stage.py::resolve_model_path` 与族内 runner 各自提供。
+`BackendCapabilities` 收敛为 `dense_kv` 一项：`varlen` / `graph` / `max_batch`
+在生产代码中零消费者，留着是假接缝。
+
 ## 工作量评估
 
 | 工作项 | 行数 | 难度 | 说明 |

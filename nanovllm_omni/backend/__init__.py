@@ -8,11 +8,11 @@ pulls in no framework.
 The default is ``torch`` unless ``torch.npu`` is live, and selecting
 ``torch`` must leave the pipeline byte-identical to the pre-backend path.
 
-This package holds the seam and nothing else: a backend answers "which
-device, which dtype, which shapes can one forward carry". Model-family
-code -- a family's own runner, its payload, its recipe -- lives in
-``nanovllm_omni/models/<family>/`` and is reached from here only by
-name.
+This package holds the seam and nothing else. Model-family code -- a
+family's own runner, its payload, its recipe, even a family-specific
+backend such as SmolVLM's ``mlx-vlm`` -- lives in the
+``models/<family>/`` tree and registers itself through
+``register_backend``. This module never imports a model family.
 """
 
 from __future__ import annotations
@@ -73,15 +73,7 @@ def _register_builtin_backends() -> None:
 
     register_backend("torch", TorchBackend)
     register_backend("mlx", MlxBackend)
-    register_backend("mlx-vlm", _mlx_vlm_backend)
     register_backend("ascend", AscendBackend)
-
-
-def _mlx_vlm_backend(**kwargs: Any) -> Backend:
-    """The SmolVLM MLX track; it lives in the family, the registry only names it."""
-    from ..models.smolvlm.vlm_mlx import MlxVlmBackend
-
-    return MlxVlmBackend(**kwargs)
 
 
 _register_builtin_backends()

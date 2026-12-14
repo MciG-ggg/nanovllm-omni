@@ -177,12 +177,13 @@ def _build_runner(args: argparse.Namespace) -> tuple[Any, str]:
     from nanovllm_omni.backend.torch_backend import TorchBackend
     from nanovllm_omni.engine.stage_runner import _ensure_dist
     from nanovllm_omni.models.minimind_omni.hf_config import register_minimind_config
+    from nanovllm_omni.models.minimind_omni.stage import resolve_model_path
     from nanovllm_omni.models.minimind_omni.thinker import MiniMindThinker
 
     register_minimind_config()
     _ensure_dist()
     backend = TorchBackend(dtype="float16")
-    model_path = backend.model_path(os.path.expanduser(args.model), role="thinker")
+    model_path = resolve_model_path(backend, os.path.expanduser(args.model), "thinker")
     config = backend.make_config(
         model_path,
         dtype="float16",
@@ -802,12 +803,15 @@ def _run_ab(args: argparse.Namespace) -> None:
     import torch
 
     from nanovllm_omni.backend.torch_backend import TorchBackend
-    from nanovllm_omni.models.minimind_omni.stage import _load_tokenizer
+    from nanovllm_omni.models.minimind_omni.stage import (
+        _load_tokenizer,
+        resolve_model_path,
+    )
 
     levels = [int(part) for part in args.concurrency.split(",") if part]
     caps = (1, 8)
-    model_path = TorchBackend(dtype="float16").model_path(
-        os.path.expanduser(args.model), role="thinker"
+    model_path = resolve_model_path(
+        TorchBackend(dtype="float16"), os.path.expanduser(args.model), "thinker"
     )
     ids_a = _encode(_load_tokenizer(model_path), PROMPT_A)
     print(

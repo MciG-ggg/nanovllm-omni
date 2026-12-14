@@ -30,8 +30,8 @@ def _fake_backend(config: SimpleNamespace, captured: dict | None = None) -> Simp
         return config
 
     return SimpleNamespace(
+        name="torch",
         capabilities=SimpleNamespace(dense_kv=False),
-        model_path=lambda checkpoint, role="thinker": checkpoint,
         make_config=make_config,
         make_stage_runner=lambda model_class, config: SimpleNamespace(
             model_class=model_class, config=config
@@ -46,6 +46,7 @@ def _build_stage(monkeypatch: pytest.MonkeyPatch, extra: dict) -> object:
     )
     monkeypatch.setattr(stage_mod, "get_backend", lambda *a, **k: _fake_backend(config))
     monkeypatch.setattr(stage_mod, "_ensure_dist", lambda: None)
+    monkeypatch.setattr(stage_mod, "resolve_model_path", lambda backend, path, role: path)
     args = SimpleNamespace(model="/tmp/model", device="cpu", extra=extra)
     thinker = stage_mod.ThinkerStage(deploy=None, args=args)
     return thinker, config
@@ -60,6 +61,7 @@ def _captured_stage_kwargs(monkeypatch: pytest.MonkeyPatch, extra: dict) -> dict
     )
     monkeypatch.setattr(stage_mod, "get_backend", lambda *a, **k: _fake_backend(config, seen))
     monkeypatch.setattr(stage_mod, "_ensure_dist", lambda: None)
+    monkeypatch.setattr(stage_mod, "resolve_model_path", lambda backend, path, role: path)
     args = SimpleNamespace(model="/tmp/model", device="cpu", extra=extra)
     stage_mod.ThinkerStage(deploy=None, args=args)
     return seen

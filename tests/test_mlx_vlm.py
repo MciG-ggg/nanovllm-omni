@@ -60,9 +60,7 @@ def stage():
 def test_capabilities_are_the_mlx_vlm_ones() -> None:
     capabilities = get_backend("mlx-vlm").capabilities
 
-    assert capabilities.varlen is False
-    assert capabilities.graph is True
-    assert capabilities.max_batch is None
+    assert capabilities.dense_kv is True
 
 
 def test_a_cuda_device_request_lands_on_the_mlx_gpu() -> None:

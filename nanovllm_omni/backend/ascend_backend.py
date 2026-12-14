@@ -33,12 +33,7 @@ class AscendBackend:
 
     @property
     def capabilities(self) -> BackendCapabilities:
-        # Milestone 2 code landed on 2026-12-12: multi-sequence prefill/decode
-        # and a preallocated per-sequence cache, validated on CPU through the
-        # SDPA fallback. varlen stays False until a real-card run validates the
-        # NPU path. Prefix cache is still not wired on Ascend (the CUDA track
-        # hits it inside one session). Graph capture is not planned.
-        return BackendCapabilities(varlen=False, graph=False, max_batch=None)
+        return BackendCapabilities()
 
     def make_config(self, model_path: str, **kwargs: Any) -> Any:
         """Build the fork ``Config`` for one stage."""
@@ -78,12 +73,6 @@ class AscendBackend:
         )
         bound = functools.partial(model_class, attention_cls=AscendAttention)
         return StageRunner(model_class=bound, config=config, device=self.device)
-
-    def model_path(self, checkpoint: str, *, role: str = "thinker") -> str:
-        """Same weight directory as the torch track."""
-        from .torch_backend import TorchBackend
-
-        return TorchBackend.model_path(self, checkpoint, role=role)
 
 
 __all__ = ["AscendBackend"]

@@ -217,7 +217,7 @@ self._bridge_buffer[: hidden_states.shape[0]] = hidden_states
 - `allocate_paged_kv_cache`(从 fork `ModelRunner.allocate_kv_cache` 抽出,module-level)
 - `get_stage_config` / `_stage_kwargs_from_args`
 
-`_engine.py` 留 MiniMind-O 专属:`ThinkerStage` / `TalkerStage` / `TalkerOutput` / `_THINKER_KEEP_PREFIX` / `_TALKER_KEEP_PREFIX` / `_talker_only_dir` / `_thinker_only_dir` / `_filter_only_dir` / `_resolve_model_path`。
+`_engine.py` 留 MiniMind-O 专属:`ThinkerStage` / `TalkerStage` / `TalkerOutput` / `_THINKER_KEEP_PREFIX` / `_TALKER_KEEP_PREFIX` / `_talker_only_dir` / `_thinker_only_dir` / `_filter_only_dir` / `resolve_model_path`。
 
 **理由**:通用件只为 minimind_omni 一家用,但 ADR-002 的 SharedBlockManager + 多方法 StageRunner 是「通用 AR Engine 适配层」的雏形,提到 engine/ 给未来第二个族用。
 

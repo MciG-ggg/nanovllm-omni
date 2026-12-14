@@ -27,16 +27,13 @@ def test_registry_lists_both_backends() -> None:
 def test_torch_capabilities() -> None:
     caps = get_backend("torch").capabilities
 
-    assert caps.varlen is True
-    assert caps.graph is True
+    assert caps.dense_kv is False
 
 
 def test_mlx_capabilities() -> None:
     caps = get_backend("mlx").capabilities
 
-    assert caps.varlen is False
-    assert caps.graph is True
-    assert caps.max_batch is None
+    assert caps.dense_kv is True
 
 
 def test_unknown_backend_is_rejected() -> None:
@@ -66,6 +63,18 @@ def test_registry_import_does_not_load_a_framework() -> None:
     assert result.stdout.split() == ["False", "False"]
 
 
+def test_model_family_registers_its_own_backend() -> None:
+    """``backend/`` never imports the family; the family registers itself."""
+    code = (
+        "from nanovllm_omni.backend import available_backends\n"
+        "assert 'mlx-vlm' not in available_backends(), available_backends()\n"
+        "import nanovllm_omni.models.smolvlm.vlm_mlx\n"
+        "assert 'mlx-vlm' in available_backends(), available_backends()\n"
+    )
+
+    subprocess.run([sys.executable, "-c", code], check=True, cwd=REPO)
+
+
 def test_engine_stage_runner_satisfies_protocol(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_model_runner = mock.MagicMock(name="ModelRunner")
     monkeypatch.setitem(
@@ -86,17 +95,20 @@ def test_engine_stage_runner_satisfies_protocol(monkeypatch: pytest.MonkeyPatch)
     assert isinstance(runner, StageRunnerProtocol)
 
 
-@pytest.mark.parametrize(
-    "relative_path",
-    [
-        "nanovllm_omni/models/minimind_omni/stage_runner.py",
-        "nanovllm_omni/models/smolvlm/stage.py",
-    ],
-)
-def test_stage_code_does_not_touch_the_fork_runner(relative_path: str) -> None:
-    source = (REPO / relative_path).read_text(encoding="utf-8")
-
-    assert ".model_runner" not in source
+def test_stage_runner_protocol_is_structural() -> None:
+    required = {
+        "set_context",
+        "reset_context",
+        "prepare_prefill",
+        "prepare_decode",
+        "prepare_sample",
+        "forward",
+        "sample",
+    }
+    assert required <= set(dir(StageRunnerProtocol))
+    assert "model" in dir(StageRunnerProtocol)
+    assert "config" in StageRunnerProtocol.__annotations__
+    assert "model_runner" not in dir(StageRunnerProtocol)
 
 
 def test_decode_minimind_passes_the_vendor_sampler_per_call() -> None:

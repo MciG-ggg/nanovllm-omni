@@ -157,6 +157,10 @@ class SmolVLMStage(ARStage):
         # ``None`` keeps the registry default: torch on CUDA/Mac, ascend
         # when torch.npu is live. An explicit ``args.backend`` still wins.
         backend_name = getattr(args, "backend", None) or extra.get("backend")
+        if backend_name == "mlx-vlm":
+            # The family registers this backend; ``backend/`` never imports it.
+            from . import vlm_mlx  # noqa: F401
+
         backend_kwargs: dict[str, Any] = {"dtype": dtype_str}
         if not get_backend(backend_name).capabilities.dense_kv:
             # ``args.device`` is a torch knob and reads "cpu" on a host

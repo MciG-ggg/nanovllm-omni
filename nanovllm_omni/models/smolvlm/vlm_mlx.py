@@ -196,14 +196,7 @@ class MlxVlmBackend:
 
     @property
     def capabilities(self) -> BackendCapabilities:
-        return BackendCapabilities(
-            varlen=False,
-            graph=True,
-            # ADR 0025 left this at 1. A dense batch is the whole point of
-            # the runner now; the stage still defaults to one sequence.
-            max_batch=None,
-            dense_kv=True,
-        )
+        return BackendCapabilities(dense_kv=True)
 
     def make_stage_support(self, stage: Any, *, model_id: str, allow_hf: bool) -> Any:
         """The mlx-vlm processor and image merge for one stage."""
@@ -240,3 +233,8 @@ __all__ = [
     "MlxVlmStageRunner",
     "MlxVlmSupport",
 ]
+
+# The family registers its own backend; ``backend/`` only names protocols.
+from ...backend import register_backend  # noqa: E402
+
+register_backend("mlx-vlm", MlxVlmBackend)

@@ -139,7 +139,8 @@ class TalkerStage(StageEngine):
 
     def step(self) -> list[tuple[str, Any]]:
         """One dense token for the batch; windowed KV still runs one whole request."""
-        if self._kv == "windowed":
+        runner = self._ensure_runner()
+        if self._kv == "windowed" or not runner.supports_batched_dense:
             return super().step()
         room = self.max_num_seqs - len(self._active)
         while room > 0 and self._pending:

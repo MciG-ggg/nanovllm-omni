@@ -27,6 +27,8 @@ from .talker_recipe import (
 class TorchTalkerRunner:
     """Decodes MiniMind audio codes with torch ops."""
 
+    supports_batched_dense = True
+
     def __init__(
         self,
         model_path: str,

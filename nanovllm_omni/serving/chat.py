@@ -15,6 +15,13 @@ from typing import Any
 _logger = logging.getLogger(__name__)
 
 
+def _chat_sampling(images: list[Any], max_new_tokens: int = 256) -> Any:
+    """SamplingParams for one chat turn; the top-level limit is the real one."""
+    from nanovllm_omni import SamplingParams  # noqa: PLC0415 -- lazy by design
+
+    return SamplingParams(max_tokens=max_new_tokens, extra={"images": images})
+
+
 def register(demo: Any) -> None:
     """Wire the SmolVLM chat tab into the top-level ``gr.Blocks`` instance."""
     import gradio as gr  # noqa: PLC0415 -- lazy
@@ -54,8 +61,6 @@ def register(demo: Any) -> None:
             return history or [], state_val
         from PIL import Image as PILImage  # noqa: PLC0415 -- lazy
 
-        from nanovllm_omni import SamplingParams  # noqa: PLC0415 -- lazy
-
         engine, mid = _ensure(state_val, model_id)
         text = ""
         files: list[str] = []
@@ -80,9 +85,8 @@ def register(demo: Any) -> None:
             except (OSError, ValueError) as exc:
                 _logger.warning("Skipping unreadable chat image %s: %s", f, exc)
         prompt = text if text else "Describe this image."
-        extras: dict[str, Any] = {"images": images, "max_new_tokens": 256}
         try:
-            out = engine.generate([prompt], SamplingParams(extra=extras))[0]
+            out = engine.generate([prompt], _chat_sampling(images))[0]
         except Exception as exc:  # UI boundary must return a visible error.
             _logger.exception("SmolVLM chat inference failed")
             history = list(history) + [{"role": "assistant", "content": f"[error] {exc}"}]

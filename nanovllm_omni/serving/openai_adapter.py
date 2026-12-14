@@ -21,7 +21,7 @@ from nanovllm_omni.config.registry import load_deploy_config
 
 from .batch_gate import DEFAULT_BATCH_WINDOW_MS, DEFAULT_MAX_BATCH, BatchGate
 
-DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "deploy" / "minimind_omni.yaml"
+DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "deploy" / "minimind_omni.yaml"
 
 _logger = logging.getLogger(__name__)
 

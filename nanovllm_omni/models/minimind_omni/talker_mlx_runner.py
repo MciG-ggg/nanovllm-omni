@@ -35,6 +35,11 @@ def _as_mx(value: Any, dtype: Any) -> mx.array:
 class MlxTalkerRunner:
     """Decodes MiniMind audio codes with MLX ops."""
 
+    # The MLX runner owns the whole dense decode in ``generate``; it does not
+    # expose the torch batch primitives (``_device`` / ``_logits``) the stage's
+    # batched dense path uses.
+    supports_batched_dense = False
+
     def __init__(
         self,
         model_path: str,

@@ -175,13 +175,15 @@ def serve(
                     raise RuntimeError("engine returned no output")
                 request_latency_ms = (time.perf_counter() - started) * 1000.0
                 payload = outputs[0].to_dict()
-                body = chat_completion(payload, model, len(text.split()))
+                prompt_words = len(text.split())
+                body = chat_completion(payload, model, prompt_words)
                 if log_requests:
                     custom = getattr(outputs[0], "custom_output", None) or {}
                     stage_ms = custom.get("stage_ms") or {}
                     parts = [
                         f"request_latency_ms={request_latency_ms:.3f}",
-                        f"prompt_tokens={len(text.split())}",
+                        # Space-delimited words, not tokenizer tokens.
+                        f"prompt_words={prompt_words}",
                     ]
                     parts.extend(
                         f"{name}_ms={float(value):.3f}" for name, value in stage_ms.items()

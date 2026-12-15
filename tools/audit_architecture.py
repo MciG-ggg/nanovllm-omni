@@ -85,12 +85,11 @@ def _is_forbidden_name(name: str) -> bool:
 
 
 def _allowed_backend_hint(path: Path, value: str) -> bool:
-    return (
-        path.parent.name == "backend"
-        and path.name == "__init__.py"
-        and "mlx-vlm" in value
-        and "was removed" in value
+    allowed = (
+        "backend 'mlx-vlm' was removed; use 'mlx'. SmolVLM selects its own "
+        "runner and processor on the MLX hardware backend."
     )
+    return path.parent.name == "backend" and path.name == "__init__.py" and value == allowed
 
 
 def check_imports() -> list[str]:

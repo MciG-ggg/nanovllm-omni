@@ -119,12 +119,14 @@ def test_npu_stage_runner_forces_eager_and_forwards_device(monkeypatch, fake_npu
         backend.prepare_stage(config)
         runner = backend.make_stage_runner(object, config)
 
+        assert backend.dtype == "bfloat16"
         assert config.enforce_eager is True
         assert runner.kwargs["device"] == "npu"
         assert torch._dynamo.config.disable is True
 
 
 def test_cuda_stage_runner_keeps_previous_arguments(monkeypatch):
+    monkeypatch.setattr(stage_runner, "_ensure_dist", lambda: None)
     monkeypatch.setattr(stage_runner, "StageRunner", _FakeRunner)
     config = types.SimpleNamespace(enforce_eager=False)
 

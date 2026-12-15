@@ -187,7 +187,7 @@ def _parse_wave(text: str) -> dict:
             requests.append(dict(part.split("=", 1) for part in line.split()))
         elif line.startswith("sched "):
             sched.append(dict(part.split("=", 1) for part in line.split()[1:]))
-    tokens = sum(int(row["batch_size"]) for row in sched)
+    tokens = sum(int(row["scheduled_tokens"]) for row in sched)
     return {"requests": requests, "sched": sched, "tokens": tokens}
 
 

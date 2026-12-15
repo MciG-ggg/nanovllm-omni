@@ -34,6 +34,7 @@ def _build_mlx_talker(**kwargs: Any) -> Any:
 
 _TALKER_RUNNER_FACTORIES = {
     "torch": _build_torch_talker,
+    "ascend": _build_torch_talker,
     "mlx": _build_mlx_talker,
 }
 
@@ -104,10 +105,11 @@ class TalkerStage(StageEngine):
 
         extra = getattr(self.args, "extra", None) or {}
         backend_name = _stage_backend(self.args, extra)
-        dtype = getattr(self.args, "dtype", None) or "float16"
+        dtype_arg = getattr(self.args, "dtype", None)
         from nanovllm_omni.backend import get_backend
 
-        backend = get_backend(backend_name, dtype=dtype)
+        backend = get_backend(backend_name, **({"dtype": dtype_arg} if dtype_arg else {}))
+        dtype = dtype_arg or backend.dtype
         checkpoint = getattr(self.args, "model", None)
         if not checkpoint:
             raise ValueError("OmniEngineArgs.model is required to construct a StageRunner")
@@ -115,9 +117,10 @@ class TalkerStage(StageEngine):
         from ...backend.device import default_torch_device
 
         device = getattr(self.args, "device", None) or default_torch_device()
-        factory = _TALKER_RUNNER_FACTORIES.get(backend.name)
+        runner_backend = "ascend" if backend.device == "npu" else backend.name
+        factory = _TALKER_RUNNER_FACTORIES.get(runner_backend)
         if factory is None:
-            raise ValueError(f"no MiniMind talker runner for backend {backend.name!r}")
+            raise ValueError(f"no MiniMind talker runner for backend {runner_backend!r}")
         self._runner = factory(
             model_path=model_path,
             device=device,

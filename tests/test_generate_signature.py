@@ -107,6 +107,14 @@ def test_generate_default_returns_list() -> None:
     assert runner.calls == [("hello", None, None)]
 
 
+def test_public_api_exports_modal_types() -> None:
+    import nanovllm_omni
+    from nanovllm_omni.config import ModalPayload, OmniTextPrompt
+
+    assert nanovllm_omni.ModalPayload is ModalPayload
+    assert nanovllm_omni.OmniTextPrompt is OmniTextPrompt
+
+
 def test_generate_accepts_list_and_single_sampling() -> None:
     runner = _RunnerStub()
     omni = _make_omni(runner)

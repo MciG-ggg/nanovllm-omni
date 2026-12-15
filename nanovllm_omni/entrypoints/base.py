@@ -244,19 +244,22 @@ class OmniBase:
         return self._deploy
 
     def _ensure_executor(self) -> PipelineExecutor:
-        if self._executor is None:
+        executor = self._executor
+        if executor is None:
             with self._executor_lock:
-                if self._executor is None:
+                executor = self._executor
+                if executor is None:
                     from ..engine.executor import PipelineExecutor
 
                     pipeline = self._resolve_pipeline()
                     deploy = self._resolve_deploy()
-                    self._executor = PipelineExecutor(
+                    executor = PipelineExecutor(
                         pipeline=pipeline,
                         deploy=deploy,
                         args=self.engine_args,
                     )
-        return self._executor
+                    self._executor = executor
+        return executor
 
     def close(self) -> None:
         """Stop the engine loop owned by this entrypoint."""

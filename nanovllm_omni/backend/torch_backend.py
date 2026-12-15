@@ -32,7 +32,11 @@ class TorchBackend:
 
             object.__setattr__(self, "device", default_torch_device())
         if self.dtype is None:
-            object.__setattr__(self, "dtype", "float16")
+            object.__setattr__(
+                self,
+                "dtype",
+                "bfloat16" if self.device == "npu" else "float16",
+            )
         if self.device == "npu":
             from .ascend_backend import AscendBackend
 

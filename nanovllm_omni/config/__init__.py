@@ -7,7 +7,12 @@ lazy tuple-based stage resolution) and ``params.py`` (``SamplingParams`` /
 entrypoints here would reintroduce the import cycle this layout avoids.
 """
 
-from nanovllm_omni.config.params import OmniEngineArgs, SamplingParams
+from nanovllm_omni.config.params import (
+    ModalPayload,
+    OmniEngineArgs,
+    OmniTextPrompt,
+    SamplingParams,
+)
 from nanovllm_omni.config.registry import (
     OMNI_MODELS,
     OMNI_PIPELINES,
@@ -36,6 +41,8 @@ __all__ = [
     "resolve_pipeline_config",
     "load_deploy_config",
     "merge_pipeline_deploy",
+    "ModalPayload",
     "OmniEngineArgs",
+    "OmniTextPrompt",
     "SamplingParams",
 ]

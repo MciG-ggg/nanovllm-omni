@@ -94,7 +94,7 @@ def test_family_tables_own_runner_and_support_dispatch() -> None:
     from nanovllm_omni.models.minimind_omni import talker_stage
     from nanovllm_omni.models.smolvlm import stage as smolvlm_stage
 
-    assert set(talker_stage._TALKER_RUNNER_FACTORIES) == {"torch", "mlx"}
+    assert set(talker_stage._TALKER_RUNNER_FACTORIES) == {"torch", "ascend", "mlx"}
     assert set(smolvlm_stage._VISION_CLASS_KWARGS) == {"ascend"}
     assert "make_family_runner" not in dir(Backend)
     assert "make_family_support" not in dir(Backend)

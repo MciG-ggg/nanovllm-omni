@@ -367,12 +367,14 @@ def test_cold_start_concurrent_generate_creates_one_executor(monkeypatch):
     omni._deploy = DeployConfig()
     barrier = threading.Barrier(8)
     results: list[str] = []
+    executor_ids: list[int] = []
     errors: list[BaseException] = []
 
     def worker(index: int) -> None:
         barrier.wait()
         try:
             results.append(omni.generate([f"p{index}"])[0].outputs)
+            executor_ids.append(id(omni._executor))
         except BaseException as exc:  # noqa: BLE001 - surfaced below
             errors.append(exc)
 
@@ -387,5 +389,6 @@ def test_cold_start_concurrent_generate_creates_one_executor(monkeypatch):
 
     assert errors == []
     assert len(created) == 1
+    assert len(set(executor_ids)) == 1
     assert omni._executor is None
     assert sorted(results) == [f"out(p{i})" for i in range(8)]

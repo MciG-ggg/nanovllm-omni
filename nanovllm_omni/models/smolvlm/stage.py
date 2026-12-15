@@ -203,8 +203,9 @@ class SmolVLMStage(ARStage):
         # eager path. 2048 covers one image plus 512 generated tokens.
         config.graph_max_seq_len = 2048
         backend.prepare_stage(config)
+        vision_backend = "ascend" if backend.device == "npu" else backend.name
         model_cls = _vision_model_class(
-            backend.name, model_class or SmolVLMForConditionalGeneration
+            vision_backend, model_class or SmolVLMForConditionalGeneration
         )
         # The backend chooses the runner class; the model family only
         # supplies its MLX loader/cache/forward adapter.

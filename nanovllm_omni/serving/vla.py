@@ -43,8 +43,6 @@ def register(demo: Any) -> None:
         import numpy as np  # noqa: PLC0415 -- lazy
         from PIL import Image as PILImage  # noqa: PLC0415 -- lazy
 
-        from nanovllm_omni import SamplingParams  # noqa: PLC0415 -- lazy
-
         if image is None:
             raise gr.Error("Upload an RGB observation.")
         if isinstance(image, PILImage.Image):
@@ -58,10 +56,7 @@ def register(demo: Any) -> None:
         # uses a real state vector. UI stub always sends zero.
         state_vec = np.zeros(8, dtype=np.float32)
         try:
-            out = engine.generate(
-                [task],
-                SamplingParams(extra={"image": arr, "state": state_vec}),
-            )[0]
+            out = engine.generate([{"prompt": task, "image": arr, "state": state_vec}])[0]
         except Exception as exc:  # UI boundary must return a visible error.
             _logger.exception("SmolVLA inference failed")
             raise gr.Error(f"SmolVLA inference failed: {exc}") from exc

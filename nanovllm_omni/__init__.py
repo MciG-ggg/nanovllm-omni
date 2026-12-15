@@ -1,4 +1,10 @@
-from .config.params import OmniEngineArgs, OmniPromptType, SamplingParams
+from .config.params import (
+    ModalPayload,
+    OmniEngineArgs,
+    OmniPromptType,
+    OmniTextPrompt,
+    SamplingParams,
+)
 from .entrypoints import AsyncOmni, Omni, OmniBase
 from .outputs import (
     MultimodalPayload,
@@ -16,6 +22,8 @@ __all__ = [
     "SamplingParams",
     "OmniEngineArgs",
     "OmniPromptType",
+    "OmniTextPrompt",
+    "ModalPayload",
     "OmniRequestOutput",
     "MultimodalPayload",
     "OutputModality",

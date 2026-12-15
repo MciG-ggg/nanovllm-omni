@@ -225,12 +225,16 @@ class ARStage(StageEngine):
         """Run one synchronous request on the persistent scheduler when idle."""
         if self.has_pending():
             raise RuntimeError("cannot run synchronous call while AR requests are in flight")
-        self.add_request(StageRequest("__sync__", payload, sampling))
-        result: Any = None
-        while self.has_pending():
-            for _request_id, output in self.step():
-                result = output
-        return result
+        try:
+            self.add_request(StageRequest("__sync__", payload, sampling))
+            result: Any = None
+            while self.has_pending():
+                for _request_id, output in self.step():
+                    result = output
+            return result
+        except Exception:
+            self.drop_pending()
+            raise
 
     # -- step collaborators ------------------------------------------------
 

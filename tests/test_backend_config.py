@@ -31,6 +31,66 @@ def test_mlx_vlm_is_rejected_with_a_migration_hint() -> None:
         OmniEngineArgs("smolvlm", backend="mlx-vlm")
 
 
+def test_mlx_vlm_in_extra_is_rejected_at_the_argument_boundary() -> None:
+    with pytest.raises(ValueError, match="use 'mlx'"):
+        OmniEngineArgs("smolvlm", extra={"backend": "mlx-vlm"})
+
+
+def test_mlx_vlm_in_deploy_yaml_is_rejected_at_parse_time() -> None:
+    data = "stages:\n  - name: vlm\n    backend: mlx-vlm\n"
+    with pytest.raises(ValueError, match="use 'mlx'"):
+        load_deploy_config(_write_yaml(data))
+
+
+def test_get_backend_rejects_mlx_vlm_with_the_same_hint() -> None:
+    from nanovllm_omni.backend import get_backend
+
+    with pytest.raises(ValueError, match="use 'mlx'"):
+        get_backend("mlx-vlm")
+
+
+def test_omni_rejects_mlx_vlm_deploy_yaml_at_construction() -> None:
+    from nanovllm_omni.entrypoints.omni import Omni
+
+    path = _write_yaml("stages:\n  - name: vlm\n    backend: mlx-vlm\n")
+    with pytest.raises(ValueError, match="use 'mlx'"):
+        Omni("stub", extra={"deploy_config_path": str(path)})
+
+
+def _write_yaml(text: str):
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as handle:
+        handle.write(text)
+        name = handle.name
+    return Path(name)
+
+
+def test_all_three_mlx_vlm_bypass_paths_fail_in_a_clean_process() -> None:
+    path = _write_yaml("stages:\n  - name: vlm\n    backend: mlx-vlm\n")
+    code = (
+        "from nanovllm_omni.backend import get_backend\n"
+        "from nanovllm_omni.config.params import OmniEngineArgs\n"
+        "from nanovllm_omni.config.registry import load_deploy_config\n"
+        f"path = {str(path)!r}\n"
+        "checks = [\n"
+        "    lambda: OmniEngineArgs('smolvlm', extra={'backend': 'mlx-vlm'}),\n"
+        "    lambda: load_deploy_config(path),\n"
+        "    lambda: get_backend('mlx-vlm'),\n"
+        "]\n"
+        "for check in checks:\n"
+        "    try:\n"
+        "        check()\n"
+        "    except ValueError as exc:\n"
+        "        assert \"use 'mlx'\" in str(exc), exc\n"
+        "    else:\n"
+        "        raise SystemExit('expected ValueError')\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
 def test_mlx_vlm_rejection_does_not_depend_on_a_prior_model_import() -> None:
     """A clean process has not imported any model family; the error must still be clear."""
     code = (

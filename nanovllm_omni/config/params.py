@@ -103,8 +103,7 @@ class OmniEngineArgs:
                 default = _default_device()
             setattr(self, f.name, kwargs.pop(f.name, default))
         self.extra.update(kwargs)
-        if self.backend is not None:
-            self.validate_backend()
+        self.validate_backend()
 
     def validate_backend(self) -> None:
         """Fail fast on an unknown backend name.
@@ -114,13 +113,7 @@ class OmniEngineArgs:
         error at the argument boundary, where the typo is, and avoids building
         a backend just to validate its name.
         """
-        from nanovllm_omni.backend import available_backends
+        from nanovllm_omni.backend import validate_backend_name
 
-        if self.backend == "mlx-vlm":
-            raise ValueError(
-                "backend 'mlx-vlm' was removed; use 'mlx'. SmolVLM selects its "
-                "own runner and processor on the MLX hardware backend."
-            )
-        known = available_backends()
-        if self.backend not in known:
-            raise ValueError(f"unknown backend {self.backend!r}; available: {known}")
+        validate_backend_name(self.backend)
+        validate_backend_name(self.extra.get("backend"))

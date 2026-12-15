@@ -113,6 +113,7 @@ class PipelineRunner:
                 setattr(args, field_name, value)
         if stage_deploy.devices is not None:
             args.extra["devices"] = stage_deploy.devices
+        args.validate_backend()
         return args
 
     def _ensure_stages(self) -> list[Any]:

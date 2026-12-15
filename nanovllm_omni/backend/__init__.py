@@ -24,6 +24,32 @@ from .base import Backend, BackendCapabilities, StageRunner
 
 _FACTORIES: dict[str, Callable[..., Backend]] = {}
 
+_REMOVED_BACKENDS = {
+    "mlx-vlm": (
+        "backend 'mlx-vlm' was removed; use 'mlx'. SmolVLM selects its "
+        "own runner and processor on the MLX hardware backend."
+    ),
+}
+
+
+def validate_backend_name(name: str | None) -> str | None:
+    """Reject removed or unknown backend names at any entry boundary.
+
+    One definition for the error message: argument construction, deploy
+    YAML parsing, stage-arg overlay and ``get_backend`` all pass through
+    here, so a clean process reports the same hint on every path.
+    """
+    if name is None:
+        return None
+    if not isinstance(name, str):
+        raise ValueError(f"backend must be a string, got {name!r}")
+    if name in _REMOVED_BACKENDS:
+        raise ValueError(_REMOVED_BACKENDS[name])
+    known = available_backends()
+    if name not in known:
+        raise ValueError(f"unknown backend {name!r}; available: {known}")
+    return name
+
 
 def register_backend(name: str, factory: Callable[..., Backend]) -> None:
     """Register a backend factory under ``name``."""
@@ -45,8 +71,7 @@ def get_backend(name: str | None = None, **kwargs: Any) -> Backend:
     """
     if name is None:
         name = _default_backend_name()
-    if name not in _FACTORIES:
-        raise ValueError(f"unknown backend {name!r}; available: {available_backends()}")
+    validate_backend_name(name)
     return _FACTORIES[name](**kwargs)
 
 
@@ -86,4 +111,5 @@ __all__ = [
     "available_backends",
     "get_backend",
     "register_backend",
+    "validate_backend_name",
 ]

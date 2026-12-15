@@ -73,7 +73,7 @@ def main() -> None:
     )
     parser.add_argument("--max-new-tokens", type=int, default=128)
     parser.add_argument("--device", default=None)
-    parser.add_argument("--backend", default=None, help="torch / ascend / mlx-vlm")
+    parser.add_argument("--backend", default=None, help="torch / ascend / mlx")
     parser.add_argument(
         "--allow-download", action="store_true", help="allow Hub download (default: local-only)"
     )
@@ -94,13 +94,10 @@ def main() -> None:
         extra["checkpoint_path"] = args.model
     backend_kwargs = {} if args.backend is None else {"backend": args.backend}
     omni = Omni(args.model, device=args.device, **backend_kwargs, extra=extra)
-    sp_extra: dict[str, Any] = {
-        "images": [image],
-        "max_new_tokens": args.max_new_tokens,
-    }
+    sp_extra: dict[str, Any] = {"images": [image]}
     out = omni.generate(
         [args.prompt],
-        SamplingParams(extra=sp_extra),
+        SamplingParams(max_tokens=args.max_new_tokens, extra=sp_extra),
     )[0]
     text = out.multimodal_output["text"]
     print(f"=== prompt ===\n{args.prompt}\n=== output ===\n{text}\n(image={image_path})")

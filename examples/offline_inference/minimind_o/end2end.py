@@ -27,7 +27,7 @@ def main() -> None:
     parser.add_argument("--prompt", default="你好，请用一句话介绍你自己。")
     parser.add_argument("--max-tokens", type=int, default=None)
     parser.add_argument("--device", default=None)
-    parser.add_argument("--backend", default=None, help="torch / ascend / mlx / mlx-vlm")
+    parser.add_argument("--backend", default=None, help="torch / ascend / mlx")
     parser.add_argument("--deploy-config", default=None)
     parser.add_argument("--out", default="audio.wav")
     args = parser.parse_args()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Smoke: Omni.generate -> text, on the MLX-VLM backend.
+"""Smoke: Omni.generate -> text, on the MLX backend.
 
 The torch track rides the fork's triton attention kernel, which has no
 macOS wheel, so on an Apple Silicon host this is the only way to run
@@ -68,12 +68,13 @@ def main() -> None:
     image = Image.open(image_path).convert("RGB")
 
     extra: dict[str, Any] = {"allow_hf_download": False}
-    omni = Omni(args.model, backend="mlx-vlm", device="cpu", extra=extra)
+    omni = Omni(args.model, backend="mlx", device="cpu", extra=extra)
     out = omni.generate(
         [args.prompt],
         SamplingParams(
             temperature=0.0,
-            extra={"images": [image], "max_new_tokens": args.max_new_tokens},
+            max_tokens=args.max_new_tokens,
+            extra={"images": [image]},
         ),
     )[0]
     if out.error:
@@ -81,7 +82,7 @@ def main() -> None:
 
     print(f"=== prompt ===\n{args.prompt}")
     print(f"=== output ===\n{out.multimodal_output['text']}")
-    print(f"(image={image_path}, backend=mlx-vlm)")
+    print(f"(image={image_path}, backend=mlx)")
 
 
 if __name__ == "__main__":

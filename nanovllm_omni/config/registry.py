@@ -224,6 +224,10 @@ class DeployStageConfig:
             raise ValueError(f"device must be a string or null, got {self.device!r}")
         if self.backend is not None and not isinstance(self.backend, str):
             raise ValueError(f"backend must be a string or null, got {self.backend!r}")
+        if self.backend is not None:
+            from nanovllm_omni.backend import validate_backend_name
+
+            validate_backend_name(self.backend)
         if self.devices is not None and not isinstance(self.devices, (str, tuple)):
             raise ValueError(f"devices must be a string, sequence, or null, got {self.devices!r}")
         if isinstance(self.devices, tuple) and not all(

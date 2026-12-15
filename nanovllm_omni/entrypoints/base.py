@@ -163,6 +163,11 @@ class OmniBase:
     def __init__(self, model: str, **kwargs: Any) -> None:
         self.model = model
         self.engine_args = OmniEngineArgs(model=model, **kwargs)
+        deploy_path = (self.engine_args.extra or {}).get("deploy_config_path")
+        if deploy_path is not None:
+            # Validate the caller-supplied deploy YAML at construction so a
+            # bad backend name fails before any model or stage is built.
+            load_deploy_config(deploy_path)
         self._pipeline: PipelineConfig | None = None
         self._deploy: DeployConfig | None = None
         self._executor: PipelineExecutor | None = None

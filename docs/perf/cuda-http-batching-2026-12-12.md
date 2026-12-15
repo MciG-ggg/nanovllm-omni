@@ -6,10 +6,22 @@
 > `batch_size` / `concurrency_histogram` / `admit_wait_ms` 字段随 `BatchGate` 一起消失。
 > 本节数字与结论是**当时（`16ea291`）的实测**，复现要 checkout 那个 commit；不要拿它描述现在。
 >
-> **可观测性待补**：删掉 `BatchGate` 后，HTTP 侧目前只剩启动横幅（含三个准入参数）与整段耗时，
-> 没有逐步 / 逐请求字段。Code 正在把观测点改挂到 `AdmissionScheduler.schedule`，并补客观的
-> 逐请求字段（不写假的 `waiting=0`、不把总耗时冒充 `ttft_ms`）；**字段名待定，落地后在此补一笔**，
-> 在那之前不要按这份旧格式去解析新日志。
+> **现行可观测格式（2026-12-15，`f77456b`）**——上面那些样例不能再当现在的日志格式去解析。
+> 现在的 HTTP 侧是**每完成一个请求打一行**
+> （`nanovllm_omni/serving/openai_adapter.py` 的 `serve(..., log_requests=True)`；该参数默认
+> 开启，`openai_adapter.main` 与 `tools/bench_http_batch.py` 两个调用点都用默认值，
+> 目前没有关掉它的 CLI 开关）：
+>
+> - `request_latency_ms=<ms>`：该请求 `engine.generate` 的真实耗时；
+> - `prompt_tokens=<n>`：**注意这是 `len(text.split())` 的空格分词数，不是 tokenizer 的
+>   token 数**，别拿它算 tok/s；
+> - `<stage>_ms=<ms>`：`custom_output["stage_ms"]` 里每个 stage 一项，名字动态（如 `thinker_ms`
+>   / `talker_ms` / `code2wav_ms`），是各 stage 的真实耗时。
+>
+> 调度侧：`tools/bench_http_batch.py` 把观测点挂在 `AdmissionScheduler.schedule` 上——推迟准入
+> 的等待者在 `finally` 里恢复之后才读 `len(inner.waiting)`，所以不会再把推迟步误报成
+> `waiting=0`；输出行是 `sched batch_size=… waiting=… running=… prefill=… decode=…
+> scheduled_tokens=…`。**不再有**假的 `waiting=0`，**不再有**把总耗时冒充 `ttft_ms` 的字段。
 
 HTTP 线程不再调用 engine。请求进队列，一个 drain 线程在窗口内把它们收成一批，调一次 `engine.generate`。
 

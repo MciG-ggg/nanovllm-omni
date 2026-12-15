@@ -330,6 +330,15 @@ loop 的入口，**没有第二个线程在 step 引擎**。
 只在它为空时补一个。**这个口径是「请求到达执行器」，不是「进入 scheduler」**——上游用的是
 哪个时钟源**未核对**，差一个时钟源会改变窗口语义。
 
+**可观测性（2026-12-15 起）**：HTTP 侧每完成一个请求打一行——`request_latency_ms`、
+`prompt_tokens`、以及每个 stage 一项 `<stage>_ms`（`serving/openai_adapter.py` 的
+`serve(..., log_requests=True)`，默认开启）；调度侧 `tools/bench_http_batch.py` 挂
+`AdmissionScheduler.schedule` 打 `sched batch_size=… waiting=… running=… prefill=… decode=…`，
+读的是推迟等待者恢复之后的真实 `waiting`。旧的 `step_idx` / `concurrency_histogram` /
+`admit_wait_ms` 已随 `BatchGate` 消失，样例见
+`docs/perf/cuda-http-batching-2026-12-12.md` 的日期注。注意 `prompt_tokens` 是空格分词数，
+不是 tokenizer 的 token 数。
+
 ## 6. 本地侧现状（`bbdaa7c`，逐条带行号）
 
 **调度**

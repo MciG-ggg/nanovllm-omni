@@ -27,7 +27,6 @@ below is the same on both tracks.
 
 from __future__ import annotations
 
-import functools
 from typing import Any
 
 from nanovllm_omni.engine.ar_stage import ARRequest, ARStage
@@ -68,6 +67,10 @@ class TorchVlmSupport:
         import torch
 
         torch.manual_seed(int(value))
+
+    def embed_tokens(self, token_ids: Any) -> Any:
+        """Text embeddings ``[N, hidden]`` for prompt packing."""
+        return self.model.model.text_model.embed_tokens(token_ids)
 
     def encode(self, prompt_text: str, images: list[Any]) -> tuple[Any, Any]:
         """The processor's ``input_ids`` and ``pixel_values`` for one request."""
@@ -139,10 +142,7 @@ class SmolVLMStage(ARStage):
         import transformers
 
         from nanovllm_omni.backend import get_backend
-        from nanovllm_omni.backend.torch_runner import (
-            _ensure_dist,
-            stage_kwargs_from_args,
-        )
+        from nanovllm_omni.backend.torch_runner import stage_kwargs_from_args
 
         extra = dict(getattr(args, "extra", None) or {})
         allow_hf = bool(extra.get("allow_hf_download", False))
@@ -159,14 +159,7 @@ class SmolVLMStage(ARStage):
 
         # The backend owns the default dtype (torch/mlx: float16, ascend:
         # bfloat16); the stage only forwards an explicit caller choice.
-        probe = get_backend(backend_name)
-        backend_kwargs: dict[str, Any] = {}
-        if dtype_arg is not None:
-            backend_kwargs["dtype"] = dtype_arg
-        if probe.capabilities.device_kwarg:
-            # ``args.device`` is a torch knob and reads "cpu" on a host
-            # without CUDA, while MLX runs on the unified-memory GPU.
-            backend_kwargs["device"] = self.device
+        backend = get_backend(backend_name, **({"dtype": dtype_arg} if dtype_arg else {}))
 
         # 1) Build the fork StageRunner. Its ModelRunner constructs and
         # loads the whole ``SmolVLMForConditionalGeneration`` (vision +
@@ -190,18 +183,8 @@ class SmolVLMStage(ARStage):
             model_dir = snapshot_download(model_id, local_files_only=not allow_hf)
         except Exception:  # pragma: no cover - rely on load_model to fail loud
             model_dir = model_id
-        backend = get_backend(backend_name, **backend_kwargs)
         dtype_str = backend.dtype
         self.dtype = dtype_str
-        if backend.capabilities.process_group:
-            # Fork layers (VocabParallelEmbedding, QKVParallelLinear, etc.)
-            # read ``dist.get_rank()`` at construction time. The fork's
-            # ModelRunner calls _ensure_dist() internally; SmolVLMModel is
-            # built BEFORE ModelRunner so we must do the same init up front
-            # (no-op after ModelRunner init: the monkey-patched init skips
-            # duplicate calls). The MLX track has no fork ModelRunner, and
-            # NCCL does not exist on a Mac.
-            _ensure_dist()
         config = backend.make_config(
             model_path=model_dir,
             **stage_kwargs_from_args(args),
@@ -214,35 +197,35 @@ class SmolVLMStage(ARStage):
         # the fork default (512) sends every image decode step to the
         # eager path. 2048 covers one image plus 512 generated tokens.
         config.graph_max_seq_len = 2048
-        model_cls = model_class or SmolVLMForConditionalGeneration
-        if backend.name == "ascend":
-            # Plain transformers vision tower: eager attention avoids an
-            # SDPA/flash backend dependency on torch.npu.
-            model_cls = functools.partial(model_cls, vision_attn_implementation="eager")
+        backend.prepare_stage(config)
+        model_cls = backend.prepare_model_class(
+            model_class or SmolVLMForConditionalGeneration, vision=True
+        )
         # The backend chooses the runner class; the model family only
         # supplies its MLX loader/cache/forward adapter.
         from .vlm_mlx import SmolVlmMlxFamily
 
-        self._mlx_family = SmolVlmMlxFamily()
+        family = SmolVlmMlxFamily()
         self.stage_runner = backend.make_stage_runner(
-            model_class=model_cls, config=config, family=self._mlx_family
+            model_class=model_cls, config=config, family=family
         )
         self.model = self.stage_runner.model
         self.model.eval()
-        if backend.capabilities.array_framework == "mlx":
-            self._embed = self.model.language_model.embed_tokens
-            self.vlm = self._mlx_family.make_support(self.stage_runner)
-        else:
-            self._embed = self.model.model.text_model.embed_tokens
-            self.vlm = self._make_torch_support(
-                model_id=model_id, dtype_str=dtype_str, allow_hf=allow_hf, transformers=transformers
-            )
+        self.vlm = backend.make_family_support(
+            torch_factory=lambda: self._make_torch_support(
+                model_id=model_id,
+                dtype_str=dtype_str,
+                allow_hf=allow_hf,
+                transformers=transformers,
+            ),
+            mlx_factory=lambda: family.make_support(self.stage_runner),
+        )
         self.processor = self.vlm.processor
         self.image_token_id = self.vlm.image_token_id
         self.eos_token_id = self.vlm.eos_token_id
         self._init_ar(
             self.stage_runner,
-            execution=backend.make_ar_execution(),
+            execution=backend.make_ar_execution(self.stage_runner),
             eos_id=self.eos_token_id,
         )
 
@@ -291,7 +274,7 @@ class SmolVLMStage(ARStage):
 
     def embed_tokens(self, token_ids: Any) -> Any:
         """Text embeddings in the backend's array framework."""
-        return self._embed(token_ids)
+        return self.vlm.embed_tokens(token_ids)
 
     def prepare_ar_request(self, payload: Any, sampling: Any) -> ARRequest:
         """Tokenize and run vision prefill for one SmolVLM request."""

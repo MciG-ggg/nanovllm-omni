@@ -20,28 +20,7 @@ here and not one level up.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
-
-
-@dataclass(frozen=True)
-class BackendCapabilities:
-    """What a backend can do. Stages read this instead of guessing."""
-
-    paged_kv: bool = True
-    """Whether the fork scheduler's block table owns the KV cache."""
-
-    process_group: bool = True
-    """Whether runner construction needs ``torch.distributed`` initialized."""
-
-    graph_capture: bool = True
-    """Whether CUDA graph capture is available on this backend."""
-
-    device_kwarg: bool = True
-    """Whether the stage's torch device string is meaningful to ``make_config``."""
-
-    array_framework: str = "torch"
-    """The array framework a family-specific runner needs (``torch`` or ``mlx``)."""
 
 
 @runtime_checkable
@@ -132,7 +111,6 @@ class Backend(Protocol):
     name: str
     device: str
     dtype: str
-    capabilities: BackendCapabilities
 
     def make_config(self, model_path: str, **kwargs: Any) -> Any:
         """Build the backend's per-stage config object.
@@ -142,15 +120,49 @@ class Backend(Protocol):
         a framework's config class.
         """
 
-    def make_stage_runner(self, model_class: type, config: Any, **kwargs: Any) -> StageRunner:
+    def prepare_stage(self, config: Any) -> None:
+        """Initialize backend runtime state before the runner is built.
+
+        The torch tracks initialize the process group here; NPU/Ascend also
+        force eager and disable dynamo. The MLX track has nothing to do.
+        """
+
+    def make_stage_runner(
+        self, model_class: type, config: Any, *, family: Any = None
+    ) -> StageRunner:
         """Build the runner that executes AR steps for one stage."""
 
-    def make_ar_execution(self) -> Any:
+    def make_ar_execution(self, runner: StageRunner) -> Any:
         """Build the one-step executor matching this backend's KV layout.
 
         The stage hands this object to ``ARStage`` so the stage never
         branches on a backend name or probes the runner's attributes.
         """
 
+    def prepare_model_class(self, model_class: type, *, vision: bool = False) -> type:
+        """Bind backend-specific model-class options.
 
-__all__ = ["Backend", "BackendCapabilities", "StageRunner"]
+        Ascend's plain-transformers vision tower asks for eager attention;
+        torch and MLX return the class unchanged.
+        """
+
+    def make_decode_helper(self, runner: StageRunner, family: Any) -> Any:
+        """Optional family decode helper (MiniMind's ``MlxDecode``); else None."""
+
+    def make_family_runner(
+        self,
+        *,
+        torch_factory: Any,
+        mlx_factory: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Choose a family-provided runner for this backend's hardware."""
+
+    def make_family_support(self, *, torch_factory: Any, mlx_factory: Any) -> Any:
+        """Choose a family-provided support object for this backend's hardware."""
+
+    def checkpoint_for_role(self, checkpoint: str, role: str) -> str:
+        """Map a family checkpoint to this backend's on-disk layout."""
+
+
+__all__ = ["Backend", "StageRunner"]

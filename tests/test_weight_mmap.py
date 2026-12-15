@@ -6,7 +6,7 @@ import os
 
 import pytest
 
-from nanovllm_omni.serving.weights import load_mapped_weights
+from nanovllm_omni.backend.mlx_weights import load_mapped_weights
 
 MLX_THINKER = os.path.expanduser("~/models/minimind-3o/mlx-thinker")
 SMOLVLM = os.path.expanduser("~/models/smolvlm-500m-instruct")
@@ -14,7 +14,7 @@ SMOLVLM = os.path.expanduser("~/models/smolvlm-500m-instruct")
 
 def test_realize_once_marks_the_module_instead_of_its_id() -> None:
     mx = pytest.importorskip("mlx.core")
-    from nanovllm_omni.serving.weights import realize_once
+    from nanovllm_omni.backend.mlx_weights import realize_once
 
     class _Model:
         def __init__(self) -> None:

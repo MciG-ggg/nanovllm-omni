@@ -318,7 +318,7 @@ class MlxTalker(nn.Module):
         cache: MlxTalkerKVCache | None = None,
     ) -> list[mx.array]:
         """Return the eight codebook logits for the last sequence position."""
-        from ...serving.weights import realize_once
+        from ...backend.mlx_weights import realize_once
 
         realize_once(self)
         embeds = self.embed_tokens(audio_codes)
@@ -344,7 +344,7 @@ class MlxTalker(nn.Module):
 
 def load_mlx_talker(model_dir: str, *, dtype: str = "float16", device: str = "gpu") -> MlxTalker:
     """Load the talker weights from a converted MiniMind-O talker directory."""
-    from ...serving.weights import load_mapped_weights
+    from ...backend.mlx_weights import load_mapped_weights
 
     mx.set_default_device(getattr(mx, device))
     target_dtype = getattr(mx, dtype)

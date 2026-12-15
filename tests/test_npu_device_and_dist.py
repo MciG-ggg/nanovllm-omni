@@ -90,14 +90,22 @@ class _FakeRunner:
         self.kwargs = kwargs
 
 
-def test_npu_stage_runner_forces_eager_and_forwards_device(monkeypatch):
+def test_npu_stage_runner_forces_eager_and_forwards_device(monkeypatch, fake_npu):
     import torch
 
     monkeypatch.setattr(stage_runner, "StageRunner", _FakeRunner)
-    config = types.SimpleNamespace(enforce_eager=False)
+    monkeypatch.setattr(stage_runner, "_ensure_dist", lambda: None)
+    config = types.SimpleNamespace(
+        enforce_eager=False,
+        max_num_seqs=1,
+        max_model_len=256,
+        kvcache_block_size=256,
+    )
 
     with torch._dynamo.config.patch(disable=False):
-        runner = TorchBackend(device="npu").make_stage_runner(object, config)
+        backend = TorchBackend(device="npu")
+        backend.prepare_stage(config)
+        runner = backend.make_stage_runner(object, config)
 
         assert config.enforce_eager is True
         assert runner.kwargs["device"] == "npu"
@@ -145,11 +153,11 @@ def test_cuda_make_config_keeps_automatic_sizing(monkeypatch):
 def test_ascend_stage_runner_disables_dynamo(monkeypatch):
     import torch
 
-    from nanovllm_omni.backend import ascend_attention, ascend_backend
+    from nanovllm_omni.backend import ascend_backend
 
     monkeypatch.setitem(sys.modules, "torch_npu", types.ModuleType("torch_npu"))
     monkeypatch.setattr(stage_runner, "StageRunner", _FakeRunner)
-    monkeypatch.setattr(ascend_attention, "configure", lambda **kwargs: None)
+    monkeypatch.setattr(stage_runner, "_ensure_dist", lambda: None)
     config = types.SimpleNamespace(
         max_num_seqs=1,
         max_model_len=256,
@@ -158,7 +166,9 @@ def test_ascend_stage_runner_disables_dynamo(monkeypatch):
     )
 
     with torch._dynamo.config.patch(disable=False):
-        runner = ascend_backend.AscendBackend().make_stage_runner(object, config)
+        backend = ascend_backend.AscendBackend()
+        backend.prepare_stage(config)
+        runner = backend.make_stage_runner(object, config)
 
         assert torch._dynamo.config.disable is True
         assert config.enforce_eager is True

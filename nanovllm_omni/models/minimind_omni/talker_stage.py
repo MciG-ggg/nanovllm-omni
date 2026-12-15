@@ -88,39 +88,34 @@ class TalkerStage(StageEngine):
         from nanovllm_omni.backend import get_backend
 
         backend = get_backend(backend_name, dtype=dtype)
-        if backend.capabilities.array_framework == "mlx":
-            from .talker_mlx_runner import MlxTalkerRunner
+        checkpoint = getattr(self.args, "model", None)
+        if not checkpoint:
+            raise ValueError("OmniEngineArgs.model is required to construct a StageRunner")
+        model_path = resolve_model_path(backend, _resolve_snapshot(checkpoint), "talker")
+        from ...backend.device import default_torch_device
 
-            checkpoint = getattr(self.args, "model", None)
-            if not checkpoint:
-                raise ValueError("OmniEngineArgs.model is required to construct a StageRunner")
-            model_path = resolve_model_path(backend, _resolve_snapshot(checkpoint), "talker")
-            self._runner = MlxTalkerRunner(
-                model_path,
-                device="gpu",
-                dtype=dtype,
-                impl=self._impl,
-                kv=self._kv,
-            )
-        elif backend.name == "torch":
-            from ...backend.device import default_torch_device
+        device = getattr(self.args, "device", None) or default_torch_device()
+
+        def torch_talker(**kwargs: Any) -> Any:
             from .talker_torch import TorchTalkerRunner
 
-            device = getattr(self.args, "device", None) or default_torch_device()
-            model_path = resolve_model_path(
-                backend,
-                _resolve_snapshot(getattr(self.args, "model", None)),
-                "talker",
-            )
-            self._runner = TorchTalkerRunner(
-                model_path,
-                device=device,
-                dtype=dtype,
-                impl=self._impl,
-                kv=self._kv,
-            )
-        else:
-            raise ValueError(f"no MiniMind talker runner for backend {backend_name!r}")
+            return TorchTalkerRunner(**kwargs)
+
+        def mlx_talker(**kwargs: Any) -> Any:
+            from .talker_mlx_runner import MlxTalkerRunner
+
+            kwargs["device"] = "gpu"
+            return MlxTalkerRunner(**kwargs)
+
+        self._runner = backend.make_family_runner(
+            torch_factory=torch_talker,
+            mlx_factory=mlx_talker,
+            model_path=model_path,
+            device=device,
+            dtype=dtype,
+            impl=self._impl,
+            kv=self._kv,
+        )
         return self._runner
 
     @property

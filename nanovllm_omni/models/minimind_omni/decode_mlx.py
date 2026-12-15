@@ -13,24 +13,12 @@ from __future__ import annotations
 
 from typing import Any
 
-import numpy as np
-import torch
-
 from .stage_runner import (
     ThinkerDecode,
     ThinkerDecoded,
     ThinkerDecodeSession,
     _drain_session,
 )
-
-
-def _mx_to_torch(array: Any) -> Any:
-    """An MLX array as a float32 torch tensor."""
-    import mlx.core as mx
-
-    if isinstance(array, np.ndarray):
-        return torch.from_numpy(array.astype(np.float32, copy=False))
-    return torch.from_numpy(np.asarray(array.astype(mx.float32)))
 
 
 def decode_minimind_mlx(

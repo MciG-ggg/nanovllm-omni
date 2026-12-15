@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from .base import Backend, BackendCapabilities, StageRunner
+from .base import Backend, StageRunner
 
 _FACTORIES: dict[str, Callable[..., Backend]] = {}
 
@@ -106,7 +106,6 @@ _register_builtin_backends()
 
 __all__ = [
     "Backend",
-    "BackendCapabilities",
     "StageRunner",
     "available_backends",
     "get_backend",

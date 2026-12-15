@@ -32,18 +32,13 @@ def _fake_backend(config: SimpleNamespace, captured: dict | None = None) -> Simp
 
     return SimpleNamespace(
         name="torch",
-        capabilities=SimpleNamespace(
-            paged_kv=True,
-            process_group=False,
-            graph_capture=True,
-            device_kwarg=False,
-            array_framework="torch",
-        ),
         make_config=make_config,
-        make_stage_runner=lambda model_class, config: SimpleNamespace(
+        prepare_stage=lambda config: None,
+        make_stage_runner=lambda model_class, config, family=None: SimpleNamespace(
             model_class=model_class, config=config
         ),
-        make_ar_execution=lambda: PagedARExecution(mixed_batch=True),
+        make_decode_helper=lambda runner, family: None,
+        make_ar_execution=lambda runner: PagedARExecution(runner, mixed_batch=True),
     )
 
 
@@ -53,7 +48,6 @@ def _build_stage(monkeypatch: pytest.MonkeyPatch, extra: dict) -> object:
         "nanovllm_omni.models.minimind_omni.bundle._resolve_snapshot", lambda model: model
     )
     monkeypatch.setattr(stage_mod, "get_backend", lambda *a, **k: _fake_backend(config))
-    monkeypatch.setattr(stage_mod, "_ensure_dist", lambda: None)
     monkeypatch.setattr(stage_mod, "resolve_model_path", lambda backend, path, role: path)
     args = SimpleNamespace(model="/tmp/model", device="cpu", extra=extra)
     thinker = stage_mod.ThinkerStage(deploy=None, args=args)
@@ -68,7 +62,6 @@ def _captured_stage_kwargs(monkeypatch: pytest.MonkeyPatch, extra: dict) -> dict
         "nanovllm_omni.models.minimind_omni.bundle._resolve_snapshot", lambda model: model
     )
     monkeypatch.setattr(stage_mod, "get_backend", lambda *a, **k: _fake_backend(config, seen))
-    monkeypatch.setattr(stage_mod, "_ensure_dist", lambda: None)
     monkeypatch.setattr(stage_mod, "resolve_model_path", lambda backend, path, role: path)
     args = SimpleNamespace(model="/tmp/model", device="cpu", extra=extra)
     stage_mod.ThinkerStage(deploy=None, args=args)

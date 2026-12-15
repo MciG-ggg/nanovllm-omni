@@ -196,14 +196,12 @@ def _sample_torch_default(
         if state.request.temperature <= _GREEDY_TEMPERATURE:
             chosen.append(logits[position : position + 1].argmax(dim=-1))
             continue
-        if state.generator is None:
-            state.generator = torch.Generator(device=logits.device)
+        if state.rng is None:
+            state.rng = torch.Generator(device=logits.device)
             if state.request.seed is not None:
-                state.generator.manual_seed(int(state.request.seed))
+                state.rng.manual_seed(int(state.request.seed))
             else:
-                state.generator.manual_seed(
-                    int(torch.empty((), dtype=torch.int64).random_().item())
-                )
+                state.rng.manual_seed(int(torch.empty((), dtype=torch.int64).random_().item()))
         scaled = filter_logits_torch(
             logits[position],
             [],
@@ -212,7 +210,7 @@ def _sample_torch_default(
             top_p=float(getattr(state.request, "top_p", 1.0)),
         )
         probs = torch.softmax(scaled, dim=-1)
-        chosen.append(torch.multinomial(probs, 1, generator=state.generator).view(-1))
+        chosen.append(torch.multinomial(probs, 1, generator=state.rng).view(-1))
     return torch.cat(chosen)
 
 
@@ -230,14 +228,14 @@ def _sample_mlx_default(
         if state.request.temperature <= _GREEDY_TEMPERATURE:
             chosen.append(int(mx.argmax(logits[position], axis=-1).item()))
             continue
-        if state.mlx_key is None:
+        if state.rng is None:
             seed = (
                 int(state.request.seed)
                 if state.request.seed is not None
                 else time.time_ns() % (2**31)
             )
-            state.mlx_key = mx.random.key(seed)
-        state.mlx_key, subkey = mx.random.split(state.mlx_key)
+            state.rng = mx.random.key(seed)
+        state.rng, subkey = mx.random.split(state.rng)
         scaled = filter_logits_mlx(
             logits[position],
             [],

@@ -4,6 +4,19 @@ from __future__ import annotations
 
 from typing import Any
 
+from nanovllm_omni.backend.mlx_runner import MlxFamilyAdapter
+
+
+def _mx_to_torch(array: Any) -> Any:
+    """An MLX array as a float32 torch tensor."""
+    import mlx.core as mx
+    import numpy as np
+    import torch
+
+    if isinstance(array, np.ndarray):
+        return torch.from_numpy(array.astype(np.float32, copy=False))
+    return torch.from_numpy(np.asarray(array.astype(mx.float32)))
+
 
 class _BridgeRecorder:
     """A plain holder for the bridge rows; not an array framework module."""
@@ -135,8 +148,6 @@ class MlxDecode:
         """Append this step's bridge rows, one sequence at a time."""
         import torch
 
-        from .decode_mlx import _mx_to_torch
-
         bridge = self.bridge_hidden()
         for index, sequence in enumerate(sequences):
             if bridge is None:
@@ -160,14 +171,10 @@ class MlxDecode:
 
     def text_state(self, logits: Any, position: int) -> Any:
         """One decode logit row as a torch tensor."""
-        from .decode_mlx import _mx_to_torch
-
         return _mx_to_torch(logits[position])
 
     def bridge(self, token_ids: list[int], fallback: Any) -> Any:
         """Full-sequence bridge rows; the decode rows are not bit-equal."""
-        from .decode_mlx import _mx_to_torch
-
         captured = self.recapture_bridge(token_ids)
         if captured is None:
             return fallback
@@ -183,3 +190,10 @@ class MlxDecode:
             return
         self._runner.filter_cache_rows(keep_indices)
         self._cache_sequences = [self._cache_sequences[index] for index in keep_indices]
+
+
+class MiniMindMlxFamily(MlxFamilyAdapter):
+    """MiniMind's MLX loader plus its bridge-aware decode helper."""
+
+    def make_decode(self, runner: Any) -> Any:
+        return MlxDecode(runner)

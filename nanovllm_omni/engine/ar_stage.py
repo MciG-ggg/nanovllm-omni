@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from nanovllm_omni.engine.ar_execution import ARExecution
+from nanovllm_omni.engine.ar_execution import ARExecution, ARStepData
 from nanovllm_omni.engine.prefix_cache import install_multimodal_prefix_cache
 from nanovllm_omni.engine.stage_engine import StageEngine, StageRequest
 
@@ -18,8 +18,7 @@ class _ARSeqState:
 
     request: Any
     generated: list[int] = field(default_factory=list)
-    generator: Any = None
-    mlx_key: Any = None
+    rng: Any = None
 
 
 @dataclass(frozen=True)
@@ -59,7 +58,7 @@ class ARStage(StageEngine):
         self._request_ids: dict[Any, str] = {}
         self._image_sequences: set[Any] = set()
         self._batch_sizes: Counter[int] = Counter()
-        self._execution.reset(self)
+        self._execution.reset()
 
     @property
     def runner(self) -> Any:
@@ -141,7 +140,29 @@ class ARStage(StageEngine):
             return []
         seqs = self._scheduler.schedule()
         self._batch_sizes[len(seqs)] += 1
-        return self._execution.step(self, seqs)
+        result = self._execution.step(
+            ARStepData(
+                seqs=seqs,
+                request_embeds={
+                    sequence: self._ar_requests[sequence].inputs_embeds for sequence in seqs
+                },
+                states=self._states,
+                custom_sampler=self.custom_sampler(seqs),
+                running=tuple(self._scheduler.running),
+                embed_tokens=self.embed_tokens,
+            )
+        )
+        self.on_forward(result.seqs, result.is_prefill)
+        effective_ids = self.advance_states(
+            result.seqs,
+            result.token_ids,
+            result.is_prefill,
+            result.logits,
+            per_sequence_decode=result.per_sequence_decode,
+        )
+        self._scheduler.postprocess(result.seqs, effective_ids)
+        self._execution.prune(self._scheduler.running)
+        return self.take_finished(result.seqs)
 
     def step(self) -> list[tuple[str, Any]]:
         """Admit queued requests, advance one scheduler step, format finished outputs."""
@@ -174,7 +195,7 @@ class ARStage(StageEngine):
                 self._image_sequences.discard(sequence)
             sched.running.clear()
             sched.waiting.clear()
-        self._execution.reset(self)
+        self._execution.reset()
         return request_ids
 
     def __call__(self, payload: Any, sampling: Any) -> Any:

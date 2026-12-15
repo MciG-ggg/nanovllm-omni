@@ -15,8 +15,6 @@ import functools
 from dataclasses import dataclass
 from typing import Any
 
-from .base import BackendCapabilities
-
 
 @dataclass(frozen=True)
 class AscendBackend:
@@ -30,10 +28,6 @@ class AscendBackend:
         # The stage forwards its torch device ("cpu" on a CUDA-less host);
         # this backend only ever runs on the NPU.
         object.__setattr__(self, "device", "npu")
-
-    @property
-    def capabilities(self) -> BackendCapabilities:
-        return BackendCapabilities(graph_capture=False, device_kwarg=False)
 
     def make_config(self, model_path: str, **kwargs: Any) -> Any:
         """Build the fork ``Config`` for one stage."""
@@ -49,38 +43,60 @@ class AscendBackend:
         config.num_blocks = blocks_per_sequence * config.max_num_seqs
         return config
 
-    def make_stage_runner(self, model_class: type, config: Any, **kwargs: Any) -> Any:
+    def prepare_stage(self, config: Any) -> None:
+        """NPU runs eager and its fork layers need the process group."""
+        from .device import disable_dynamo_for_device
+        from .torch_runner import _ensure_dist
+
+        disable_dynamo_for_device(self.device)
+        config.enforce_eager = True
+        _ensure_dist()
+
+    def make_stage_runner(self, model_class: type, config: Any, *, family: Any = None) -> Any:
         """Build the fork-backed runner with Ascend attention bound in."""
         import torch_npu  # noqa: F401
 
-        del kwargs
-
-        from .device import disable_dynamo_for_device
-
-        # Inductor on NPU needs triton-ascend's triton_key; the stock
-        # PyPI triton lacks it, so the NPU path runs eager until that is
-        # installed and verified.
-        disable_dynamo_for_device(self.device)
-        from .ascend_attention import AscendAttention, configure
+        del family
+        from .ascend_attention import AscendAttention
         from .torch_runner import StageRunner
 
-        # CUDA graph capture is CUDA-only; the stage defaults it on.
-        config.enforce_eager = True
-        # AscendAttention keeps per-sequence contiguous caches; give it the
-        # same budget the runner derives num_blocks from.
-        configure(
+        attention_cls = functools.partial(
+            AscendAttention,
             max_num_seqs=config.max_num_seqs,
             max_model_len=config.max_model_len,
             block_size=config.kvcache_block_size,
         )
-        bound = functools.partial(model_class, attention_cls=AscendAttention)
+        bound = functools.partial(model_class, attention_cls=attention_cls)
         return StageRunner(model_class=bound, config=config, device=self.device)
 
-    def make_ar_execution(self) -> Any:
+    def make_ar_execution(self, runner: Any) -> Any:
         """The Ascend track keeps the two-phase schedule."""
         from .ar_execution import PagedARExecution
 
-        return PagedARExecution(mixed_batch=False)
+        return PagedARExecution(runner, mixed_batch=False)
+
+    def prepare_model_class(self, model_class: type, *, vision: bool = False) -> type:
+        if not vision:
+            return model_class
+        # Plain transformers vision tower: eager attention avoids an
+        # SDPA/flash backend dependency on torch.npu.
+        return functools.partial(model_class, vision_attn_implementation="eager")
+
+    def make_decode_helper(self, runner: Any, family: Any) -> Any:
+        del runner, family
+        return None
+
+    def make_family_runner(self, *, torch_factory: Any, mlx_factory: Any, **kwargs: Any) -> Any:
+        del torch_factory, mlx_factory, kwargs
+        raise ValueError("MiniMind talker has no Ascend runner")
+
+    def make_family_support(self, *, torch_factory: Any, mlx_factory: Any) -> Any:
+        del mlx_factory
+        return torch_factory()
+
+    def checkpoint_for_role(self, checkpoint: str, role: str) -> str:
+        del role
+        return checkpoint
 
 
 __all__ = ["AscendBackend"]

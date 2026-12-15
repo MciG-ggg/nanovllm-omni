@@ -73,8 +73,11 @@ def main() -> None:
     import mlx.core as mx
 
     from nanovllm_omni.backend.mlx_backend import MlxBackend
-    from nanovllm_omni.backend.mlx_runner import generate_mlx, generate_mlx_batch
     from nanovllm_omni.config.params import SamplingParams
+    from nanovllm_omni.models.minimind_omni.mlx_generate import (
+        generate_mlx,
+        generate_mlx_batch,
+    )
 
     backend = MlxBackend(dtype=args.dtype)
     config = backend.make_config(os.path.expanduser(args.model))

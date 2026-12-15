@@ -140,7 +140,7 @@ class _DummyARStage(ARStage):
         super().__init__()
         self._init_ar(
             runner,
-            execution=execution or PagedARExecution(mixed_batch=True),
+            execution=execution or PagedARExecution(runner, mixed_batch=True),
             eos_id=runner.config.eos,
         )
 
@@ -166,7 +166,8 @@ def _drain(stage: ARStage) -> dict[str, list[int]]:
 def test_flat_two_layer_stage_hierarchy() -> None:
     assert ARStage.__bases__ == (StageEngine,)
     assert SmolVLMStage.__bases__ == (ARStage,)
-    assert ThinkerStage.__bases__ == (ARStage,)
+    assert ARStage in ThinkerStage.__bases__
+    assert ARStage.__bases__ == (StageEngine,)
     assert TalkerStage.__bases__ == (StageEngine,)
 
 
@@ -294,7 +295,7 @@ def test_preempted_image_request_recomputes_prompt_embeds_and_completion_tail() 
 
 def test_ascend_backend_stays_on_two_phase_schedule() -> None:
     runner = _FakeTorchRunner()
-    stage = _DummyARStage(runner, execution=PagedARExecution(mixed_batch=False))
+    stage = _DummyARStage(runner, execution=PagedARExecution(runner, mixed_batch=False))
     stage.add_request(StageRequest("a", ARRequest([1, 2, 3], max_tokens=3, temperature=0.0), None))
     stage.step()
     stage.add_request(StageRequest("b", ARRequest([7, 8], max_tokens=2, temperature=0.0), None))
@@ -325,7 +326,7 @@ def test_deploy_yaml_512_reaches_the_fork_sequence_limit() -> None:
         encode=lambda prompt, images: (torch.tensor([[1, 2]]), None),
         merged_embeddings=lambda ids, pixels: None,
     )
-    stage._init_ar(runner, execution=PagedARExecution(mixed_batch=True), eos_id=31)
+    stage._init_ar(runner, execution=PagedARExecution(runner, mixed_batch=True), eos_id=31)
 
     prepared = stage.prepare_ar_request("fast", sampling)
     sequence = stage.enqueue_ar(prepared, "long")
@@ -350,7 +351,7 @@ class _DeployMaxTokensStage(ARStage):
         super().__init__()
         runner = _FakeTorchRunner(vocab=32, block_size=256, num_blocks=64)
         self.stage_runner = runner
-        self._init_ar(runner, execution=PagedARExecution(mixed_batch=True), eos_id=None)
+        self._init_ar(runner, execution=PagedARExecution(runner, mixed_batch=True), eos_id=None)
 
     def prepare_ar_request(self, payload: Any, sampling: Any) -> ARRequest:
         max_tokens = 512 if sampling is None else int(sampling.max_tokens)
@@ -419,7 +420,7 @@ def test_smolvlm_stage_incremental_step_joins_stops_and_drops_cleanly() -> None:
         ),
         merged_embeddings=lambda ids, pixels: None,
     )
-    stage._init_ar(runner, execution=PagedARExecution(mixed_batch=True), eos_id=31)
+    stage._init_ar(runner, execution=PagedARExecution(runner, mixed_batch=True), eos_id=31)
 
     stage.add_request(StageRequest("fast", "fast", SamplingParams(temperature=0.0, max_tokens=2)))
     assert stage.step() == []

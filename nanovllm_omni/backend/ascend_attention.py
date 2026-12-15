@@ -22,43 +22,6 @@ from nanovllm.utils.context import get_context
 from torch import nn
 from torch.nn import functional
 
-_CAPACITY = {"max_num_seqs": 1, "max_model_len": 4096, "block_size": 256}
-_CONFIGURED: tuple[int, int, int] | None = None
-
-
-def configure(*, max_num_seqs: int, max_model_len: int, block_size: int) -> None:
-    """Set the cache budget for attention modules created afterwards.
-
-    The capacity is process-global: all Ascend attention layers in one model
-    must agree. A second configure with different values raises instead of
-    silently changing the meaning of an already-built layer.
-    """
-    global _CONFIGURED
-    if max_num_seqs < 1 or max_model_len < 1 or block_size < 1:
-        raise ValueError(
-            f"bad Ascend capacity: max_num_seqs={max_num_seqs} "
-            f"max_model_len={max_model_len} block_size={block_size}"
-        )
-    requested = (int(max_num_seqs), int(max_model_len), int(block_size))
-    if _CONFIGURED is not None and requested != _CONFIGURED:
-        raise RuntimeError(
-            "Ascend capacity is process-global; call reset_configuration() before "
-            f"changing it (configured {_CONFIGURED}, requested {requested})"
-        )
-    _CONFIGURED = requested
-    _CAPACITY.update(
-        max_num_seqs=requested[0],
-        max_model_len=requested[1],
-        block_size=requested[2],
-    )
-
-
-def reset_configuration() -> None:
-    """Restore the defaults; tests use this between cases."""
-    global _CONFIGURED
-    _CONFIGURED = None
-    _CAPACITY.update(max_num_seqs=1, max_model_len=4096, block_size=256)
-
 
 def _diffs(cu: torch.Tensor) -> list[int]:
     values = [int(value) for value in cu.tolist()]
@@ -259,16 +222,24 @@ class AscendAttention(nn.Module):
         head_dim: int,
         scale: float,
         num_kv_heads: int,
+        max_num_seqs: int = 1,
+        max_model_len: int = 4096,
+        block_size: int = 256,
     ) -> None:
         super().__init__()
+        if max_num_seqs < 1 or max_model_len < 1 or block_size < 1:
+            raise ValueError(
+                f"bad Ascend capacity: max_num_seqs={max_num_seqs} "
+                f"max_model_len={max_model_len} block_size={block_size}"
+            )
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.scale = scale
         self.num_kv_heads = num_kv_heads
         self.k_cache = self.v_cache = torch.tensor([])
-        self._max_num_seqs = int(_CAPACITY["max_num_seqs"])
-        self._max_model_len = int(_CAPACITY["max_model_len"])
-        self._block_size = int(_CAPACITY["block_size"])
+        self._max_num_seqs = int(max_num_seqs)
+        self._max_model_len = int(max_model_len)
+        self._block_size = int(block_size)
         self._slot_caches: OrderedDict[int, tuple[torch.Tensor, torch.Tensor]] = OrderedDict()
         self._packed_k: torch.Tensor | None = None
         self._packed_v: torch.Tensor | None = None
@@ -445,4 +416,4 @@ class AscendAttention(nn.Module):
         return self._decode(q, k, v, context)
 
 
-__all__ = ["AscendAttention", "configure", "reset_configuration"]
+__all__ = ["AscendAttention"]

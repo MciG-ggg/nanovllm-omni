@@ -34,11 +34,12 @@ MODEL_MEMBER_NAMES = {
     "bridge_states",
 }
 PAIRED_SUFFIXES = ("_torch", "_mlx")
+PAIRED_PREFIXES = ("torch_", "mlx_")
 PRIVATE_IMPORT_LIMIT = 5
 TINY_FILE_LINES = 30
 STUB_TESTS = (
     "tests/test_backend_wiring.py::test_ar_stage_runs_with_only_the_declared_runner_and_backend_methods",
-    "tests/test_backend_wiring.py::test_paged_execution_uses_only_declared_host_methods",
+    "tests/test_backend_wiring.py::test_paged_execution_takes_only_step_data",
 )
 
 
@@ -102,6 +103,7 @@ def check_member_names() -> list[str]:
                 for name in names:
                     if (
                         name.endswith(PAIRED_SUFFIXES)
+                        or name.startswith(PAIRED_PREFIXES)
                         or name.startswith("bridge_")
                         or name in MODEL_MEMBER_NAMES
                     ):

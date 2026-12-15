@@ -38,3 +38,6 @@ def realize_once(model: Any) -> None:
 
     mx.eval(parameters())
     model._params_realized = True
+
+
+__all__ = ["load_mapped_weights", "load_mlx_lm", "load_mlx_vlm", "realize_once"]

@@ -30,7 +30,7 @@ class SmolVlmMlxFamily(MlxFamilyAdapter):
     accepts_inputs_embeds = True
 
     def load(self, model_path: str) -> tuple[Any, Any]:
-        from ...serving.weights import load_mlx_vlm
+        from ...backend.mlx_weights import load_mlx_vlm
 
         # Parameters stay mapped until the first forward (ADR 0029).
         return load_mlx_vlm(model_path)
@@ -49,7 +49,7 @@ class SmolVlmMlxFamily(MlxFamilyAdapter):
         return len(model.language_model.layers)
 
     def realize(self, model: Any) -> None:
-        from ...serving.weights import realize_once
+        from ...backend.mlx_weights import realize_once
 
         # ``Model.parameters()`` includes the vision tower, which this step
         # does not read (ADR 0029).
@@ -96,6 +96,10 @@ class MlxVlmSupport:
         import mlx.core as mx
 
         mx.random.seed(int(value))
+
+    def embed_tokens(self, token_ids: Any) -> Any:
+        """Text embeddings ``[1, T, hidden]`` for prompt packing."""
+        return self._model.language_model.embed_tokens(token_ids)
 
     def encode(self, prompt_text: str, images: list[Any]) -> tuple[Any, Any]:
         """The processor's ``input_ids`` and ``pixel_values`` for one request."""

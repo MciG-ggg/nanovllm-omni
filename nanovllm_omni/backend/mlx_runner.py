@@ -53,7 +53,7 @@ class MlxFamilyAdapter:
     accepts_inputs_embeds = False
 
     def load(self, model_path: str) -> tuple[Any, Any]:
-        from ..serving.weights import load_mlx_lm
+        from .mlx_weights import load_mlx_lm
 
         return load_mlx_lm(model_path)
 
@@ -71,7 +71,7 @@ class MlxFamilyAdapter:
         return len(model.layers)
 
     def realize(self, model: Any) -> None:
-        from ..serving.weights import realize_once
+        from .mlx_weights import realize_once
 
         realize_once(model)
 
@@ -83,6 +83,11 @@ class MlxFamilyAdapter:
         cache: Any,
     ) -> Any:
         return model(input_ids, cache=cache)
+
+    def make_decode(self, runner: Any) -> Any:
+        """Optional family decode helper; ``MlxDecode`` overrides this."""
+        del runner
+        return None
 
 
 class MlxStageRunner(MlxRunnerBase):
@@ -170,45 +175,6 @@ class MlxStageRunner(MlxRunnerBase):
         self._family.forward(self._model, ids, None, cache)
 
 
-@dataclass
-class MlxGeneration:
-    """One MLX decode: the token ids plus the two wall-clock phases."""
-
-    token_ids: list[int]
-    ttft_s: float
-    decode_s: float
-
-
-@dataclass
-class MlxBatchGeneration:
-    """A static dense batch: one token list per sequence plus the timings."""
-
-    token_ids: list[list[int]]
-    ttft_s: float
-    decode_s: float
-    steps: int
-
-
-def _sequence(prompt_token_ids: list[int], sampling: Any) -> Any:
-    """Build the fork ``Sequence`` that ``prepare_*`` reads."""
-    from nanovllm.engine.sequence import Sequence
-    from nanovllm.sampling_params import SamplingParams as ForkSamplingParams
-
-    # The clamp mirrors ``ThinkerStage._prepare_decode`` so both tracks feed
-    # the sampler the same temperature.
-    temperature = float(sampling.temperature)
-    if temperature <= 1e-10:
-        temperature = 1e-5
-    return Sequence(
-        prompt_token_ids,
-        ForkSamplingParams(
-            temperature=temperature,
-            max_tokens=sampling.max_tokens,
-            ignore_eos=True,
-        ),
-    )
-
-
 def _make_sampler(mx: Any, sequences: list[Any], samplings: list[Any], keys: list[Any]) -> Any:
     """One sampler for one or many sequences, matching the CUDA recipe.
 
@@ -240,103 +206,3 @@ def _make_sampler(mx: Any, sequences: list[Any], samplings: list[Any], keys: lis
 def _seed_key(mx: Any, sampling: Any) -> Any:
     seed = int(sampling.seed) if sampling.seed is not None else time.time_ns() % (2**31)
     return mx.random.key(seed)
-
-
-def generate_mlx(
-    runner: MlxStageRunner,
-    prompt_token_ids: list[int],
-    sampling: Any,
-    eos_id: int | None = None,
-) -> MlxGeneration:
-    """Prefill then decode one sequence with the CUDA thinker's sampling recipe."""
-    import mlx.core as mx
-
-    sequence = _sequence(prompt_token_ids, sampling)
-    sampler = _make_sampler(mx, [sequence], [sampling], [_seed_key(mx, sampling)])
-
-    runner.set_context(is_prefill=True)
-    started = time.perf_counter()
-    input_ids, positions = runner.prepare_prefill([sequence])
-    temperatures = runner.prepare_sample([sequence])
-    logits = runner.forward(input_ids, positions, True)
-    token = int(runner.sample(logits, temperatures, sampler=sampler)[0].item())
-    ttft_s = time.perf_counter() - started
-    sequence.append_token(token)
-    generated = [token]
-
-    decode_started = time.perf_counter()
-    while len(generated) < sampling.max_tokens and (eos_id is None or generated[-1] != eos_id):
-        runner.set_context(is_prefill=False)
-        input_ids, positions = runner.prepare_decode([sequence])
-        temperatures = runner.prepare_sample([sequence])
-        logits = runner.forward(input_ids, positions, False)
-        token = int(runner.sample(logits, temperatures, sampler=sampler)[0].item())
-        sequence.append_token(token)
-        generated.append(token)
-    decode_s = time.perf_counter() - decode_started
-    runner.reset_context()
-    return MlxGeneration(token_ids=generated, ttft_s=ttft_s, decode_s=decode_s)
-
-
-def generate_mlx_batch(
-    runner: MlxStageRunner,
-    prompt_token_ids_list: list[list[int]],
-    samplings: list[Any],
-    eos_ids: list[int | None] | None = None,
-) -> MlxBatchGeneration:
-    """Prefill then decode a static dense batch, each row to its own stop."""
-    import mlx.core as mx
-
-    if len(prompt_token_ids_list) != len(samplings):
-        raise ValueError("one sampling config per prompt is required")
-    if eos_ids is None:
-        eos_ids = [None] * len(prompt_token_ids_list)
-    sequences = [
-        _sequence(prompt, sampling)
-        for prompt, sampling in zip(prompt_token_ids_list, samplings, strict=True)
-    ]
-    sampler = _make_sampler(
-        mx, sequences, samplings, [_seed_key(mx, sampling) for sampling in samplings]
-    )
-
-    runner.set_context(is_prefill=True)
-    started = time.perf_counter()
-    input_ids, positions = runner.prepare_prefill(sequences)
-    temperatures = runner.prepare_sample(sequences)
-    logits = runner.forward(input_ids, positions, True)
-    first = runner.sample(logits, temperatures, sampler=sampler).tolist()
-    ttft_s = time.perf_counter() - started
-    generated = [[token] for token in first]
-    finished = [eos is not None and token == eos for token, eos in zip(first, eos_ids, strict=True)]
-    # The first decode step reads ``last_token``; without this the prompt's
-    # last token would be fed twice and every later token would shift by one.
-    for sequence, token in zip(sequences, first, strict=True):
-        sequence.append_token(token)
-
-    steps = 1
-    decode_started = time.perf_counter()
-    while True:
-        active = {
-            index
-            for index in range(len(sequences))
-            if not finished[index] and len(generated[index]) < samplings[index].max_tokens
-        }
-        if not active:
-            break
-        # A finished row keeps feeding its last token so the dense batch
-        # stays rectangular; its cache grows but nothing reads that row.
-        input_ids, positions = runner.prepare_decode(sequences)
-        temperatures = runner.prepare_sample(sequences)
-        logits = runner.forward(input_ids, positions, False)
-        tokens = runner.sample(logits, temperatures, sampler=sampler).tolist()
-        steps += 1
-        for index, token in enumerate(tokens):
-            if index not in active:
-                continue
-            sequences[index].append_token(token)
-            generated[index].append(token)
-            if eos_ids[index] is not None and token == eos_ids[index]:
-                finished[index] = True
-    decode_s = time.perf_counter() - decode_started
-    runner.reset_context()
-    return MlxBatchGeneration(token_ids=generated, ttft_s=ttft_s, decode_s=decode_s, steps=steps)

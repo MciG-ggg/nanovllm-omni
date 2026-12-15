@@ -14,8 +14,6 @@ from nanovllm.utils.context import reset_context, set_context
 
 from nanovllm_omni.backend.ascend_attention import (
     AscendAttention,
-    configure,
-    reset_configuration,
 )
 
 NUM_HEADS = 2
@@ -24,19 +22,33 @@ HEAD_DIM = 4
 SCALE = HEAD_DIM**-0.5
 ATOL = 1e-6
 RTOL = 1e-5
+MAX_SEQS = 4
+MAX_MODEL_LEN = 32
+BLOCK_SIZE = 1
 
 
 @pytest.fixture(autouse=True)
 def _capacity():
-    configure(max_num_seqs=4, max_model_len=32, block_size=1)
     reset_context()
     yield
     reset_context()
-    reset_configuration()
 
 
-def _attention() -> AscendAttention:
-    return AscendAttention(NUM_HEADS, HEAD_DIM, SCALE, NUM_KV_HEADS)
+def _attention(
+    *,
+    max_num_seqs: int = MAX_SEQS,
+    max_model_len: int = MAX_MODEL_LEN,
+    block_size: int = BLOCK_SIZE,
+) -> AscendAttention:
+    return AscendAttention(
+        NUM_HEADS,
+        HEAD_DIM,
+        SCALE,
+        NUM_KV_HEADS,
+        max_num_seqs=max_num_seqs,
+        max_model_len=max_model_len,
+        block_size=block_size,
+    )
 
 
 def _packed(lengths: list[int], seed: int, heads: int) -> torch.Tensor:
@@ -179,9 +191,7 @@ def test_short_sequence_does_not_see_long_sequence() -> None:
 
 
 def test_buffers_do_not_leak_between_batches() -> None:
-    reset_configuration()
-    configure(max_num_seqs=2, max_model_len=16, block_size=1)
-    attention = _attention()
+    attention = _attention(max_num_seqs=2, max_model_len=16, block_size=1)
 
     a_lengths = [4, 3]
     a_starts = [0, 4]
@@ -244,13 +254,11 @@ def test_buffers_do_not_leak_between_batches() -> None:
 def test_multiseq_keying_across_block_sizes(
     block_size: int, starts: list[int], blocks: list[list[int]]
 ) -> None:
-    reset_configuration()
-    configure(max_num_seqs=4, max_model_len=32, block_size=block_size)
     lengths = [5, 3, 7]
     q = _packed(lengths, 61, NUM_HEADS)
     k = _packed(lengths, 62, NUM_KV_HEADS)
     v = _packed(lengths, 63, NUM_KV_HEADS)
-    multi = _attention()
+    multi = _attention(block_size=block_size)
     actual = _prefill(multi, q, k, v, lengths, starts)
 
     offset = 0
@@ -301,9 +309,7 @@ def test_block_size_does_not_change_results() -> None:
         (1, [0, 5, 8], [[0], [5], [8]]),
         (4, [0, 8, 16], [[0], [2], [4]]),
     ):
-        reset_configuration()
-        configure(max_num_seqs=4, max_model_len=32, block_size=block_size)
-        attention = _attention()
+        attention = _attention(block_size=block_size)
         prefill = _prefill(attention, q, k, v, lengths, starts)
         step = _decode(attention, q_step, k_step, v_step, current, blocks)
         runs.append((prefill, step))

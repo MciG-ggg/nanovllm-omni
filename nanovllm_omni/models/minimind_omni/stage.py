@@ -37,17 +37,14 @@ from __future__ import annotations
 from typing import Any
 
 from nanovllm_omni.backend import get_backend
-from nanovllm_omni.backend.torch_runner import _ensure_dist, stage_kwargs_from_args
+from nanovllm_omni.backend.torch_runner import stage_kwargs_from_args
 from nanovllm_omni.engine.ar_stage import ARRequest, ARStage
 from nanovllm_omni.models.minimind_omni.hf_config import register_minimind_config
 from nanovllm_omni.models.minimind_omni.stage_runner import (
     ThinkerSeqState,
-    advance_thinker_token,
+    ThinkerStageHooks,
     as_ar_request,
     build_thinker_decoded,
-    collect_bridge_torch,
-    sampler_with_rp,
-    track_mlx_thinker,
 )
 
 # ---------------------------------------------------------------------------
@@ -75,17 +72,9 @@ def resolve_model_path(backend: Any, checkpoint: str, role: str = "thinker") -> 
     the MLX track reads a converted ``mlx-thinker`` / ``mlx-talker``
     directory next to the checkpoint.
     """
-    if backend.name == "mlx":
-        import os
-
-        subdir = "mlx-talker" if role == "talker" else "mlx-thinker"
-        path = os.path.join(checkpoint, subdir)
-        if not os.path.isdir(path):
-            raise FileNotFoundError(
-                f"no {subdir} at {path}; run "
-                f"scripts/convert_minimind_{subdir.split('-')[-1]}_mlx.py"
-            )
-        return path
+    resolved = backend.checkpoint_for_role(checkpoint, role)
+    if resolved != checkpoint:
+        return resolved
     if role == "thinker":
         return _thinker_only_dir(checkpoint)
     return checkpoint
@@ -212,7 +201,7 @@ def _format_prompt(tokenizer: Any, prompt: str, open_thinking: bool) -> str:
     )
 
 
-class ThinkerStage(ARStage):
+class ThinkerStage(ThinkerStageHooks, ARStage):
     """Stage 0 — MiniMind thinker AR decode on persistent ``ARStage``."""
 
     def __init__(self, deploy: Any, args: Any, model_class: Any = None) -> None:
@@ -243,19 +232,19 @@ class ThinkerStage(ARStage):
         if not checkpoint:
             raise ValueError("OmniEngineArgs.model is required to construct a StageRunner")
         model_path = resolve_model_path(backend, _resolve_snapshot(checkpoint), "thinker")
-        if backend.capabilities.device_kwarg:
-            stage_kwargs["device"] = getattr(args, "device", None)
         self.config = backend.make_config(
             model_path=model_path,
             **stage_kwargs,
         )
-        if backend.capabilities.graph_capture:
-            self.config.enforce_eager = not extra.get("use_thinker_cuda_graph", True)
-        if backend.capabilities.process_group:
-            _ensure_dist()
+        self.config.enforce_eager = not extra.get("use_thinker_cuda_graph", True)
+        backend.prepare_stage(self.config)
+        from .mlx_decode import MiniMindMlxFamily
+
+        family = MiniMindMlxFamily()
         self.stage_runner = backend.make_stage_runner(
             model_class=self.model_class,
             config=self.config,
+            family=family,
         )
         self._tokenizer_path = model_path
         self._tokenizer: Any = None
@@ -263,16 +252,13 @@ class ThinkerStage(ARStage):
         self._enter_token = _THINKER_ENTER_TOKEN
         self._pad_token = _THINKER_PAD_TOKEN
         self._talker_tail = _TALKER_TAIL
-        if self._backend_name == "mlx":
-            from .mlx_decode import MlxDecode
-
-            self._mlx = MlxDecode(self.stage_runner)
+        self._mlx = backend.make_decode_helper(self.stage_runner, family)
         eos_id = getattr(self.config, "eos", None)
         if eos_id is None and self._mlx is not None:
             eos_id = self._mlx.eos_id(self.stage_runner)
         self._init_ar(
             self.stage_runner,
-            execution=backend.make_ar_execution(),
+            execution=backend.make_ar_execution(self.stage_runner),
             eos_id=eos_id,
         )
 
@@ -296,51 +282,6 @@ class ThinkerStage(ARStage):
                 raise KeyError(request_id)
             return bridge
         raise KeyError(request_id)
-
-    def _make_state(self, request: Any) -> ThinkerSeqState:
-        return ThinkerSeqState(request=request)
-
-    def _on_sequence_added(self, sequence: Any, request: ARRequest) -> None:
-        track_mlx_thinker(self._mlx, sequence, request.extra)
-
-    def on_forward(self, seqs: list[Any], is_prefill: bool) -> None:
-        if self._mlx is not None:
-            self._mlx.collect_bridge(seqs, is_prefill, self._states)
-        else:
-            collect_bridge_torch(self._runner, seqs, self._states)
-
-    def custom_sampler(self, seqs: list[Any]) -> Any | None:
-        if self._mlx is not None:
-            return self._mlx.make_sampler(seqs)
-        return sampler_with_rp(seqs, self._states)
-
-    def partial_chunk_token(self) -> int:
-        return self._pad_token
-
-    def advance_token(
-        self,
-        sequence: Any,
-        state: ThinkerSeqState,
-        sampled_id: int,
-        position: int,
-        is_prefill: bool,
-        logits: Any,
-        per_sequence_decode: bool,
-    ) -> int:
-        return advance_thinker_token(
-            sequence,
-            state,
-            sampled_id,
-            position,
-            is_prefill,
-            logits,
-            per_sequence_decode=per_sequence_decode,
-            eos_id=self._eos_id,
-            enter_token=self._enter_token,
-            pad_token=self._pad_token,
-            talker_tail=self._talker_tail,
-            mlx_helper=self._mlx,
-        )
 
     def _get_tokenizer(self) -> Any:
         if self._tokenizer is None:

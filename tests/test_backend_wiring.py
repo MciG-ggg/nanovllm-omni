@@ -24,24 +24,6 @@ def test_registry_lists_both_backends() -> None:
     assert {"torch", "mlx"} <= set(available_backends())
 
 
-def test_torch_capabilities() -> None:
-    caps = get_backend("torch").capabilities
-
-    assert caps.paged_kv is True
-    assert caps.process_group is True
-    assert caps.graph_capture is True
-    assert caps.array_framework == "torch"
-
-
-def test_mlx_capabilities() -> None:
-    caps = get_backend("mlx").capabilities
-
-    assert caps.paged_kv is False
-    assert caps.process_group is False
-    assert caps.graph_capture is False
-    assert caps.array_framework == "mlx"
-
-
 def test_unknown_backend_is_rejected() -> None:
     with pytest.raises(ValueError, match="unknown backend"):
         get_backend("does-not-exist")
@@ -89,8 +71,9 @@ def test_mlx_vlm_is_not_a_registered_backend() -> None:
 def test_backends_select_their_ar_execution() -> None:
     from nanovllm_omni.backend.ar_execution import DenseARExecution, PagedARExecution
 
-    torch_execution = get_backend("torch").make_ar_execution()
-    mlx_execution = get_backend("mlx").make_ar_execution()
+    runner = mock.MagicMock()
+    torch_execution = get_backend("torch").make_ar_execution(runner)
+    mlx_execution = get_backend("mlx").make_ar_execution(runner)
 
     assert isinstance(torch_execution, PagedARExecution)
     assert torch_execution.scheduler_mixed_batch is True
@@ -101,9 +84,75 @@ def test_backends_select_their_ar_execution() -> None:
 def test_ascend_backend_keeps_the_two_phase_schedule() -> None:
     from nanovllm_omni.backend.ascend_backend import AscendBackend
 
-    execution = AscendBackend().make_ar_execution()
+    execution = AscendBackend().make_ar_execution(mock.MagicMock())
 
     assert execution.scheduler_mixed_batch is False
+
+
+def test_family_runner_and_support_are_selected_by_the_backend() -> None:
+    from nanovllm_omni.backend.mlx_backend import MlxBackend
+    from nanovllm_omni.backend.torch_backend import TorchBackend
+
+    torch_runner, mlx_runner = object(), object()
+    assert (
+        TorchBackend().make_family_runner(
+            torch_factory=lambda **kwargs: torch_runner,
+            mlx_factory=lambda **kwargs: mlx_runner,
+        )
+        is torch_runner
+    )
+    assert (
+        MlxBackend().make_family_runner(
+            torch_factory=lambda **kwargs: torch_runner,
+            mlx_factory=lambda **kwargs: mlx_runner,
+        )
+        is mlx_runner
+    )
+
+    torch_support, mlx_support = object(), object()
+    assert (
+        TorchBackend().make_family_support(
+            torch_factory=lambda: torch_support,
+            mlx_factory=lambda: mlx_support,
+        )
+        is torch_support
+    )
+    assert (
+        MlxBackend().make_family_support(
+            torch_factory=lambda: torch_support,
+            mlx_factory=lambda: mlx_support,
+        )
+        is mlx_support
+    )
+
+
+def test_ascend_binds_vision_model_classes_only_for_vision() -> None:
+    import functools
+
+    from nanovllm_omni.backend.ascend_backend import AscendBackend
+    from nanovllm_omni.backend.torch_backend import TorchBackend
+
+    class _Model:
+        pass
+
+    assert TorchBackend().prepare_model_class(_Model) is _Model
+    assert AscendBackend().prepare_model_class(_Model) is _Model
+    bound = AscendBackend().prepare_model_class(_Model, vision=True)
+    assert isinstance(bound, functools.partial)
+    assert bound.func is _Model
+    assert bound.keywords == {"vision_attn_implementation": "eager"}
+
+
+def test_checkpoint_for_role_is_backend_owned(tmp_path) -> None:
+    from nanovllm_omni.models.minimind_omni.stage import resolve_model_path
+
+    assert resolve_model_path(get_backend("torch"), "ckpt", "talker") == "ckpt"
+    (tmp_path / "mlx-thinker").mkdir()
+    assert resolve_model_path(get_backend("mlx"), str(tmp_path), "thinker") == str(
+        tmp_path / "mlx-thinker"
+    )
+    with pytest.raises(FileNotFoundError):
+        resolve_model_path(get_backend("mlx"), str(tmp_path), "talker")
 
 
 def test_engine_stage_runner_satisfies_protocol(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -153,7 +202,6 @@ def test_ar_stage_runs_with_only_the_declared_runner_and_backend_methods() -> No
     """
     import torch
 
-    from nanovllm_omni.backend.base import BackendCapabilities
     from nanovllm_omni.engine.ar_stage import ARRequest, ARStage
     from nanovllm_omni.engine.stage_engine import StageRequest
 
@@ -220,18 +268,20 @@ def test_ar_stage_runs_with_only_the_declared_runner_and_backend_methods() -> No
         name = "minimal"
         device = "cpu"
         dtype = "float32"
-        capabilities = BackendCapabilities()
 
         def make_config(self, model_path: str, **kwargs: object) -> object:
             return mock.MagicMock()
 
-        def make_stage_runner(self, model_class: type, config: object) -> _MinimalRunner:
+        def make_stage_runner(
+            self, model_class: type, config: object, *, family: object = None
+        ) -> _MinimalRunner:
+            del family
             return _MinimalRunner()
 
-        def make_ar_execution(self) -> object:
+        def make_ar_execution(self, runner: object) -> object:
             from nanovllm_omni.backend.ar_execution import PagedARExecution
 
-            return PagedARExecution(mixed_batch=True)
+            return PagedARExecution(runner, mixed_batch=True)
 
     class _MinimalStage(ARStage):
         def prepare_ar_request(self, payload: object, sampling: object) -> ARRequest:
@@ -242,9 +292,10 @@ def test_ar_stage_runs_with_only_the_declared_runner_and_backend_methods() -> No
 
     backend = _MinimalBackend()
     stage = _MinimalStage()
+    runner = backend.make_stage_runner(object, backend.make_config("unused"))
     stage._init_ar(
-        backend.make_stage_runner(object, backend.make_config("unused")),
-        execution=backend.make_ar_execution(),
+        runner,
+        execution=backend.make_ar_execution(runner),
         eos_id=None,
     )
     stage.add_request(StageRequest("r", "prompt", None))
@@ -256,51 +307,37 @@ def test_ar_stage_runs_with_only_the_declared_runner_and_backend_methods() -> No
     assert finished == [("r", [0, 0])]
 
 
-def test_paged_execution_uses_only_declared_host_methods() -> None:
-    """An ARStepHost stub declared by the Protocol is enough for one step."""
-    from nanovllm_omni.backend.ar_execution import PagedARExecution
-
-    class _MinimalHost:
-        runner = mock.MagicMock()
-        scheduler = mock.MagicMock()
-        states: dict = {}
-
-        def request_embeds(self, seq: object) -> None:
-            return None
-
-        def embed_tokens(self, token_ids: object) -> object:
-            raise AssertionError("text-only step must not call embed_tokens")
-
-        def custom_sampler(self, seqs: list) -> None:
-            return None
-
-        def advance_states(self, seqs, token_ids, is_prefill, logits, *, per_sequence_decode):
-            return token_ids
-
-        def take_finished(self, seqs: list) -> list:
-            return []
-
-        def on_forward(self, seqs: list, is_prefill: bool) -> None:
-            pass
-
+def test_paged_execution_takes_only_step_data() -> None:
+    """One step needs a runner plus ARStepData; it does not call back."""
     import torch
 
-    host = _MinimalHost()
-    host.runner.prepare_step.return_value = (
+    from nanovllm_omni.backend.ar_execution import PagedARExecution
+    from nanovllm_omni.engine.ar_execution import ARStepData
+
+    runner = mock.MagicMock()
+    runner.prepare_step.return_value = (
         torch.tensor([1, 2]),
         None,
         True,
     )
-    host.runner.prepare_sample.return_value = torch.tensor([1.0])
-    host.runner.forward.return_value = torch.zeros((2, 8))
-    host.runner.select_sample_logits.return_value = torch.zeros((1, 8))
-    host.runner.sample.return_value = torch.tensor([3])
+    runner.prepare_sample.return_value = torch.tensor([1.0])
+    runner.forward.return_value = torch.zeros((2, 8))
+    runner.select_sample_logits.return_value = torch.zeros((1, 8))
+    runner.sample.return_value = torch.tensor([3])
     seq = mock.MagicMock()
     seq.num_cached_tokens = 0
     seq.num_scheduled_tokens = 2
     seq.is_prefill = True
+    data = ARStepData(
+        seqs=[seq],
+        request_embeds={seq: None},
+        states={},
+        custom_sampler=None,
+        running=(),
+        embed_tokens=lambda token_ids: token_ids,
+    )
 
-    finished = PagedARExecution(mixed_batch=True).step(host, [seq])
+    result = PagedARExecution(runner, mixed_batch=True).step(data)
 
-    assert finished == []
-    host.runner.sample.assert_called_once()
+    assert result.token_ids == [3]
+    runner.sample.assert_called_once()

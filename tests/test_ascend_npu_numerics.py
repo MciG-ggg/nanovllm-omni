@@ -187,16 +187,20 @@ def test_gqa_forward_matches_sdpa(dtype, tol) -> None:
 
     from nanovllm_omni.backend.ascend_attention import (
         AscendAttention,
-        configure,
-        reset_configuration,
     )
 
     length, heads, kv_heads, dim = 8, 15, 5, 64
     scale = dim**-0.5
-    reset_configuration()
-    configure(max_num_seqs=1, max_model_len=64, block_size=256)
     try:
-        attention = AscendAttention(heads, dim, scale, kv_heads)
+        attention = AscendAttention(
+            heads,
+            dim,
+            scale,
+            kv_heads,
+            max_num_seqs=1,
+            max_model_len=64,
+            block_size=256,
+        )
         q = torch.randn(length, heads, dim, device="npu", dtype=dtype)
         k = torch.randn(length, kv_heads, dim, device="npu", dtype=dtype)
         v = torch.randn(length, kv_heads, dim, device="npu", dtype=dtype)
@@ -237,7 +241,6 @@ def test_gqa_forward_matches_sdpa(dtype, tol) -> None:
         assert _maxdiff(out_decode, ref_decode) <= tol
     finally:
         reset_context()
-        reset_configuration()
 
 
 @requires_npu

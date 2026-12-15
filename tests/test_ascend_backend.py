@@ -26,8 +26,6 @@ def test_ascend_capabilities() -> None:
     assert backend.name == "ascend"
     assert backend.device == "npu"
     assert backend.dtype == "bfloat16"
-    assert backend.capabilities.paged_kv is True
-    assert backend.capabilities.graph_capture is False
 
 
 def test_default_backend_is_torch_without_npu() -> None:
@@ -56,7 +54,8 @@ def test_ascend_attention_matches_the_fork_interface() -> None:
     from nanovllm_omni.backend.ascend_attention import AscendAttention
 
     params = list(inspect.signature(AscendAttention.__init__).parameters)
-    assert params[1:] == ["num_heads", "head_dim", "scale", "num_kv_heads"]
+    assert params[1:5] == ["num_heads", "head_dim", "scale", "num_kv_heads"]
+    assert params[5:] == ["max_num_seqs", "max_model_len", "block_size"]
 
     attention = AscendAttention(4, 8, 0.125, 2)
     assert attention.num_heads == 4

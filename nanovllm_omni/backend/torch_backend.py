@@ -1,8 +1,7 @@
 """The torch backend: the fork's CUDA path, unchanged.
 
 Every method here forwards to the fork's ``ModelRunner`` / ``Sampler``.
-This file decides only what the backend *says* it can do: the fork's KV
-cache is paged, so ``paged_kv`` is true.
+The fork's KV cache is paged; the backend selects the paged step execution.
 
 Selecting this backend must leave the pipeline byte-identical to the
 pre-backend code path: the fork's config, sampler and KV pool are the
@@ -13,8 +12,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
-
-from .base import BackendCapabilities
 
 
 @dataclass(frozen=True)
@@ -37,45 +34,67 @@ class TorchBackend:
         if self.dtype is None:
             object.__setattr__(self, "dtype", "float16")
 
-    @property
-    def capabilities(self) -> BackendCapabilities:
-        return BackendCapabilities()
-
     def make_config(self, model_path: str, **kwargs: Any) -> Any:
         """Build the fork ``Config`` for one stage."""
+        if self.device == "npu":
+            from .ascend_backend import AscendBackend
+
+            return AscendBackend().make_config(model_path, **kwargs)
         from .torch_runner import get_stage_config
 
         # The fork Config has no ``device`` field; ModelRunner selects CUDA
         # during initialization, so discard this backend option here.
         kwargs.pop("device", None)
         config = get_stage_config(model_path, **kwargs)
-        if self.device == "npu":
-            # The fork sizes paged KV from CUDA memory stats. NPU needs a
-            # deterministic block count, same derivation as AscendBackend.
-            blocks_per_sequence = -(-config.max_model_len // config.kvcache_block_size)
-            config.num_blocks = blocks_per_sequence * config.max_num_seqs
         return config
 
-    def make_stage_runner(self, model_class: type, config: Any, **kwargs: Any) -> Any:
+    def prepare_stage(self, config: Any) -> None:
+        """Initialize the fork's process group before any model is built."""
+        if self.device == "npu":
+            from .ascend_backend import AscendBackend
+
+            AscendBackend().prepare_stage(config)
+            return
+        from .torch_runner import _ensure_dist
+
+        _ensure_dist()
+
+    def make_stage_runner(self, model_class: type, config: Any, *, family: Any = None) -> Any:
         """Build the fork-backed runner for one stage."""
+        del family
+        if self.device == "npu":
+            from .ascend_backend import AscendBackend
+
+            return AscendBackend().make_stage_runner(model_class, config)
         from .torch_runner import StageRunner
 
-        del kwargs
-
-        if self.device == "npu":
-            from .device import disable_dynamo_for_device
-
-            disable_dynamo_for_device(self.device)
-            # CUDA Graph capture is CUDA-only; the npu path is eager-only.
-            config.enforce_eager = True
-            return StageRunner(model_class=model_class, config=config, device=self.device)
         return StageRunner(model_class=model_class, config=config)
 
-    def make_ar_execution(self) -> Any:
+    def make_ar_execution(self, runner: Any) -> Any:
         """Paged mix-batch steps on the torch track."""
         from .ar_execution import PagedARExecution
 
-        return PagedARExecution(mixed_batch=True)
+        return PagedARExecution(runner, mixed_batch=True)
+
+    def prepare_model_class(self, model_class: type, *, vision: bool = False) -> type:
+        del vision
+        return model_class
+
+    def make_decode_helper(self, runner: Any, family: Any) -> Any:
+        del runner, family
+        return None
+
+    def make_family_runner(self, *, torch_factory: Any, mlx_factory: Any, **kwargs: Any) -> Any:
+        del mlx_factory
+        return torch_factory(**kwargs)
+
+    def make_family_support(self, *, torch_factory: Any, mlx_factory: Any) -> Any:
+        del mlx_factory
+        return torch_factory()
+
+    def checkpoint_for_role(self, checkpoint: str, role: str) -> str:
+        del role
+        return checkpoint
 
 
 __all__ = ["TorchBackend"]

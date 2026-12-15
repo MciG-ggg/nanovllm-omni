@@ -54,13 +54,6 @@ def stage():
     return SmolVLMStage(deploy=None, args=args)
 
 
-def test_capabilities_are_the_mlx_ones() -> None:
-    capabilities = get_backend("mlx").capabilities
-
-    assert capabilities.paged_kv is False
-    assert capabilities.array_framework == "mlx"
-
-
 def test_the_mlx_backend_defaults_to_the_gpu() -> None:
     assert get_backend("mlx").device == "gpu"
 

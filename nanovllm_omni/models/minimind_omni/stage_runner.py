@@ -72,15 +72,13 @@ def sampler_with_rp(scheduled: list[Any], states: dict[Any, _ARSeqState]) -> Any
                 top_p=state.request.top_p,
             )
             probs = torch.softmax(logits_i, dim=-1)
-            if state.generator is None:
-                state.generator = torch.Generator(device=logits.device)
+            if state.rng is None:
+                state.rng = torch.Generator(device=logits.device)
                 if state.request.seed is not None:
-                    state.generator.manual_seed(int(state.request.seed))
+                    state.rng.manual_seed(int(state.request.seed))
                 else:
-                    state.generator.manual_seed(
-                        int(torch.empty((), dtype=torch.int64).random_().item())
-                    )
-            sampled.append(torch.multinomial(probs, 1, generator=state.generator).view(-1))
+                    state.rng.manual_seed(int(torch.empty((), dtype=torch.int64).random_().item()))
+            sampled.append(torch.multinomial(probs, 1, generator=state.rng).view(-1))
         return torch.cat(sampled)
 
     return sampler
@@ -185,59 +183,13 @@ def track_mlx_thinker(mlx_helper: Any, sequence: Any, request: ThinkerDecode) ->
     )
 
 
-class ThinkerDecodeSession(ARStage):
-    """Thin ``ARStage`` facade for direct session callers (benchmarks and tests)."""
+class ThinkerStageHooks:
+    """The MiniMind-specific hooks shared by the stage and the session facade."""
 
-    def __init__(
-        self,
-        stage_runner: Any,
-        *,
-        backend: str,
-        eos_id: int | None = None,
-        enter_token: int = 0,
-        pad_token: int = 0,
-        talker_tail: int = 8,
-    ) -> None:
-        if backend not in ("torch", "mlx"):
-            raise ValueError(f"unknown thinker backend {backend!r}; expected 'torch' or 'mlx'")
-        super().__init__()
-        self._enter_token = enter_token
-        self._pad_token = pad_token
-        self._talker_tail = talker_tail
-        self._mlx = None
-        if backend == "mlx":
-            from .mlx_decode import MlxDecode
-
-            self._mlx = MlxDecode(stage_runner)
-        if eos_id is None:
-            eos_id = getattr(stage_runner.config, "eos", None)
-        if eos_id is None and self._mlx is not None:
-            eos_id = self._mlx.eos_id(stage_runner)
-        from nanovllm_omni.backend import get_backend
-
-        self._init_ar(
-            stage_runner,
-            execution=get_backend(backend).make_ar_execution(),
-            eos_id=eos_id,
-        )
-
-    def add(self, request: ThinkerDecode, request_id: str) -> None:
-        """Queue one ``ThinkerDecode``; it joins the batch on the next step."""
-        self.enqueue_ar(as_ar_request(request), request_id, state_request=request)
-
-    def step(self) -> list[tuple[str, ThinkerDecode, ThinkerDecoded]]:
-        """Run one ``ARStage`` round and return finished ``(id, request, decoded)``."""
-        if not self.has_work():
-            return []
-        if self._mlx is None:
-            import torch
-
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-        return [
-            (request_id, request, build_thinker_decoded(self._runner, state, self._mlx))
-            for request_id, request, state in self.step_ar()
-        ]
+    _mlx: Any
+    _enter_token: int
+    _pad_token: int
+    _talker_tail: int
 
     def _make_state(self, request: Any) -> ThinkerSeqState:
         return ThinkerSeqState(request=request)
@@ -283,6 +235,60 @@ class ThinkerDecodeSession(ARStage):
             talker_tail=self._talker_tail,
             mlx_helper=self._mlx,
         )
+
+
+class ThinkerDecodeSession(ThinkerStageHooks, ARStage):
+    """Thin ``ARStage`` facade for direct session callers (benchmarks and tests)."""
+
+    def __init__(
+        self,
+        stage_runner: Any,
+        *,
+        backend: str,
+        eos_id: int | None = None,
+        enter_token: int = 0,
+        pad_token: int = 0,
+        talker_tail: int = 8,
+    ) -> None:
+        super().__init__()
+        self._enter_token = enter_token
+        self._pad_token = pad_token
+        self._talker_tail = talker_tail
+        from nanovllm_omni.backend import get_backend
+
+        from .mlx_decode import MiniMindMlxFamily
+
+        backend_obj = get_backend(backend)
+        family = MiniMindMlxFamily()
+        self._mlx = backend_obj.make_decode_helper(stage_runner, family)
+        if eos_id is None:
+            eos_id = getattr(stage_runner.config, "eos", None)
+        if eos_id is None and self._mlx is not None:
+            eos_id = self._mlx.eos_id(stage_runner)
+
+        self._init_ar(
+            stage_runner,
+            execution=backend_obj.make_ar_execution(stage_runner),
+            eos_id=eos_id,
+        )
+
+    def add(self, request: ThinkerDecode, request_id: str) -> None:
+        """Queue one ``ThinkerDecode``; it joins the batch on the next step."""
+        self.enqueue_ar(as_ar_request(request), request_id, state_request=request)
+
+    def step(self) -> list[tuple[str, ThinkerDecode, ThinkerDecoded]]:
+        """Run one ``ARStage`` round and return finished ``(id, request, decoded)``."""
+        if not self.has_work():
+            return []
+        if self._mlx is None:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+        return [
+            (request_id, request, build_thinker_decoded(self._runner, state, self._mlx))
+            for request_id, request, state in self.step_ar()
+        ]
 
 
 def _drain_session(

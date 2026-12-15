@@ -89,6 +89,9 @@ ADR 0017 说"重写时窗口化 KV 一步到位，不做分桶过渡"。这一�
 
 ## 实施记录（2026-11-09）
 
+> **时效**：本节记录的是 2026-11-09 时点（`ce81c72`）的实施，行号与断言按当时的代码；
+> 当前实现见「契约收口（2026-12-15）」。
+
 ### 做了什么
 
 | 文件 | 内容 |
@@ -218,6 +221,9 @@ prompt `你好，请用一句话介绍你自己。` / `max_tokens=24` / seed 42�
 
 ## 阶段 3 实测（2026-12-12，mcigs-wsl，RTX 3050 4GB）
 
+> **时效**：本节的数字与「技术债」记录的是 2026-12-12（`491a9cb`）时点的实现，
+> 行号与断言按当时的代码；当前实现见「契约收口（2026-12-15）」。
+
 原始日志：`/tmp/stage3-wrap/pytest-p1p2.log`、`/tmp/stage3-wrap/measure.log`、`/tmp/stage3-wrap/pytest-dense-ref.log`。数字对应 `491a9cb`。出厂 yaml 三个 stage 的 `max_num_seqs` 都是 1，有效 cap = `min(max_capture_bs, max_num_seqs)`。表里的批化不是出厂行为。
 
 ### P1 / P2
@@ -265,7 +271,7 @@ allocated min/median/max：dense `216.16 / 216.34 / 216.62` MiB，windowed `318.
 
 ### 技术债（只登记）
 
-- `nanovllm_omni/engine/stage_runner.py:95` 与 `third_party/nano-vllm/nanovllm/engine/model_runner.py:142` 写死 `tcp://localhost:2333`，没有端口参数。测试里的端口探测是权宜。正解是 engine 接收端口。本阶段不改。
+- `nanovllm_omni/engine/stage_runner.py:95` 与 `third_party/nano-vllm/nanovllm/engine/model_runner.py:142` 写死 `tcp://localhost:2333`，没有端口参数。测试里的端口探测是权宜。正解是 engine 接收端口。本阶段不改。（**该路径 `nanovllm_omni/engine/stage_runner.py` 在 `f8c8607` 后已不存在**，runner 现位于 `nanovllm_omni/backend/torch_runner.py`；2026-12-15 起 rendezvous URL 可经 `NANOVLLM_RENDEZVOUS_URL` 覆盖，见 `third_party/nano-vllm/nanovllm/utils/dist_env.py` 的 `rendezvous_url`。上面是当时的记录原文。）
 - 入口的 8 ms 窗口是补丁——**已作废**（2026-12-15，`2c91246`）：`BatchGate` 已删除，控制面收敛成单一 engine loop（`PipelineExecutor._engine_loop` 独占 `PipelineRunner`，per-request `Future` 交付），HTTP adapter 直接走 `engine.generate()`，与离线调用同一条 loop。原句「这是下一阶段的候选，阶段 4 不做」：**其前提（让 HTTP 也按 step 收请求）已被阶段 3 满足**——请求现在进同一个 executor 输入队列，由调度器每步 admit（`engine/admission.py`）。阶段 4 不重做这件事。
 
 ## 契约收口（2026-12-15）

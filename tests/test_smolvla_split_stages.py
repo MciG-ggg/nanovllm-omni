@@ -158,6 +158,98 @@ def test_post_decode_returns_action_artifact():
     assert action_artifact.array.shape == (10, 7)
 
 
+def test_vlm_stage_metadata_has_no_policy_ref(monkeypatch):
+    """VLM stage carries KV state only; policy identity is shared by the cache."""
+    import sys
+    import types
+
+    import torch
+
+    from nanovllm_omni.config.params import SamplingParams
+    from nanovllm_omni.models.smolvla.vlm_stage import SmolVLAVlmStage
+
+    class _FakeModel:
+        def embed_prefix(self, images, img_masks, lang_tokens, lang_masks, *, state):
+            del images, img_masks, lang_tokens, lang_masks, state
+            return (
+                torch.zeros(1, 2, 8),
+                torch.ones(1, 2, dtype=torch.long),
+                torch.ones(1, 2, dtype=torch.long),
+            )
+
+    class _FakeVlmWithExpert:
+        def forward(self, **kwargs):
+            del kwargs
+            return None, "prefix-kv"
+
+    class _FakePolicy:
+        _queues: dict = {}
+
+        def __init__(self) -> None:
+            self.config = types.SimpleNamespace(
+                use_cache=True,
+                action_feature=types.SimpleNamespace(shape=[7]),
+                chunk_size=10,
+                max_action_dim=7,
+                num_steps=3,
+            )
+            self.model = types.SimpleNamespace(
+                embed_prefix=self._embed_prefix,
+                vlm_with_expert=_FakeVlmWithExpert(),
+            )
+
+        def _embed_prefix(self, *args, **kwargs):
+            return _FakeModel().embed_prefix(*args, **kwargs)
+
+        def prepare_images(self, batch):
+            del batch
+            return torch.zeros(1, 1, 3, 4, 4), torch.ones(1, 1, dtype=torch.bool)
+
+        def prepare_state(self, batch):
+            del batch
+            return torch.zeros(1, 1, 7)
+
+    def _preprocessor(batch):
+        batch["observation.language.tokens"] = torch.tensor([[1]])
+        batch["observation.language.attention_mask"] = torch.tensor([[True]])
+        return batch
+
+    def _make_att_2d_masks(pad_masks, att_masks):
+        del pad_masks, att_masks
+        return torch.zeros(1, 2, 2)
+
+    fake_lerobot = types.ModuleType("lerobot")
+    fake_policies = types.ModuleType("lerobot.policies")
+    fake_common = types.ModuleType("lerobot.policies.common")
+    fake_utils = types.ModuleType("lerobot.policies.common.vla_utils")
+    fake_utils.make_att_2d_masks = _make_att_2d_masks
+    monkeypatch.setitem(sys.modules, "lerobot", fake_lerobot)
+    monkeypatch.setitem(sys.modules, "lerobot.policies", fake_policies)
+    monkeypatch.setitem(sys.modules, "lerobot.policies.common", fake_common)
+    monkeypatch.setitem(sys.modules, "lerobot.policies.common.vla_utils", fake_utils)
+
+    stage = object.__new__(SmolVLAVlmStage)
+    policy = _FakePolicy()
+    stage.policy = policy
+    stage.config = policy.config
+    stage.preprocessor = _preprocessor
+    stage.device = "cpu"
+
+    import numpy as np
+
+    from nanovllm_omni.config.params import ModalPayload
+
+    output = stage(
+        "pick up the block",
+        SamplingParams(),
+        modal=ModalPayload({"image": np.zeros((4, 4, 3), dtype=np.uint8)}),
+    )
+
+    assert output.metadata["past_key_values"] == "prefix-kv"
+    assert "policy_ref" not in output.metadata
+    assert all(value is not policy for value in output.metadata.values())
+
+
 def test_smolvla_pipeline_topology():
     """Pipeline topology: 2 stages (vlm + action), correct kinds."""
     from nanovllm_omni.config import resolve_pipeline_config

@@ -58,6 +58,18 @@ def test_default_device_is_cpu_without_npu(monkeypatch):
     assert default_torch_device() == "cpu"
 
 
+def test_default_device_mps_follows_include_mps_flag(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setitem(sys.modules, "torch_npu", None)
+    mps = types.SimpleNamespace(is_available=lambda: True)
+    monkeypatch.setattr(torch.backends, "mps", mps, raising=False)
+
+    assert default_torch_device(include_mps=False) == "cpu"
+    assert default_torch_device(include_mps=True) == "mps"
+
+
 def test_disable_dynamo_only_applies_to_npu():
     import torch
 

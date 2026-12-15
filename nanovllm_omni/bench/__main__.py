@@ -88,21 +88,10 @@ def _run_all(
     return results
 
 
-def _default_device() -> str:
-    """``cuda`` > ``npu`` > ``cpu``; ``torch_npu`` loads only when CUDA is absent."""
-    import torch
-
-    if torch.cuda.is_available():
-        return "cuda"
-    try:
-        import torch_npu  # noqa: F401
-    except ImportError:
-        return "cpu"
-    return "npu" if torch.npu.is_available() else "cpu"
-
-
 def _resolve_device(args: argparse.Namespace) -> str:
-    return args.device or _default_device()
+    from nanovllm_omni.backend.device import default_torch_device
+
+    return args.device or default_torch_device(include_mps=False)
 
 
 def _dtype_for(device: str) -> str:

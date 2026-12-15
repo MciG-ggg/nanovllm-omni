@@ -136,7 +136,7 @@ class _DummyARStage(ARStage):
             eos_id=runner.config.eos,
         )
 
-    def prepare_ar_request(self, payload: object, sampling: object) -> ARRequest:
+    def prepare_ar_request(self, payload: object, sampling: object, **_):
         assert isinstance(payload, ARRequest)
         return payload
 
@@ -374,7 +374,7 @@ class _DeployMaxTokensStage(ARStage):
         self.stage_runner = runner
         self._init_ar(runner, execution=PagedARExecution(runner, mixed_batch=True), eos_id=None)
 
-    def prepare_ar_request(self, payload: Any, sampling: Any) -> ARRequest:
+    def prepare_ar_request(self, payload: Any, sampling: Any, **_):
         max_tokens = 512 if sampling is None else int(sampling.max_tokens)
         return ARRequest([1, 2], max_tokens=max_tokens, temperature=0.0)
 

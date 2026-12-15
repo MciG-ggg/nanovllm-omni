@@ -13,9 +13,9 @@ Per ``docs/dev/nanovllm-omni-smolvlm-ar-migration.md`` ADR-016 (revised,
   ``_vlm_stage(deploy, args)``; the factory's tuple registration keeps
   ``pipeline.py`` declarative.
 
-Call contract: ``payload`` is text prompt (str / ``{"prompt": ...}``);
-images are passed via ``SamplingParams.extra["images"]`` as a list of
-``PIL.Image.Image``.
+Call contract: ``payload`` is text prompt; images travel in the explicit
+``ModalPayload["images"]`` channel (legacy ``SamplingParams.extra["images"]``
+is normalized at the stage/entry boundary).
 
 Two tracks share this stage. The torch track keeps its own processor and
 its own image merge (``TorchVlmSupport`` below); the MLX track gets both
@@ -30,6 +30,7 @@ from __future__ import annotations
 import functools
 from typing import Any
 
+from nanovllm_omni.config.params import ModalPayload, normalize_modal_inputs
 from nanovllm_omni.engine.ar_stage import ARRequest, ARStage
 from nanovllm_omni.utils.profiling import profile_range
 
@@ -281,8 +282,15 @@ class SmolVLMStage(ARStage):
         """Text embeddings in the backend's array framework."""
         return self.vlm.embed_tokens(token_ids)
 
-    def prepare_ar_request(self, payload: Any, sampling: Any) -> ARRequest:
+    def prepare_ar_request(
+        self,
+        payload: Any,
+        sampling: Any,
+        *,
+        modal: ModalPayload | None = None,
+    ) -> ARRequest:
         """Tokenize and run vision prefill for one SmolVLM request."""
+        modal, sampling = normalize_modal_inputs(modal, sampling)
         prompt_text = (
             payload.get("prompt", "")
             if isinstance(payload, dict)
@@ -293,7 +301,12 @@ class SmolVLMStage(ARStage):
             if sampling is not None and getattr(sampling, "extra", None)
             else {}
         )
-        images = list(extras.get("images") or [])
+        if modal is None:
+            images = []
+        else:
+            images = list(modal.get("images") or [])
+            if not images and modal.get("image") is not None:
+                images = [modal["image"]]
         max_new_tokens = getattr(sampling, "max_tokens", None)
         if max_new_tokens is None:
             max_new_tokens = 512

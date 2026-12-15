@@ -151,6 +151,43 @@ def test_runner_uses_deploy_defaults_when_no_request_sampling():
     assert sp.extra["max_tokens"] == 256
 
 
+def test_runner_keeps_deploy_sampling_defaults_with_legacy_modal_extra():
+    fac.reset_captures()
+    pipeline = _make_pipeline(
+        [
+            StageConfig(
+                0,
+                "thinker",
+                StageExecutionType.LLM_AR,
+                ("tests._stage_factories", "capturing_simple"),
+                is_terminal=True,
+            )
+        ]
+    )
+    sampling = SamplingParams(extra={"images": ["img"], "custom_flag": True})
+    deploy = DeployConfig(
+        stages=(
+            DeployStageConfig(
+                name="thinker",
+                default_sampling_params={
+                    "temperature": 0.7,
+                    "top_k": 5,
+                    "max_tokens": 256,
+                },
+            ),
+        )
+    )
+    runner = PipelineRunner(pipeline, deploy, _make_args())
+    runner.run_payload("hi", sampling)
+
+    sp = fac.get_captures()[0]
+    assert sp.extra["temperature"] == 0.7
+    assert sp.extra["top_k"] == 5
+    assert sp.extra["max_tokens"] == 256
+    assert sp.extra["custom_flag"] is True
+    assert "images" not in sp.extra
+
+
 def test_single_stage_pipeline_supported():
     fac.reset_diffusion_log()
     pipeline = PipelineConfig(

@@ -30,7 +30,12 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from nanovllm_omni.config.params import OmniEngineArgs, SamplingParams
+from nanovllm_omni.config.params import (
+    ModalPayload,
+    OmniEngineArgs,
+    SamplingParams,
+    normalize_modal_inputs,
+)
 from nanovllm_omni.config.registry import (
     DeployConfig,
     OmniModelRegistry,
@@ -63,7 +68,7 @@ class _InFlight:
     request_id: str
     prompt: Any
     sampling: SamplingParams | None
-    modal: dict[str, Any] | None = None
+    modal: ModalPayload | None = None
     stage_ms: dict[str, float] = field(default_factory=dict)
     stage_started_at: float = 0.0
     arrival_time: float = 0.0
@@ -197,15 +202,12 @@ class PipelineRunner:
         if stage_cfg.process_input is not None:
             payload = resolve_stage_factory(stage_cfg.process_input)(payload, request.prompt)
         sampling = self._stage_sampling(stage_defaults, request.sampling)
-        if request.modal:
-            # Modal payload rides in ``extra`` after deploy defaults are
-            # merged, so it never materialises a default SamplingParams.
-            sampling = dataclasses.replace(sampling, extra={**sampling.extra, **request.modal})
         self._ensure_stages()[stage_index].add_request(
             StageRequest(
                 request_id=request.request_id,
                 payload=payload,
                 sampling=sampling,
+                modal=request.modal,
                 arrival_time=(request.arrival_time if stage_index == 0 else time.monotonic()),
             )
         )
@@ -232,7 +234,7 @@ class PipelineRunner:
         sampling: SamplingParams | None = None,
         request_id: str | None = None,
         *,
-        modal: dict[str, Any] | None = None,
+        modal: ModalPayload | dict[str, Any] | None = None,
         arrival_time: float | None = None,
     ) -> str:
         """Put one request in flight; returns its id.
@@ -243,6 +245,7 @@ class PipelineRunner:
         request_id = request_id or uuid.uuid4().hex
         if request_id in self._in_flight:
             raise ValueError(f"request {request_id!r} is already in flight")
+        modal, sampling = normalize_modal_inputs(modal, sampling)
         request = _InFlight(
             request_id=request_id,
             prompt=prompt,
@@ -329,7 +332,7 @@ class PipelineRunner:
         prompt: Any,
         sampling: SamplingParams | None = None,
         *,
-        modal: dict[str, Any] | None = None,
+        modal: ModalPayload | dict[str, Any] | None = None,
     ) -> tuple[Any, dict[str, float]]:
         """Add one request and drain it; returns ``(payload, stage_ms)``.
 

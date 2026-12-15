@@ -16,7 +16,12 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterable
 
-from ..config.params import OmniPromptType, SamplingParams
+from ..config.params import (
+    ModalPayload,
+    OmniPromptType,
+    SamplingParams,
+    normalize_modal_inputs,
+)
 from ..outputs import OmniRequestOutput
 from .base import OmniBase
 from .omni import _as_list, _make_output, _split_prompt
@@ -43,10 +48,19 @@ class AsyncOmni(OmniBase):
         executor = self._ensure_executor()
         final_output_type = self._final_output_type()
         prepared = [_split_prompt(prompt) for prompt in prompts_list]
+        texts: list[str] = []
+        samplings: list[SamplingParams | None] = []
+        modals: list[ModalPayload | None] = []
+        for idx, (text, modal) in enumerate(prepared):
+            sp = per_prompt[idx] if idx < len(per_prompt) else None
+            modal, sp = normalize_modal_inputs(modal, sp)
+            texts.append(text)
+            samplings.append(sp)
+            modals.append(modal)
         async for payload, stage_ms in executor.stream_many(
-            [text for text, _ in prepared],
-            [per_prompt[idx] if idx < len(per_prompt) else None for idx in range(len(prepared))],
-            [modal for _, modal in prepared],
+            texts,
+            samplings,
+            modals,
         ):
             yield _make_output(payload, stage_ms, final_output_type)
 

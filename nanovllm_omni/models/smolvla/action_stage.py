@@ -50,8 +50,8 @@ class SmolVLAActionPipeline:
         """Init latent noise; stash VLM KV cache state for conditioning.
 
         The ``request`` is an ``ActionInputPayload`` from ``vlm2action``.
-        Prefer the policy from the payload metadata (vlm_stage's policy)
-        over self.policy so both paths use the same weights and RNG path.
+        The policy is fixed at construction (shared with the VLM stage via
+        the process cache), so it is not carried through payload metadata.
         """
         from nanovllm_omni.diffusion.interface import StepState
 
@@ -61,13 +61,11 @@ class SmolVLAActionPipeline:
         if past_key_values is None or prefix_pad_masks is None:
             raise ValueError("ActionInputPayload missing past_key_values or prefix_pad_masks")
 
-        # Policy identity was fixed at construction (see policy.py): the
-        # vlm_stage's instance arrives in metadata, self.policy is the
-        # same object in production (same cache key) and the test double
-        # in unit tests. No third option — a missing policy is a bug.
-        policy = metadata.get("policy") or metadata.get("policy_ref") or self.policy
+        # Policy identity is fixed at construction (see policy.py); the
+        # shared cache gives the same instance to both stages.
+        policy = self.policy
         if policy is None:
-            raise ValueError("ActionInputPayload carries no policy and stage has none")
+            raise ValueError("SmolVLAActionPipeline has no policy")
         config = policy.config
 
         # Sample initial noise (same as lerobot's sample_noise).
@@ -87,7 +85,6 @@ class SmolVLAActionPipeline:
                     "original_action_dim", config.action_feature.shape[0]
                 ),
                 "num_steps": metadata.get("num_steps", config.num_steps),
-                "policy": policy,
             },
         )
 
@@ -121,8 +118,7 @@ class SmolVLAActionPipeline:
         device = state.latents.device
         time_tensor = torch.tensor(time, dtype=torch.float32, device=device).expand(bsize)
 
-        policy = state.metadata["policy"]
-        v_t = self._step_callable(policy)(
+        v_t = self._step_callable(self.policy)(
             x_t=state.latents,
             prefix_pad_masks=state.metadata["prefix_pad_masks"],
             past_key_values=state.metadata["past_key_values"],

@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from nanovllm_omni.config.params import ModalPayload
 from nanovllm_omni.engine.admission import AdmissionScheduler, PrefillAdmissionPolicy
 from nanovllm_omni.engine.ar_execution import ARExecution, ARStepData
 from nanovllm_omni.engine.prefix_cache import install_multimodal_prefix_cache
@@ -179,8 +180,12 @@ class ARStage(StageEngine):
     def step(self) -> list[tuple[str, Any]]:
         """Admit queued requests, advance one scheduler step, format finished outputs."""
         while self._pending:
-            pending = self._pending[0]
-            prepared = self.prepare_ar_request(pending.payload, pending.sampling)
+            pending = self._normalize_request(self._pending[0])
+            prepared = self.prepare_ar_request(
+                pending.payload,
+                pending.sampling,
+                modal=pending.modal,
+            )
             self._pending.popleft()
             self.enqueue_ar(
                 prepared,
@@ -279,7 +284,13 @@ class ARStage(StageEngine):
 
     # -- subclass hooks ----------------------------------------------------
 
-    def prepare_ar_request(self, payload: Any, sampling: Any) -> ARRequest:
+    def prepare_ar_request(
+        self,
+        payload: Any,
+        sampling: Any,
+        *,
+        modal: ModalPayload | None = None,
+    ) -> ARRequest:
         """Encode one stage request into an ``ARRequest``."""
         raise NotImplementedError
 

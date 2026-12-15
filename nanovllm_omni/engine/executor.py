@@ -25,7 +25,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any
 
-from nanovllm_omni.config.params import OmniEngineArgs, SamplingParams
+from nanovllm_omni.config.params import ModalPayload, OmniEngineArgs, SamplingParams
 from nanovllm_omni.config.registry import DeployConfig, PipelineConfig
 from nanovllm_omni.engine.runner import PipelineRunner
 
@@ -35,7 +35,7 @@ class _Submission:
     request_id: str
     prompt: Any
     sampling: SamplingParams | None
-    modal: dict[str, Any] | None
+    modal: ModalPayload | None
     arrival_time: float
     future: Future[tuple[Any, dict[str, float]]]
 
@@ -85,7 +85,7 @@ class PipelineExecutor:
         self,
         prompt: Any,
         sampling: SamplingParams | None,
-        modal: dict[str, Any] | None,
+        modal: ModalPayload | None,
     ) -> Future[tuple[Any, dict[str, float]]]:
         return self._submit_batch([prompt], [sampling], [modal])[0]
 
@@ -93,7 +93,7 @@ class PipelineExecutor:
         self,
         prompts: list[Any],
         samplings: list[SamplingParams | None],
-        modals: list[dict[str, Any] | None] | None,
+        modals: list[ModalPayload | None] | None,
     ) -> list[Future[tuple[Any, dict[str, float]]]]:
         if modals is None:
             modals = [None] * len(prompts)
@@ -192,7 +192,7 @@ class PipelineExecutor:
         prompt: str,
         sampling: SamplingParams | None = None,
         *,
-        modal: dict[str, Any] | None = None,
+        modal: ModalPayload | None = None,
     ) -> tuple[Any, dict[str, float]]:
         """Submit one request and block until its result is ready."""
         return self._submit(prompt, sampling, modal).result()
@@ -201,7 +201,7 @@ class PipelineExecutor:
         self,
         prompts: list[Any],
         samplings: list[SamplingParams | None],
-        modals: list[dict[str, Any] | None] | None = None,
+        modals: list[ModalPayload | None] | None = None,
     ) -> list[tuple[Any, dict[str, float]]]:
         """Submit the whole batch atomically and return results in order."""
         futures = self._submit_batch(prompts, samplings, modals)
@@ -212,7 +212,7 @@ class PipelineExecutor:
         prompt: str,
         sampling: SamplingParams | None = None,
         *,
-        modal: dict[str, Any] | None = None,
+        modal: ModalPayload | None = None,
     ) -> tuple[Any, dict[str, float]]:
         """Submit one request and await its ``(payload, stage_ms)``."""
         future = self._submit(prompt, sampling, modal)
@@ -222,7 +222,7 @@ class PipelineExecutor:
         self,
         prompts: list[Any],
         samplings: list[SamplingParams | None],
-        modals: list[dict[str, Any] | None] | None = None,
+        modals: list[ModalPayload | None] | None = None,
     ) -> list[tuple[Any, dict[str, float]]]:
         """Submit several requests together and await all of them."""
         futures = self._submit_batch(prompts, samplings, modals)
@@ -235,7 +235,7 @@ class PipelineExecutor:
         self,
         prompts: list[Any],
         samplings: list[SamplingParams | None],
-        modals: list[dict[str, Any] | None] | None = None,
+        modals: list[ModalPayload | None] | None = None,
     ) -> AsyncIterator[tuple[Any, dict[str, float]]]:
         """Submit one batch and yield each request as it completes."""
         futures = self._submit_batch(prompts, samplings, modals)

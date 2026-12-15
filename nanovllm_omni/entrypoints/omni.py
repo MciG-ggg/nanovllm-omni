@@ -10,7 +10,12 @@ from __future__ import annotations
 from collections.abc import Generator, Iterable
 from typing import Any
 
-from ..config.params import OmniPromptType, SamplingParams
+from ..config.params import (
+    ModalPayload,
+    OmniPromptType,
+    SamplingParams,
+    normalize_modal_inputs,
+)
 from ..outputs import OmniRequestOutput
 from .base import OmniBase
 
@@ -21,19 +26,13 @@ def _as_list(prompts: OmniPromptType | Iterable[OmniPromptType]) -> list[OmniPro
     return list(prompts)
 
 
-def _split_prompt(prompt: OmniPromptType) -> tuple[str, dict[str, Any] | None]:
-    """Extract text + modal payload from a single prompt.
-
-    A str prompt is text-only. A dict prompt has a ``prompt`` key (text)
-    and may carry modal payloads (``image``, ...) that ride along in
-    ``sampling.extra`` so stages can consume them without a new seam --
-    smolvla already reads ``extra["image"]`` (HWC uint8 RGB or PIL bytes).
-    """
+def _split_prompt(prompt: OmniPromptType) -> tuple[str, ModalPayload | None]:
+    """Extract text + explicit modal payload from a single prompt."""
     if not isinstance(prompt, dict):
         return prompt, None
     text = prompt.get("prompt", "")
     modal = {key: value for key, value in prompt.items() if key != "prompt" and value is not None}
-    return str(text), (modal or None)
+    return str(text), (ModalPayload(modal) if modal else None)
 
 
 def _make_output(
@@ -55,6 +54,7 @@ class Omni(OmniBase):
     ) -> OmniRequestOutput:
         executor = self._ensure_executor()
         text, modal = _split_prompt(prompt)
+        modal, sampling_params = normalize_modal_inputs(modal, sampling_params)
         payload, stage_ms = executor.run(text, sampling_params, modal=modal)
         return _make_output(payload, stage_ms, self._final_output_type())
 
@@ -116,10 +116,19 @@ class Omni(OmniBase):
             return _iter()
 
         prepared = [_split_prompt(prompt) for prompt in prompts_list]
+        texts: list[str] = []
+        samplings: list[SamplingParams | None] = []
+        modals: list[ModalPayload | None] = []
+        for idx, (text, modal) in enumerate(prepared):
+            sp = params_list[idx] if idx < len(params_list) else None
+            modal, sp = normalize_modal_inputs(modal, sp)
+            texts.append(text)
+            samplings.append(sp)
+            modals.append(modal)
         results = self._ensure_executor().run_many(
-            [text for text, _ in prepared],
-            [params_list[idx] if idx < len(params_list) else None for idx in range(len(prepared))],
-            [modal for _, modal in prepared],
+            texts,
+            samplings,
+            modals,
         )
         final_output_type = self._final_output_type()
         return [_make_output(payload, stage_ms, final_output_type) for payload, stage_ms in results]

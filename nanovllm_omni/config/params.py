@@ -1,38 +1,68 @@
+import copy
 import dataclasses
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from functools import partial
+from typing import Any, NotRequired, TypedDict
+
+from nanovllm_omni.backend.device import default_torch_device
+
+# The fork's AR path rejects MPS; keep the engine default cuda -> npu -> cpu.
+_default_device = partial(default_torch_device, include_mps=False)
 
 
-def _default_device() -> str:
-    """Return the preferred default device string for an Omni engine.
+class OmniTextPrompt(TypedDict):
+    """One text prompt with optional explicit multimodal fields.
 
-    Lazy torch import: ``config/params.py`` is imported by stages and
-    entrypoints that may not have torch installed yet, so we never let a
-    top-level ``import torch`` settle here. Order: cuda, npu, cpu.
-    ``mps`` is intentionally absent: this value feeds the fork device
-    string, and the fork has no MPS execution path. Returns ``"cpu"``
-    when torch is missing or no accelerator is available.
+    Mirrors the reference ``OmniTextPrompt`` shape. The string prompt is
+    separate from the typed :class:`ModalPayload` once it enters the engine.
     """
-    try:
-        import torch  # noqa: PLC0415 -- lazy by design
-    except ImportError:
-        return "cpu"
-    if torch.cuda.is_available():
-        return "cuda"
-    try:
-        import torch_npu  # noqa: F401, PLC0415 -- registers torch.npu
-    except ImportError:
-        return "cpu"
-    return "npu" if torch.npu.is_available() else "cpu"
+
+    prompt: str
+    image: NotRequired[Any]
+    images: NotRequired[list[Any]]
+    wrist_image: NotRequired[Any]
+    state: NotRequired[Any]
 
 
-type OmniPromptType = str | dict[str, Any]
-"""One generate() prompt: text, or a dict carrying modal content.
+type OmniPromptType = str | OmniTextPrompt | dict[str, Any]
+"""One generate() prompt: text, or a dict carrying modal content."""
 
-The dict shape mirrors the reference ``OmniTextPrompt`` -- a ``prompt`` key plus
-optional modal payload fields (``image``, ...). A text-only str or a dict
-without modal fields behave identically.
-"""
+MODAL_KEYS = frozenset({"image", "images", "wrist_image", "state"})
+
+
+@dataclass(frozen=True, eq=False)
+class ModalPayload(Mapping[str, Any]):
+    """Typed multimodal payload carried beside ``SamplingParams``.
+
+    Stage inputs use this explicit channel instead of overloading
+    ``SamplingParams.extra``. Equality with a mapping keeps legacy caller
+    assertions readable while the engine sees one normalized object.
+    """
+
+    values: Mapping[str, Any] = field(default_factory=dict)
+
+    def __getitem__(self, key: str) -> Any:
+        return self.values[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.values)
+
+    def __len__(self) -> int:
+        return len(self.values)
+
+    def __bool__(self) -> bool:
+        return bool(self.values)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, ModalPayload):
+            return dict(self.values) == dict(other.values)
+        if isinstance(other, Mapping):
+            return dict(self.values) == dict(other)
+        return NotImplemented
+
+    def as_dict(self) -> dict[str, Any]:
+        return dict(self.values)
 
 
 @dataclass(frozen=True)
@@ -45,6 +75,36 @@ class SamplingParams:
     seed: int | None = None
     n: int = 1
     extra: dict[str, Any] = field(default_factory=dict)
+
+
+def normalize_modal_inputs(
+    modal: ModalPayload | Mapping[str, Any] | None,
+    sampling: SamplingParams | None,
+) -> tuple[ModalPayload | None, SamplingParams | None]:
+    """Move legacy multimodal keys out of ``SamplingParams.extra``.
+
+    External callers still pass ``SamplingParams(extra={"images": ...})`` or
+    dict prompts; normalize both at the boundary so stages only consume the
+    explicit ``ModalPayload`` channel afterwards.
+    """
+    explicit: dict[str, Any] = {}
+    if isinstance(modal, ModalPayload):
+        explicit = dict(modal.values)
+    elif modal:
+        explicit = dict(modal)
+    extra = getattr(sampling, "extra", None) if sampling is not None else None
+    if not isinstance(extra, Mapping) or not any(key in extra for key in MODAL_KEYS):
+        return (ModalPayload(explicit) if explicit else None), sampling
+    legacy = {key: extra[key] for key in MODAL_KEYS if key in extra and extra[key] is not None}
+    merged = {**legacy, **explicit}
+    remaining = {key: value for key, value in extra.items() if key not in MODAL_KEYS}
+    assert sampling is not None
+    if dataclasses.is_dataclass(sampling):
+        normalized_sampling = dataclasses.replace(sampling, extra=remaining)
+    else:
+        normalized_sampling = copy.copy(sampling)
+        normalized_sampling.extra = remaining
+    return (ModalPayload(merged) if merged else None), normalized_sampling
 
 
 @dataclass

@@ -294,6 +294,43 @@ def test_generate_accepts_dict_prompt_with_image() -> None:
     assert modal is not None and modal["image"] == img
 
 
+def test_generate_normalizes_legacy_modal_extra_without_losing_sampling() -> None:
+    from nanovllm_omni.config.params import ModalPayload
+
+    runner = _RunnerStub()
+    omni = _make_omni(runner)
+    sampling = SamplingParams(
+        temperature=0.3,
+        top_k=5,
+        max_tokens=7,
+        extra={"images": ["img"], "ignore_eos": True},
+    )
+
+    omni.generate([{"prompt": "hi"}], sampling)
+
+    text, normalized_sampling, modal = runner.calls[0]
+    assert text == "hi"
+    assert isinstance(modal, ModalPayload)
+    assert modal == {"images": ["img"]}
+    assert normalized_sampling is not sampling
+    assert normalized_sampling.temperature == 0.3
+    assert normalized_sampling.top_k == 5
+    assert normalized_sampling.max_tokens == 7
+    assert normalized_sampling.extra == {"ignore_eos": True}
+
+
+def test_generate_explicit_modal_wins_over_legacy_extra() -> None:
+    runner = _RunnerStub()
+    omni = _make_omni(runner)
+    sampling = SamplingParams(extra={"image": b"legacy"})
+
+    omni.generate([{"prompt": "hi", "image": b"explicit"}], sampling)
+
+    _, normalized_sampling, modal = runner.calls[0]
+    assert modal is not None and modal["image"] == b"explicit"
+    assert normalized_sampling is not None and "image" not in normalized_sampling.extra
+
+
 def test_generate_dict_prompt_without_modal_is_text_only() -> None:
     """TK-017: a dict without modal fields behaves like a plain str."""
     runner = _RunnerStub()

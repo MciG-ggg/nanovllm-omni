@@ -15,9 +15,12 @@ many a batching stage can really run together is its own ``max_num_seqs``.
 
 from __future__ import annotations
 
+import dataclasses
 from collections import deque
 from dataclasses import dataclass
 from typing import Any
+
+from nanovllm_omni.config.params import ModalPayload, normalize_modal_inputs
 
 
 @dataclass(frozen=True)
@@ -28,6 +31,7 @@ class StageRequest:
     payload: Any
     sampling: Any
     arrival_time: float | None = None
+    modal: ModalPayload | None = None
 
 
 class StageEngine:
@@ -65,10 +69,19 @@ class StageEngine:
         """
         if not self._pending:
             return []
-        request = self._pending[0]
-        output = self(request.payload, request.sampling)
+        request = self._normalize_request(self._pending[0])
+        output = self._invoke(request)
         self._pending.popleft()
         return [(request.request_id, output)]
+
+    def _normalize_request(self, request: StageRequest) -> StageRequest:
+        modal, sampling = normalize_modal_inputs(request.modal, request.sampling)
+        if modal is request.modal and sampling is request.sampling:
+            return request
+        return dataclasses.replace(request, sampling=sampling, modal=modal)
+
+    def _invoke(self, request: StageRequest) -> Any:
+        return self(request.payload, request.sampling)
 
     def drop_pending(self) -> list[str]:
         """Forget the queued requests; returns their ids."""

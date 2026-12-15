@@ -7,9 +7,16 @@ the backend cannot disagree about it.
 from __future__ import annotations
 
 
-def default_torch_device() -> str:
-    """cuda when there is one, else npu, else mps, else cpu."""
-    import torch
+def default_torch_device(*, include_mps: bool = True) -> str:
+    """Return the local torch device: cuda -> npu -> mps (optional) -> cpu.
+
+    The fork-backed AR paths pass ``include_mps=False`` because the fork has
+    no MPS execution path; other torch-family helper paths keep MPS on Mac.
+    """
+    try:
+        import torch
+    except ImportError:
+        return "cpu"
 
     if torch.cuda.is_available():
         return "cuda"
@@ -20,7 +27,7 @@ def default_torch_device() -> str:
     else:
         if torch.npu.is_available():
             return "npu"
-    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+    if include_mps and getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
         return "mps"
     return "cpu"
 

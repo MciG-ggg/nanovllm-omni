@@ -53,8 +53,8 @@ class SmolVLAVlmStage(StageEngine):
         extra = dict(getattr(args, "extra", None) or {})
         self.device = getattr(args, "device", None) or "cuda"
 
-        # Policy identity is fixed here at construction (see policy.py).
-        # Same instance flows to the action stage via payload metadata.
+        # Policy identity is fixed here at construction (see policy.py);
+        # the action stage resolves the same cached instance via get_policy.
         from .policy import get_policy, resolve_model_path
 
         model_path = resolve_model_path(args, extra)
@@ -67,10 +67,22 @@ class SmolVLAVlmStage(StageEngine):
             pretrained_path=model_path,
         )
 
-    def __call__(self, payload: Any, sampling: Any) -> VlmStageOutput:
+    def _invoke(self, request: Any) -> Any:
+        return self(request.payload, request.sampling, modal=request.modal)
+
+    def __call__(
+        self,
+        payload: Any,
+        sampling: Any,
+        *,
+        modal: Any = None,
+    ) -> VlmStageOutput:
         import torch
         from lerobot.policies.common.vla_utils import make_att_2d_masks
 
+        from nanovllm_omni.config.params import normalize_modal_inputs
+
+        modal, sampling = normalize_modal_inputs(modal, sampling)
         # Extract instruction from payload.
         if isinstance(payload, str):
             instruction = payload
@@ -86,9 +98,9 @@ class SmolVLAVlmStage(StageEngine):
         )
 
         # Build observation batch (one or two images + state, preprocessor normalizes).
-        img = extras.get("image")
+        img = modal.get("image") if modal else None
         if img is None:
-            raise ValueError("SmolVLA vlm_stage requires an image in extras['image']")
+            raise ValueError("SmolVLA vlm_stage requires an image in the modal payload")
 
         # Keep uint8 so lerobot's prepare_images applies its /255 branch; a
         # float [0,1] image is passed through unchanged.
@@ -96,11 +108,11 @@ class SmolVLAVlmStage(StageEngine):
             "observation.images.image": _image_tensor(img, self.device),
             "task": [instruction],
         }
-        wrist = extras.get("wrist_image")
+        wrist = modal.get("wrist_image") if modal else None
         if wrist is not None:
             # smolvla_libero declares this camera as observation.images.image2.
             batch["observation.images.image2"] = _image_tensor(wrist, self.device)
-        robot_state = extras.get("state")
+        robot_state = modal.get("state") if modal else None
         if robot_state is not None:
             import numpy as np
 
@@ -152,7 +164,6 @@ class SmolVLAVlmStage(StageEngine):
                 "max_action_dim": self.config.max_action_dim,
                 "num_steps": self.config.num_steps,
                 "use_cache": self.config.use_cache,
-                "policy_ref": self.policy,  # action stage needs model.sample_noise + denoise_step
             },
         )
 

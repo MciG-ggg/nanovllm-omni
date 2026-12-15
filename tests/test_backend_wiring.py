@@ -244,7 +244,14 @@ def test_ar_stage_runs_with_only_the_declared_runner_and_backend_methods() -> No
             return PagedARExecution(runner, mixed_batch=True)
 
     class _MinimalStage(ARStage):
-        def prepare_ar_request(self, payload: object, sampling: object) -> ARRequest:
+        def prepare_ar_request(
+            self,
+            payload: object,
+            sampling: object,
+            *,
+            modal: object = None,
+        ) -> ARRequest:
+            del modal
             return ARRequest([1, 2], max_tokens=2, temperature=0.0)
 
         def format_ar_output(self, request: object, state: object) -> list[int]:

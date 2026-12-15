@@ -285,8 +285,15 @@ class ThinkerStage(ThinkerStageHooks, ARStage):
             extra=extra,
         )
 
-    def prepare_ar_request(self, payload: Any, sampling: Any) -> ARRequest:
+    def prepare_ar_request(
+        self,
+        payload: Any,
+        sampling: Any,
+        *,
+        modal: Any = None,
+    ) -> ARRequest:
         """Tokenize one prompt and return an ``ARRequest`` carrying ``ThinkerDecode``."""
+        del modal
         tokenizer = self._get_tokenizer()
         return as_ar_request(self._prepare_decode(payload, sampling, tokenizer))
 

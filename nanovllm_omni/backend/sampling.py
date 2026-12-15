@@ -109,7 +109,7 @@ def _torch_stable_descending(values: Any) -> Any:
     return torch.argsort(descending * width + index)
 
 
-def _mlx_stable_descending(values: Any) -> Any:
+def mlx_stable_descending(values: Any) -> Any:
     """Index order of ``np.argsort(-values, kind='stable')``."""
     import mlx.core as mx
 
@@ -192,14 +192,14 @@ def filter_logits_mlx(
         values[seen] = values[seen] / mx.array(penalty, dtype=mx.float32)
     order = None
     if top_k > 0 and top_k < values.shape[0]:
-        order = _mlx_stable_descending(values)
+        order = mlx_stable_descending(values)
         marks = mx.zeros((values.shape[0],), dtype=mx.int32)
         marks[order[:top_k]] = 1
         values = mx.where(marks == 1, values, mx.array(-mx.inf, dtype=mx.float32))
     if not top_p < 1.0:
         return values
     if order is None:
-        order = _mlx_stable_descending(values)
+        order = mlx_stable_descending(values)
     ordered = values[order]
     shifted = ordered - mx.max(ordered)
     exponent = mx.exp(shifted)
@@ -332,4 +332,5 @@ __all__ = [
     "filter_logits",
     "filter_logits_mlx",
     "filter_logits_torch",
+    "mlx_stable_descending",
 ]

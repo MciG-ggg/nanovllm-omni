@@ -14,6 +14,7 @@ from nanovllm_omni.backend.sampling import (
     filter_logits,
     filter_logits_mlx,
     filter_logits_torch,
+    mlx_stable_descending,
 )
 from nanovllm_omni.engine.sampling import SamplingSpec
 from nanovllm_omni.models.minimind_omni.talker_recipe import (
@@ -216,7 +217,43 @@ def test_talker_torch_sampling_matches_vendor_top_k_penalty() -> None:
     assert actual == int(top_index[sampled].item())
 
 
-def test_talker_mlx_sampling_matches_vendor_top_k_penalty() -> None:
+def test_talker_mlx_margin_sampling_prefers_argmax() -> None:
+    """``categorical`` takes logits; the old double softmax made this ~1/50."""
+    mx = pytest.importorskip("mlx.core")
+    logits = mx.array([10.0] + [0.0] * 49)
+    key = mx.random.key(0)
+    hits = 0
+    samples = 200
+    for _ in range(samples):
+        code, key = sample_audio_code_mlx(
+            logits,
+            [],
+            temperature=1.0,
+            repetition_penalty=1.0,
+            key=key,
+        )
+        hits += int(code == 0)
+    assert hits >= 180, f"argmax hit rate {hits}/{samples} looks like double softmax"
+
+
+def test_talker_mlx_top_k_tie_keeps_lower_indices() -> None:
+    mx = pytest.importorskip("mlx.core")
+    logits = mx.full((51,), 5.0)
+    key = mx.random.key(7)
+    seen = set()
+    for _ in range(100):
+        code, key = sample_audio_code_mlx(
+            logits,
+            [],
+            temperature=1.0,
+            repetition_penalty=1.0,
+            key=key,
+        )
+        seen.add(code)
+    assert seen <= set(range(50))
+
+
+def test_talker_mlx_sampling_matches_top_k_penalty_recipe() -> None:
     mx = pytest.importorskip("mlx.core")
     logits = mx.linspace(2.0, -2.0, 4096)
     previous = [0, 1, 2]
@@ -232,10 +269,9 @@ def test_talker_mlx_sampling_matches_vendor_top_k_penalty() -> None:
     vendor_logits = logits / 0.2
     for previous_code in previous:
         vendor_logits[previous_code] = vendor_logits[previous_code] / 1.05
-    order = mx.argsort(-vendor_logits)[:50]
+    order = mlx_stable_descending(vendor_logits.astype(mx.float32))[:50]
     key, step_key = mx.random.split(key)
-    probabilities = mx.softmax(vendor_logits[order].astype(mx.float32), axis=-1)
-    sampled = mx.random.categorical(probabilities, key=step_key)
+    sampled = mx.random.categorical(vendor_logits[order].astype(mx.float32), key=step_key)
     assert code == int(order[sampled].item())
 
 

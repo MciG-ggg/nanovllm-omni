@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from nanovllm_omni.backend.sampling import mlx_stable_descending
 from nanovllm_omni.engine.sampling import GREEDY_TEMPERATURE
 
 AUDIO_TOP_K = 50
@@ -59,10 +60,10 @@ def sample_audio_code_mlx(
     logits_i = logits_row / temperature
     for previous_code in previous_codes:
         logits_i[previous_code] = logits_i[previous_code] / repetition_penalty
-    order = mx.argsort(-logits_i)[:AUDIO_TOP_K]
+    order = mlx_stable_descending(logits_i.astype(mx.float32))[:AUDIO_TOP_K]
     key, step_key = mx.random.split(key)
-    probabilities = mx.softmax(logits_i[order].astype(mx.float32), axis=-1)
-    sampled = mx.random.categorical(probabilities, key=step_key)
+    # ``mx.random.categorical`` takes unnormalized logits, not probabilities.
+    sampled = mx.random.categorical(logits_i[order].astype(mx.float32), key=step_key)
     return int(order[sampled].item()), key
 
 

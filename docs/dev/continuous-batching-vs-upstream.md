@@ -1,7 +1,9 @@
 # continuous batching：与 vLLM / vllm-omni 的差异
 
 **状态：** 实施文档。Owner: serving。受众：想知道「我们的调度和执行离上游差在哪、
-差的那部分代价是什么」的人。本地侧全部按 `bbdaa7c` 的代码写。
+差的那部分代价是什么」的人。本地侧正文按 `bbdaa7c` 的代码写；**2026-12-15 更新**：
+`BatchGate` 已删、控制面收敛成单一 engine loop、准入窗口下沉到 `engine/admission.py`——
+§3 的准入三行、§5.7、§5.8（新）、§6「入口」已按 `2c91246` 改写。
 
 上游断言有出处标记：**（已核）**＝对着 pin 住的源码快照逐行核过原文；
 **（未定位）**＝知道方向但没找到确切赋值处，不写成结论。
@@ -13,7 +15,7 @@
 | 上游 pin | vLLM **v0.35.0**、vllm-omni **v0.34.0** |
 | 上游快照 | `~/Documents/obsidian/00-Research/_upstream-vllm/`（本地只读，不入本仓库；文件名把路径压平了，`config_compilation.py` = `vllm/config/compilation.py`，`v1_core_sched_scheduler.py` = `vllm/v1/core/sched/scheduler.py`，以此类推） |
 | 快照缺口 | `v1_worker_gpu_model_runner.py` 是 14 字节的 `404: Not Found` 占位：v0.35.0 该路径已不存在（MRv2 改到 `vllm/v1/worker/gpu/` 目录）。其余文件都取自同一 tag，没有拿别的版本顶 |
-| 本地代码 | 父仓库 `bbdaa7c`；子模块 `third_party/nano-vllm` `0fec320` |
+| 本地代码 | 父仓库 `2c91246`（2026-12-15；调度器/attention 的抽查行号自 `bbdaa7c` 未变）、子模块 `third_party/nano-vllm` `f1a4dba` |
 | 实测记录 | [`docs/perf/cuda-mixed-batch-2026-12-12.md`](../perf/cuda-mixed-batch-2026-12-12.md) |
 
 本文所有 `文件:行号` 都指上面这两个 commit，**不指工作区**。
@@ -32,14 +34,14 @@ MLX 轨走的 legacy 两段式调度仍是 `break`（§5.2 末尾）。
 
 ## 3. 已对齐的部分
 
-| 项 | 本地（`bbdaa7c`） | 上游 |
+| 项 | 本地（调度行 `bbdaa7c`；准入三行 `2c91246`） | 上游 |
 |---|---|---|
-| 没有时间窗口，请求到就进下一步 | `nanovllm_omni/serving/batch_gate.py:27` `DEFAULT_BATCH_WINDOW_MS = 0.0`；`:86 submit()` 直接 `engine.submit()` 后阻塞等自己的 Future | `request_batch_max_wait_ms: float = 0.0`（`omni_config.py:999`，已核） |
+| 没有时间窗口，请求到就进下一步 | 单一 engine loop：`nanovllm_omni/engine/executor.py` 的 `PipelineExecutor._engine_loop()` 把 `_incoming` 一次取空后 `_admit`，再 `runner.step()`；没有按时间攒批的窗口。准入等待在调度器里（`nanovllm_omni/engine/admission.py` 的 `AdmissionScheduler`），三个 `ar_prefill_admission_*` 默认全 0 = 关（见 §5.8） | `request_batch_max_wait_ms: float = 0.0`（`omni_config.py:999`，已核） |
 | 每步 running 先推进，剩余预算再 admit waiting | `scheduler.py:29 schedule()`：44–58 行推 running，62–85 行按剩余预算放 waiting | 同一形状（上游 `schedule()` 的 running→waiting 两段，行号见 Research 核验） |
 | waiting 不只放队首，预算够就多放几条 | `scheduler.py:64-82`：每条 `num_scheduled_tokens = min(num_tokens, budget)` 并扣预算 | 同上 |
 | 请求完成当步离场，不等整批 | `scheduler.py:143 postprocess()` 把 `FINISHED` 的序列从 `running` 摘掉 | 同上 |
-| 请求的「等待上限」就是一步：先把输入队列取空再跑一步 | 同左：我们的窗口默认 0（`batch_gate.py:27`），不额外攒批 | `run_busy_loop()` 是 `_process_input_queue()` → `_maybe_publish_request_counts()` → `_process_engine_step()`；`_process_input_queue` 的 docstring 是 `Exits when an engine step needs to be performed.`（`vllm/v1/engine/core.py:1860-1871`、`:1886-1887`，已核） |
-| 两个 omni 等待窗口默认关 | 本仓库等价物是 `DEFAULT_BATCH_WINDOW_MS = 0.0` | `ar_prefill_admission_*` 默认 0、且 `min_batch > 1` 必须同时给 `max_wait_ms > 0`（`omni_ar_scheduler.py:470-474`，已核） |
+| 请求的「等待上限」就是一步：先把输入队列取空再跑一步 | 同左：`_engine_loop` 每轮 `batch = list(self._incoming); self._incoming.clear()` → `_admit(batch)` → `runner.step()`，不额外等窗口 | `run_busy_loop()` 是 `_process_input_queue()` → `_maybe_publish_request_counts()` → `_process_engine_step()`；`_process_input_queue` 的 docstring 是 `Exits when an engine step needs to be performed.`（`vllm/v1/engine/core.py:1860-1871`、`:1886-1887`，已核） |
+| omni 的 prefill 准入窗口默认关 | 本仓库等价物是 `PrefillAdmissionPolicy`：三个键默认 0，`min_batch <= 1` 时 `should_defer` 直接 False；`min_batch > 1` 必须同时给 `max_wait_ms > 0`，在 `PrefillAdmissionPolicy.from_extra` 与 `config/registry.py` 的 `DeployStageConfig` 双重 Fail Fast（§5.8） | `ar_prefill_admission_*` 默认 0、且 `min_batch > 1` 必须同时给 `max_wait_ms > 0`（`omni_ar_scheduler.py:470-474`，已核） |
 
 ## 4. 关键差异：图模式（全文核心）
 
@@ -297,7 +299,36 @@ default ceiling` 说的就是它；MRv2 的网格由 `max_prefill_cudagraph_capt
 
   默认全 0（`:470-471`），且 `min_batch > 1` 时强制 `max_wait_ms > 0`
   （`:473-474` 抛 `ValueError`）。
-- 我们：**同进程 stage 轮转**，没有子进程/ZMQ 这层。
+- 我们：**同进程 stage 轮转**，没有子进程/ZMQ 这层。控制面（谁在 step 引擎）见 5.8。
+
+### 5.8 控制面：从「HTTP 另起 drain 线程」收敛到单一 engine loop（2026-12-15）
+
+**上游**：vLLM v1 在进程内跑一个 busy loop，每轮 `_process_input_queue()` →
+`_maybe_publish_request_counts()` → `_process_engine_step()`（`vllm/v1/engine/core.py:1860-1871`、
+`:1886-1887`，已核，见 §3）；vllm-omni 的 stage 把同一个 busy loop 放进子进程
+（`vllm_omni/engine/stage_engine_core_proc.py`，已核，见 5.7）。
+vllm-omni 自己的 `Orchestrator` 类**不在本仓库的上游快照里**，这里不引它的行号（未核对）。
+
+**我们（`2c91246` 起）**：`nanovllm_omni/engine/executor.py` 的 `PipelineExecutor` 有一个
+后台线程跑 `_engine_loop()`，**独占** `PipelineRunner`——取空 `_incoming` → `_admit` →
+`runner.step()` → `_deliver(finished)`；调用方只把 `_Submission` 放进 `_incoming`、拿
+per-request `Future`。`run` / `run_many` / `submit` / `submit_many` / `stream_many` 都是这条
+loop 的入口，**没有第二个线程在 step 引擎**。
+
+**删掉的旧形态**：`nanovllm_omni/serving/batch_gate.py`（已删除）原先自己起一个 drain 线程
+循环 `engine.step()`，并硬编码 stage 名单与 `waiting=0`；HTTP adapter 走 `BatchGate.submit`，
+与 `Omni.generate` 是两条路。现在 HTTP adapter 直接 `engine.generate([prompt], sampling)`
+（`nanovllm_omni/serving/openai_adapter.py`），与离线调用同一条 loop。
+
+**准入窗口与时间戳**：等待发生在调度器里——`nanovllm_omni/engine/admission.py` 的
+`AdmissionScheduler.schedule()` 在 `should_defer` 为真时先把 waiting 暂存、跑一次只含 running
+的 `inner.schedule()`，再把 deferred 放回 waiting 队尾。`should_defer` 的三条：`min_batch <= 1`
+或没有 waiting 或没有 running → 不推迟；`len(running) < min_running` 或
+`len(waiting) >= min_batch` → 不推迟；否则 `now - oldest_arrival < max_wait_s` 才推迟。
+`arrival_time` 由 `PipelineExecutor._submit_batch` 在**提交时**记 `time.monotonic()`（早于
+进入 scheduler），经 `StageRequest` 带到 `Sequence.arrival_time`；`AdmissionScheduler.add()`
+只在它为空时补一个。**这个口径是「请求到达执行器」，不是「进入 scheduler」**——上游用的是
+哪个时钟源**未核对**，差一个时钟源会改变窗口语义。
 
 ## 6. 本地侧现状（`bbdaa7c`，逐条带行号）
 
@@ -336,12 +367,16 @@ default ceiling` 说的就是它；MRv2 的网格由 `max_prefill_cudagraph_capt
   ```
   调用在 `attention.py:189`，`is_causal=False`。
 
-**入口**
+**入口（2026-12-15，`2c91246`）**
 
-- `nanovllm_omni/serving/batch_gate.py:86 submit()`：每请求一个 `Future`，按 `request_id`
-  索引；窗口默认 0（`:27`）。
-- `nanovllm_omni/engine/executor.py:78 submit_request()` / `:87 step_once()` /
-  `:97 take_completed()`：每步排空完成项。
+- `nanovllm_omni/engine/executor.py` 的 `PipelineExecutor._engine_loop()`：唯一在
+  `runner.step()` 的循环；`_submit_batch` 一次把整批 `_Submission` 放进 `_incoming`，
+  `_deliver()` 按 `request_id` 回填 per-request `Future`（`_outstanding`）。
+- `nanovllm_omni/serving/openai_adapter.py`：HTTP 直接 `engine.generate([prompt], sampling)`，
+  不再经 `BatchGate`；准入参数 `--ar-prefill-admission-min-batch` / `-max-wait-ms` /
+  `-min-running` 默认 `0 / 0.0 / 0`（= 关）。
+- `nanovllm_omni/engine/admission.py` 的 `AdmissionScheduler.schedule()` 与
+  `PrefillAdmissionPolicy.should_defer()`：准入等待的判定与 waiting 暂存/还原（5.8）。
 
 ## 7. 未验证 / 未定位
 

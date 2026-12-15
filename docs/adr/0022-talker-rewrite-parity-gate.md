@@ -266,4 +266,4 @@ allocated min/median/max：dense `216.16 / 216.34 / 216.62` MiB，windowed `318.
 ### 技术债（只登记）
 
 - `nanovllm_omni/engine/stage_runner.py:95` 与 `third_party/nano-vllm/nanovllm/engine/model_runner.py:142` 写死 `tcp://localhost:2333`，没有端口参数。测试里的端口探测是权宜。正解是 engine 接收端口。本阶段不改。
-- 入口的 8 ms 窗口是补丁。`nanovllm_omni/engine/executor.py:75` 的 `run_many` 全程持锁；`nanovllm_omni/serving/batch_gate.py:148` 同步等 `generate` 返回。drain 期间新请求进不了当前这一步。thinker / talker 的 stage 已经是每步 admit。要让 HTTP 也按 step 收请求，得改 `batch_gate.py` 的 submit / drain。这是下一阶段的候选，阶段 4 不做。
+- 入口的 8 ms 窗口是补丁——**已作废**（2026-12-15，`2c91246`）：`BatchGate` 已删除，控制面收敛成单一 engine loop（`PipelineExecutor._engine_loop` 独占 `PipelineRunner`，per-request `Future` 交付），HTTP adapter 直接走 `engine.generate()`，与离线调用同一条 loop。原句「这是下一阶段的候选，阶段 4 不做」：**其前提（让 HTTP 也按 step 收请求）已被阶段 3 满足**——请求现在进同一个 executor 输入队列，由调度器每步 admit（`engine/admission.py`）。阶段 4 不重做这件事。

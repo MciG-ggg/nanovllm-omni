@@ -1,5 +1,11 @@
 # CUDA 轨 HTTP 攒批（2026-12-12）
 
+> **2026-12-15 注**：这份记录测的窗口与 drain 线程由已删除的 `BatchGate` 实现。`2c91246` 起
+> 控制面是单一 engine loop（`engine/executor.py` 的 `PipelineExecutor._engine_loop`），
+> 准入窗口下沉到 `engine/admission.py` 的 `ar_prefill_admission_*`；日志里的 `step_idx` /
+> `batch_size` / `concurrency_histogram` / `admit_wait_ms` 字段随 `BatchGate` 一起消失。
+> 本节数字与结论是**当时（`16ea291`）的实测**，复现要 checkout 那个 commit；不要拿它描述现在。
+
 HTTP 线程不再调用 engine。请求进队列，一个 drain 线程在窗口内把它们收成一批，调一次 `engine.generate`。
 
 默认窗口 8 ms，一批最多 8 条。8 ms 大约是一个 thinker decode 步的量级，已经在 socket 上的第二条请求能进同一批；空闲时一条请求最多多等 8 ms。8 也是 CUDA graph 的 bucket。满 8 条不等窗口结束。

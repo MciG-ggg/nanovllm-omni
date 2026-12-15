@@ -13,8 +13,8 @@
 > 目前没有关掉它的 CLI 开关）：
 >
 > - `request_latency_ms=<ms>`：该请求 `engine.generate` 的真实耗时；
-> - `prompt_tokens=<n>`：**注意这是 `len(text.split())` 的空格分词数，不是 tokenizer 的
->   token 数**，别拿它算 tok/s；
+> - `prompt_words=<n>`：**注意这是 `len(text.split())` 的空格分词数，不是 tokenizer 的
+>   token 数**，别拿它算 tok/s（`8e5962d` 起字段名从 `prompt_tokens` 改成 `prompt_words`）；
 > - `<stage>_ms=<ms>`：`custom_output["stage_ms"]` 里每个 stage 一项，名字动态（如 `thinker_ms`
 >   / `talker_ms` / `code2wav_ms`），是各 stage 的真实耗时。
 >
@@ -22,6 +22,9 @@
 > 的等待者在 `finally` 里恢复之后才读 `len(inner.waiting)`，所以不会再把推迟步误报成
 > `waiting=0`；输出行是 `sched batch_size=… waiting=… running=… prefill=… decode=…
 > scheduled_tokens=…`。**不再有**假的 `waiting=0`，**不再有**把总耗时冒充 `ttft_ms` 的字段。
+> bench 的 JSON 里「每 wave 的 token 数」是 `sched` 行的 `scheduled_tokens` 求和（`8e5962d`
+> 修正；此前错用 `sum(batch_size)`，那其实是「序列×步」，不是 token）。旧数字是 `16ea291`
+> 时旧口径的实测，不能与新口径直接比。
 
 HTTP 线程不再调用 engine。请求进队列，一个 drain 线程在窗口内把它们收成一批，调一次 `engine.generate`。
 

@@ -31,7 +31,6 @@ SMOLVLM_PIPELINE = PipelineConfig(
             stage_factory=_VLM_FACTORY,
             model_architecture="SmolVLMForConditionalGeneration",
             process_input=None,
-            input_sources=(),
             is_terminal=True,
             final_output_type="text",
         ),

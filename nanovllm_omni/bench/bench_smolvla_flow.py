@@ -40,13 +40,13 @@ def flow_loop(
     """
     import torch
 
-    state = action.prepare(payload, sampling)
+    state = action.pipeline.prepare_encode(payload, sampling)
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     t0 = time.perf_counter()
     for step in range(num_steps):
-        noise_pred = action.denoise_step(state, step=step, num_steps=num_steps)
-        action.step_scheduler(state, noise_pred)
+        noise_pred = action.pipeline.denoise_step(state, step=step, num_steps=num_steps)
+        action.pipeline.step_scheduler(state, noise_pred)
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     return (time.perf_counter() - t0) * 1000.0

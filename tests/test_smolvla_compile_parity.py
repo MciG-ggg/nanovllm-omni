@@ -80,13 +80,15 @@ torch.manual_seed(0)
 payload = vlm2action(vlm("pick up the red mug", sampling), "pick up the red mug")
 torch.cuda.synchronize()
 start = time.perf_counter()
-state = action.prepare(payload)
+state = action.pipeline.prepare_encode(payload)
 steps = state.metadata["num_steps"]
 for step in range(steps):
-    action.step_scheduler(state, action.denoise_step(state, step=step, num_steps=steps))
+    action.pipeline.step_scheduler(
+        state, action.pipeline.denoise_step(state, step=step, num_steps=steps)
+    )
 torch.cuda.synchronize()
 first_ms = (time.perf_counter() - start) * 1000.0
-actions = action.post_decode(state).images[0].array
+actions = action.pipeline.post_decode(state).actions[0].array
 print(json.dumps({{"actions": actions.tolist(), "first_ms": first_ms}}))
 """
 

@@ -74,12 +74,9 @@ def try_infer_model_type(
     2. Read the directory's ``config.json`` ``model_type`` field.
     3. Fall back to ``config.json["architecture"]`` (singular), used by some
        non-HF pipelines (VoxCPM2-style).
-    4. Fall back to ``model_index.json._class_name`` matched against
-       ``PipelineConfig.diffusers_class_name`` (none today; placeholder).
-    5. Path basename substring match against every registered key, longest
+    4. Path basename substring match against every registered key, longest
        wins (covers CosyVoice3-style snapshots that ship empty config.json).
-    6. ``hf_config.architectures`` intersected with ``PipelineConfig.hf_architectures``;
-       gated by the pipeline's ``hf_config_predicate`` when set.
+    5. ``hf_config.architectures`` intersected with ``PipelineConfig.hf_architectures``.
 
     Returns the inferred model_type string, or ``None`` if no candidate
     matches.
@@ -111,7 +108,7 @@ def try_infer_model_type(
             if isinstance(raw, str) and raw:
                 return raw
 
-    # L5: path basename substring match (longest registry key wins)
+    # L4: path basename substring match (longest registry key wins)
     candidate = _name_match_candidate(model)
     best: str | None = None
     best_len = 0
@@ -123,7 +120,7 @@ def try_infer_model_type(
     if best is not None:
         return best
 
-    # L6: hf_architectures match. The architecture list comes from the
+    # L5: hf_architectures match. The architecture list comes from the
     # HF config when transformers is installed, else from config.json.
     archs = set(getattr(config, "architectures", []) or []) if config is not None else set()
     if not archs and data is not None:
@@ -134,9 +131,6 @@ def try_infer_model_type(
                 if not registered.hf_architectures:
                     continue
                 if archs.intersection(registered.hf_architectures):
-                    predicate = registered.hf_config_predicate
-                    if predicate is not None and not predicate(config):
-                        continue
                     return registered.name
 
     return None

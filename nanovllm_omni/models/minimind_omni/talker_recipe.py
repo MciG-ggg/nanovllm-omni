@@ -75,8 +75,25 @@ class TalkerRunner(Protocol):
     request at a time.
     """
 
+    @property
+    def device(self) -> str:
+        """Device of the runner (public dense-batch contract)."""
+
+    @property
+    def model_dtype(self) -> Any:
+        """Model parameter dtype (public dense-batch contract)."""
+
     def generate(self, request: TalkerRequest) -> list[list[int]]:
         """Return the emitted frames; one list of eight codes per frame."""
+
+    def logits(
+        self,
+        bridge: Any,
+        audio_codes: Any,
+        speaker_embedding: Any,
+        cache: Any = None,
+    ) -> Any:
+        """Return the eight codebook logit tensors for one dense batch."""
 
 
 __all__ = [

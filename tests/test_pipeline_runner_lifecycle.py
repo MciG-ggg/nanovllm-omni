@@ -62,7 +62,6 @@ def _two_stage() -> PipelineConfig:
                 StageExecutionType.LLM_AR,
                 ("tests._stage_factories", "logged_talker"),
                 process_input=("tests._stage_factories", "identity_process_input"),
-                input_sources=(0,),
                 is_terminal=True,
             ),
         ]
@@ -143,7 +142,6 @@ def _batching_then_request() -> PipelineConfig:
                 StageExecutionType.LLM_AR,
                 ("tests._stage_factories", "logged_talker"),
                 process_input=("tests._stage_factories", "identity_process_input"),
-                input_sources=(0,),
                 is_terminal=True,
             ),
         ]
@@ -239,7 +237,6 @@ def test_a_process_input_that_raises_retires_the_request():
                 StageExecutionType.LLM_AR,
                 ("tests._stage_factories", "talker_simple"),
                 process_input=("tests._stage_factories", "raising_process_input"),
-                input_sources=(0,),
                 is_terminal=True,
             ),
         ]

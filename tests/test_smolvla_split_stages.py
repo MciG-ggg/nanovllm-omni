@@ -52,12 +52,10 @@ def test_vlm2action_accepts_vlm_stage_output():
     out = VlmStageOutput(
         robot_state=state,
         request_id="t1",
-        metadata={"chunk_len": 10, "action_dim": 7},
+        metadata={"num_steps": 3},
     )
     payload = vlm2action(out, prompt="pick up the red block")
     assert payload.robot_state is state
-    assert payload.chunk_len == 10
-    assert payload.action_dim == 7
     assert payload.request_id == "t1"
     assert payload.metadata["instruction"] == "pick up the red block"
 
@@ -94,7 +92,6 @@ def test_euler_integration_constant_velocity():
             "past_key_values": None,  # fake
             "prefix_pad_masks": torch.ones(1, 10),  # fake
             "original_action_dim": 7,
-            "policy": policy,
         },
     )
 
@@ -130,7 +127,7 @@ def test_action_pipeline_supports_step_execution():
 
 
 def test_post_decode_returns_action_artifact():
-    """post_decode: latents → ActionArtifact [chunk_len, action_dim]."""
+    """post_decode: latents → ActionArtifact [chunk_size, action_dim]."""
     import torch
 
     from nanovllm_omni.diffusion.interface import StepState
@@ -147,13 +144,13 @@ def test_post_decode_returns_action_artifact():
             "past_key_values": None,
             "prefix_pad_masks": torch.ones(1, 10),
             "original_action_dim": 7,
-            "policy": policy,
         },
     )
     output = pipe.post_decode(state)
     assert output.finished is True
-    assert output.images is not None and len(output.images) == 1
-    action_artifact = output.images[0]
+    assert output.images is None
+    assert output.actions is not None and len(output.actions) == 1
+    action_artifact = output.actions[0]
     assert isinstance(action_artifact, ActionArtifact)
     assert action_artifact.array.shape == (10, 7)
 
@@ -325,8 +322,6 @@ def test_policy_identity_fixed_at_construction():
         pipe.prepare_encode(
             ActionInputPayload(
                 robot_state=torch.zeros(7),
-                chunk_len=10,
-                action_dim=7,
                 metadata={
                     "past_key_values": {"fake": True},
                     "prefix_pad_masks": torch.ones(1, 4),

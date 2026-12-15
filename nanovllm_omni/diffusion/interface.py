@@ -32,12 +32,13 @@ class StepState:
 class DiffusionOutput:
     """Result of one diffusion request.
 
-    ``images`` is a list of PIL.Image (or numpy arrays); ``error`` is
-    ``None`` on success.  ``finished`` signals the engine to remove this
-    request from the scheduler.
+    ``images`` carries visual outputs (PIL.Image / numpy arrays); ``actions``
+    carries VLA action chunks (``ActionArtifact``). ``error`` is ``None`` on
+    success; ``finished`` signals the engine to remove this request.
     """
 
     images: list | None = None
+    actions: list | None = None
     error: str | None = None
     finished: bool = True
 

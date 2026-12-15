@@ -144,15 +144,15 @@ def _infer_one(
         vlm_out = vlm(sm_input.instruction, sampling)
         action_payload = vlm2action(vlm_out, sm_input.instruction)
 
-    state_obj = action.prepare(action_payload)
+    state_obj = action.pipeline.prepare_encode(action_payload)
     num_steps = state_obj.metadata["num_steps"]
     with profile_range(":flow-step"):
         for step in range(num_steps):
-            noise_pred = action.denoise_step(state_obj, step=step, num_steps=num_steps)
-            action.step_scheduler(state_obj, noise_pred)
+            noise_pred = action.pipeline.denoise_step(state_obj, step=step, num_steps=num_steps)
+            action.pipeline.step_scheduler(state_obj, noise_pred)
 
     with profile_range(":action-decode"):
-        return action.post_decode(state_obj)
+        return action.pipeline.post_decode(state_obj)
 
 
 def _run_baseline(

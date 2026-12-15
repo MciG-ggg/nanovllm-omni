@@ -186,7 +186,7 @@ def test_sdturbo_pipeline_matches_legacy():
     from nanovllm_omni.diffusion.runner import DiffusionRunner
 
     runner = DiffusionRunner(our_pipeline)
-    state = runner.prepare(
+    state = runner.pipeline.prepare_encode(
         SimpleNamespace(
             request_id="compare",
             prompt=prompt,
@@ -201,9 +201,9 @@ def test_sdturbo_pipeline_matches_legacy():
     our_pipeline.scheduler.set_timesteps(1)
     state.latents = state.latents * our_pipeline.scheduler.init_noise_sigma
 
-    noise_pred = runner.denoise_step(state, step=0, num_steps=1)
-    runner.step_scheduler(state, noise_pred)
-    output = runner.post_decode(state)
+    noise_pred = runner.pipeline.denoise_step(state, step=0, num_steps=1)
+    runner.pipeline.step_scheduler(state, noise_pred)
+    output = runner.pipeline.post_decode(state)
     img_ours = output.images[0]
 
     # Compare — same components + same seed should produce identical images.
@@ -250,7 +250,6 @@ def test_smolvla_two_stage_e2e():
                 kind=StageExecutionType.LLM_AR,
                 stage_factory=(_smolvla_family + ".vlm_stage", "_vlm_stage"),
                 process_input=None,
-                input_sources=(),
                 is_terminal=False,
             ),
             StageConfig(
@@ -259,7 +258,6 @@ def test_smolvla_two_stage_e2e():
                 kind=StageExecutionType.DIFFUSION,
                 stage_factory=(_smolvla_family + ".action_stage", "_action_stage"),
                 process_input=(_smolvla_family + ".stage_processors", "vlm2action"),
-                input_sources=(0,),
                 is_terminal=True,
                 final_output_type="actions",
             ),
@@ -280,8 +278,6 @@ def test_smolvla_two_stage_e2e():
         extra={
             "image": torch.randn(3, 224, 224).byte(),  # fake HWC image
             "state": torch.randn(7).float().numpy(),
-            "chunk_len": 10,
-            "action_dim": 7,
         },
     )
 

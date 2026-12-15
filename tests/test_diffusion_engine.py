@@ -131,6 +131,19 @@ def test_runner_run_returns_first_image():
     assert runner.run("a cat", sampling) == pytest.approx(0.2)  # 2 × 0.1
 
 
+def test_runner_run_returns_first_action():
+    """Explicit ``actions`` output wins over ``images``."""
+    from nanovllm_omni.diffusion.interface import DiffusionOutput
+    from nanovllm_omni.diffusion.runner import DiffusionRunner
+
+    class _ActionPipeline(_IdentityPipeline):
+        def post_decode(self, state):
+            return DiffusionOutput(actions=["action-0"], finished=True)
+
+    runner = DiffusionRunner(_ActionPipeline(num_steps=1))
+    assert runner.run("act", _FakeSampling(extra={})) == "action-0"
+
+
 def test_runner_run_returns_none_when_empty():
     """run() returns None when the pipeline yields no images."""
 

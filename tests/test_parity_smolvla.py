@@ -83,13 +83,13 @@ def test_smolvla_action_parity() -> None:
     )
     torch.manual_seed(0)
     payload = vlm2action(vlm(PROMPT, sampling), PROMPT)
-    step_state = action.prepare(payload)
+    step_state = action.pipeline.prepare_encode(payload)
     steps = step_state.metadata["num_steps"]
     for step in range(steps):
-        action.step_scheduler(
-            step_state, action.denoise_step(step_state, step=step, num_steps=steps)
+        action.pipeline.step_scheduler(
+            step_state, action.pipeline.denoise_step(step_state, step=step, num_steps=steps)
         )
-    actual = action.post_decode(step_state).images[0].array
+    actual = action.pipeline.post_decode(step_state).actions[0].array
 
     diff = np.abs(expected.astype("float64") - actual.astype("float64"))
 

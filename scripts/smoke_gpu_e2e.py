@@ -223,7 +223,7 @@ def test_sdturbo_matches_legacy():
     from types import SimpleNamespace
 
     runner = DiffusionRunner(our_pipeline)
-    state = runner.prepare(
+    state = runner.pipeline.prepare_encode(
         SimpleNamespace(
             request_id="compare",
             prompt=prompt,
@@ -245,9 +245,9 @@ def test_sdturbo_matches_legacy():
     )
     state.latents = state.latents * our_pipeline.scheduler.init_noise_sigma
 
-    noise_pred = runner.denoise_step(state, step=0, num_steps=1)
-    runner.step_scheduler(state, noise_pred)
-    output = runner.post_decode(state)
+    noise_pred = runner.pipeline.denoise_step(state, step=0, num_steps=1)
+    runner.pipeline.step_scheduler(state, noise_pred)
+    output = runner.pipeline.post_decode(state)
     img_ours = output.images[0]
 
     arr_legacy = np.array(img_legacy)
@@ -282,7 +282,6 @@ def test_smolvla_two_stage():
                 kind=StageExecutionType.LLM_AR,
                 stage_factory=(smolvla_family + ".vlm_stage", "_vlm_stage"),
                 process_input=None,
-                input_sources=(),
                 is_terminal=False,
             ),
             StageConfig(
@@ -291,7 +290,6 @@ def test_smolvla_two_stage():
                 kind=StageExecutionType.DIFFUSION,
                 stage_factory=(smolvla_family + ".action_stage", "_action_stage"),
                 process_input=(smolvla_family + ".stage_processors", "vlm2action"),
-                input_sources=(0,),
                 is_terminal=True,
                 final_output_type="actions",
             ),
@@ -322,8 +320,6 @@ def test_smolvla_two_stage():
         extra={
             "image": fake_image,
             "state": fake_state,
-            "chunk_len": 10,
-            "action_dim": 7,
         },
     )
 

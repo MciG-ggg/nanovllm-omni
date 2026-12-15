@@ -28,7 +28,6 @@ SD_TURBO_PIPELINE = PipelineConfig(
             kind=StageExecutionType.DIFFUSION,
             stage_factory=_SD_TURBO_FACTORY,
             process_input=None,
-            input_sources=(),
             is_terminal=True,
             final_output_type="image",
         ),

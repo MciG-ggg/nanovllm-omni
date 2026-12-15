@@ -206,8 +206,8 @@ class TalkerStage(StageEngine):
             num_steps = min(num_steps, watchdog_limit)
 
         runner = self._ensure_runner()
-        device = runner._device
-        dtype = next(runner._model.parameters()).dtype
+        device = runner.device
+        dtype = runner.model_dtype
         generator = torch.Generator(device=device)
         if seed is None:
             generator.seed()
@@ -272,7 +272,7 @@ class TalkerStage(StageEngine):
 
         bridge, codes, speaker = batch
         with torch.no_grad():
-            return self._ensure_runner()._logits(bridge, codes, speaker, None)
+            return self._ensure_runner().logits(bridge, codes, speaker, None)
 
     def advance(self, states: list[Any], result: Any) -> list[str]:
         """Sample each row from its own generator; return ids that stopped."""

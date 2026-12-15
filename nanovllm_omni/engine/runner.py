@@ -118,8 +118,6 @@ class PipelineRunner:
             value = getattr(stage_deploy, field_name)
             if value is not None:
                 setattr(args, field_name, value)
-        if stage_deploy.devices is not None:
-            args.extra["devices"] = stage_deploy.devices
         for field_name in (
             "ar_prefill_admission_min_batch",
             "ar_prefill_admission_max_wait_ms",

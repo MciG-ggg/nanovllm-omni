@@ -53,6 +53,14 @@ class TorchTalkerRunner:
         self._generator = torch.Generator(device=device)
         self._model = self._load(model_path, device, dtype)
 
+    @property
+    def device(self) -> str:
+        return self._device
+
+    @property
+    def model_dtype(self) -> Any:
+        return next(self._model.parameters()).dtype
+
     def _load(self, model_path: str, device: str, dtype: str) -> Any:
         """Load the talker arm selected by ``impl``."""
         import torch
@@ -117,6 +125,16 @@ class TorchTalkerRunner:
             )
         hidden = talker.norm(hidden)
         return talker.lm_head(hidden)
+
+    def logits(
+        self,
+        bridge: Any,
+        audio_codes: Any,
+        speaker_embedding: Any,
+        cache: Any = None,
+    ) -> Any:
+        """Public dense-batch forward; keeps vendor parity on the private path."""
+        return self._logits(bridge, audio_codes, speaker_embedding, cache)
 
     def generate(self, request: TalkerRequest) -> list[list[int]]:
         """Decode the audio codes and return the emitted frames."""

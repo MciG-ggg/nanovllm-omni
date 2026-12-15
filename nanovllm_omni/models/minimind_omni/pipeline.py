@@ -34,7 +34,6 @@ MINIMIND_OMNI_PIPELINE = PipelineConfig(
             stage_factory=_THINKER_FACTORY,
             model_architecture=_THINKER_MODEL,
             process_input=None,
-            input_sources=(),
         ),
         StageConfig(
             stage_id=1,
@@ -42,7 +41,6 @@ MINIMIND_OMNI_PIPELINE = PipelineConfig(
             kind=StageExecutionType.LLM_AR,
             stage_factory=_TALKER_FACTORY,
             process_input=(_PROCESSOR_MODULE, "thinker2talker"),
-            input_sources=(0,),
         ),
         StageConfig(
             stage_id=2,
@@ -50,14 +48,12 @@ MINIMIND_OMNI_PIPELINE = PipelineConfig(
             kind=StageExecutionType.CODEC,
             stage_factory=_CODE2WAV_FACTORY,
             process_input=(_PROCESSOR_MODULE, "talker2code2wav"),
-            input_sources=(1,),
             is_terminal=True,
             final_output_type="audio",
         ),
     ),
     default_deploy_config_name="minimind_omni.yaml",
     registration_handles=("minimind_o", "jingyaogong/minimind-3o"),
-    supported_pipeline_kinds=("full",),
 )
 
 MINIMIND_OMNI_THINKER_ONLY_PIPELINE = PipelineConfig(
@@ -75,7 +71,6 @@ MINIMIND_OMNI_THINKER_ONLY_PIPELINE = PipelineConfig(
     ),
     default_deploy_config_name="minimind_omni.yaml",
     registration_handles=("minimind_o_thinker_only",),
-    supported_pipeline_kinds=("thinker_only",),
 )
 
 

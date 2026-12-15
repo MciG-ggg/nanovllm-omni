@@ -33,8 +33,6 @@ class ActionInputPayload:
     """Input to the action (flow matching) stage."""
 
     robot_state: Any
-    chunk_len: int
-    action_dim: int
     attention_mask: Any | None = None
     request_id: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
@@ -52,8 +50,6 @@ def vlm2action(payload: Any, prompt: str = "") -> ActionInputPayload:
     metadata["instruction"] = prompt
     return ActionInputPayload(
         robot_state=payload.robot_state,
-        chunk_len=metadata.get("chunk_len", 10),
-        action_dim=metadata.get("action_dim", 7),
         attention_mask=payload.attention_mask,
         request_id=payload.request_id,
         metadata=metadata,

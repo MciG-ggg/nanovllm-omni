@@ -13,8 +13,10 @@ are enforced by the registry contract tests.
 The registry keeps model classes and stage wrappers separate. Model classes
 use lazy HF-architecture registrations; stage factories and processors use
 ``(module_name, attribute_name)`` tuples resolved via ``resolve_stage_factory``.
-``kind`` is the :class:`StageExecutionType` enum
-mirroring the reference's LLM_AR / LLM_GENERATION / DIFFUSION / CODEC taxonomy.
+``kind`` is the :class:`StageExecutionType` enum mirroring the reference's
+LLM_AR / LLM_GENERATION / DIFFUSION / CODEC taxonomy. It is declarative
+topology metadata (validated and inspected by tests/docs); execution
+dispatch uses ``stage_factory``, not ``kind``.
 Per-stage modules are no longer statically imported by ``pipeline.py``; the
 pipeline topology file is now fully declarative.
 """
@@ -127,12 +129,14 @@ def resolve_stage_factory(registration: StageFactoryRegistration) -> Callable[..
 class StageConfig:
     """Frozen description of a single pipeline stage.
 
-    ``kind`` is a :class:`StageExecutionType` member. ``stage_factory`` and
-    ``process_input`` are ``(module_name, attribute_name)`` tuples that
-    :func:`resolve_stage_factory` turns into live callables.
-    ``process_input`` is the bridge hook that converts the previous
-    stage's output into this stage's input; ``None`` means the engine
-    passes the previous output through unchanged.
+    ``kind`` is a :class:`StageExecutionType` member kept as declarative
+    topology metadata for validation and pipeline inspection; execution
+    dispatch uses ``stage_factory``. ``stage_factory`` and ``process_input``
+    are ``(module_name, attribute_name)`` tuples that
+    :func:`resolve_stage_factory` turns into live callables. ``process_input``
+    is the bridge hook that converts the previous stage's output into this
+    stage's input; ``None`` means the engine passes the previous output
+    through unchanged.
     """
 
     stage_id: int
@@ -141,10 +145,8 @@ class StageConfig:
     stage_factory: StageFactoryRegistration
     model_architecture: str | None = None
     process_input: StageFactoryRegistration | None = None
-    input_sources: tuple[int, ...] = ()
     is_terminal: bool = False
     final_output_type: str | None = None
-    diffusers_class_name: str | None = None
 
     def __post_init__(self) -> None:
         # Validate the declaration shape at registration time, but keep
@@ -180,17 +182,8 @@ class PipelineConfig:
     default_deploy_config_name: str
     registration_handles: tuple[str, ...] = ()
     # HF architecture aliases: disambiguates siblings that ship the same
-    # ``model_type`` (e.g. SmolVLA + a hypothetical next-gen variant). When
-    # ``try_infer_model_type`` finds multiple candidates by ``model_type`` or
-    # path basename, it intersects ``hf_config.architectures`` against this
-    # tuple and returns the first pipeline with a non-empty intersection
-    # whose ``hf_config_predicate`` (if any) accepts the loaded config.
+    # ``model_type`` (e.g. SmolVLA + a hypothetical next-gen variant).
     hf_architectures: tuple[str, ...] = ()
-    hf_config_predicate: Callable[[Any], bool] | None = None
-    # The full three-stage pipeline is the only supported runtime mode; the
-    # legacy collapsed (single-thinker end-to-end) path was retired after
-    # RTX-3050 real-weight validation.
-    supported_pipeline_kinds: tuple[str, ...] = ("full",)
 
 
 @dataclass(frozen=True)
@@ -203,7 +196,6 @@ class DeployStageConfig:
     max_num_seqs: int | None = None
     gpu_memory_utilization: float | None = None
     device: str | None = None
-    devices: str | tuple[str, ...] | None = None
     backend: str | None = None
     ar_prefill_admission_min_batch: int | None = None
     ar_prefill_admission_max_wait_ms: float | None = None
@@ -258,12 +250,6 @@ class DeployStageConfig:
             from nanovllm_omni.backend import validate_backend_name
 
             validate_backend_name(self.backend)
-        if self.devices is not None and not isinstance(self.devices, (str, tuple)):
-            raise ValueError(f"devices must be a string, sequence, or null, got {self.devices!r}")
-        if isinstance(self.devices, tuple) and not all(
-            isinstance(device, str) for device in self.devices
-        ):
-            raise ValueError(f"devices must contain only strings, got {self.devices!r}")
 
 
 @dataclass(frozen=True)
@@ -327,15 +313,6 @@ def _parse_optional_bool(data: Mapping[str, Any], key: str) -> bool | None:
     if isinstance(value, str) and value.lower() in {"true", "false"}:
         return value.lower() == "true"
     raise ValueError(f"{key} must be a boolean, got {value!r}")
-
-
-def _parse_devices(data: Mapping[str, Any]) -> str | tuple[str, ...] | None:
-    value = data.get("devices")
-    if value is None or isinstance(value, str):
-        return value
-    if isinstance(value, (list, tuple)) and all(isinstance(device, str) for device in value):
-        return tuple(value)
-    raise ValueError(f"devices must be a string, sequence of strings, or null, got {value!r}")
 
 
 OMNI_PIPELINES: dict[str, PipelineConfig | Callable[[Any], PipelineConfig | None]] = {}
@@ -426,7 +403,6 @@ def load_deploy_config(path: str | Path) -> DeployConfig:
                 max_num_seqs=_parse_optional_int(s, "max_num_seqs"),
                 gpu_memory_utilization=_parse_optional_float(s, "gpu_memory_utilization"),
                 device=s.get("device"),
-                devices=_parse_devices(s),
                 backend=s.get("backend"),
                 ar_prefill_admission_min_batch=_parse_optional_int(
                     s, "ar_prefill_admission_min_batch", minimum=0

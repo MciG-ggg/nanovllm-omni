@@ -12,13 +12,13 @@ from types import SimpleNamespace
 from nanovllm_omni.bench import bench_smolvla_flow
 
 
-class _FakeAction:
+class _FakeActionPipeline:
     """Records the calls the flow loop makes."""
 
     def __init__(self) -> None:
         self.calls: list[tuple] = []
 
-    def prepare(self, payload, sampling=None):
+    def prepare_encode(self, payload, sampling=None):
         self.calls.append(("prepare",))
         return SimpleNamespace(metadata={}, latents=None)
 
@@ -28,6 +28,15 @@ class _FakeAction:
 
     def step_scheduler(self, state, noise_pred):
         self.calls.append(("schedule", noise_pred))
+
+
+class _FakeAction:
+    def __init__(self) -> None:
+        self.pipeline = _FakeActionPipeline()
+
+    @property
+    def calls(self) -> list[tuple]:
+        return self.pipeline.calls
 
 
 def test_flow_loop_prepares_once_and_runs_every_step() -> None:

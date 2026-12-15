@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
-
 from nanovllm_omni.config.params import OmniEngineArgs, SamplingParams
 from nanovllm_omni.config.registry import (
     DeployConfig,
@@ -59,7 +57,6 @@ def test_runner_visits_stages_in_order():
                 StageExecutionType.LLM_AR,
                 ("tests._stage_factories", "logged_talker"),
                 process_input=("tests._stage_factories", "identity_process_input"),
-                input_sources=(0,),
             ),
             StageConfig(
                 2,
@@ -67,7 +64,6 @@ def test_runner_visits_stages_in_order():
                 StageExecutionType.CODEC,
                 ("tests._stage_factories", "logged_code2wav"),
                 process_input=("tests._stage_factories", "identity_process_input"),
-                input_sources=(1,),
                 is_terminal=True,
                 final_output_type="audio",
             ),
@@ -97,7 +93,6 @@ def test_runner_calls_process_input_between_stages():
                 StageExecutionType.LLM_AR,
                 ("tests._stage_factories", "talker_simple"),
                 process_input=("tests._stage_factories", "bridge_process_input"),
-                input_sources=(0,),
                 is_terminal=True,
             ),
         ]
@@ -200,7 +195,6 @@ def test_single_stage_pipeline_supported():
                 ("tests._stage_factories", "logged_diffusion"),
                 is_terminal=True,
                 final_output_type="video",
-                diffusers_class_name="WanPipeline",
             ),
         ),
         default_deploy_config_name="wan2_2_ti2v.yaml",
@@ -267,7 +261,6 @@ def test_runner_passes_mode_and_stage_resources_to_factory():
             )
         ],
     )
-    pipeline = dataclasses.replace(pipeline, supported_pipeline_kinds=("collapsed", "full"))
     deploy = DeployConfig(
         stages=(
             DeployStageConfig(
@@ -276,7 +269,6 @@ def test_runner_passes_mode_and_stage_resources_to_factory():
                 max_num_seqs=2,
                 gpu_memory_utilization=0.6,
                 device="cpu",
-                devices=("cpu",),
                 ar_prefill_admission_min_batch=2,
                 ar_prefill_admission_max_wait_ms=25.0,
                 ar_prefill_admission_min_running=1,
@@ -291,14 +283,17 @@ def test_runner_passes_mode_and_stage_resources_to_factory():
     assert observed_args.max_num_seqs == 2
     assert observed_args.gpu_memory_utilization == 0.6
     assert observed_args.device == "cpu"
-    assert observed_args.extra["devices"] == ("cpu",)
     assert observed_args.extra["ar_prefill_admission_min_batch"] == 2
     assert observed_args.extra["ar_prefill_admission_max_wait_ms"] == 25.0
     assert observed_args.extra["ar_prefill_admission_min_running"] == 1
 
 
-def test_minimind_full_mode_is_only_supported_kind():
-    """Full is the only executable MiniMind mode (collapsed retired)."""
+def test_minimind_pipeline_declares_full_three_stages():
+    """The full three-stage pipeline is the registered executable topology."""
     from nanovllm_omni.models.minimind_omni.pipeline import MINIMIND_OMNI_PIPELINE
 
-    assert MINIMIND_OMNI_PIPELINE.supported_pipeline_kinds == ("full",)
+    assert [stage.name for stage in MINIMIND_OMNI_PIPELINE.stages] == [
+        "thinker",
+        "talker",
+        "code2wav",
+    ]

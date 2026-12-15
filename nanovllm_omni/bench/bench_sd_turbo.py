@@ -123,14 +123,14 @@ def _infer_one(pipeline: Any, prompt: str) -> Any:
     - :vae-decode  -- latent -> image
     """
     with profile_range(":tokenize"):
-        state = pipeline.prepare({"prompt": prompt})
+        state = pipeline.pipeline.prepare_encode({"prompt": prompt})
     num_steps = state.metadata["num_steps"]
     with profile_range(":unet"):
         for step in range(num_steps):
-            noise_pred = pipeline.denoise_step(state, step=step, num_steps=num_steps)
-            pipeline.step_scheduler(state, noise_pred)
+            noise_pred = pipeline.pipeline.denoise_step(state, step=step, num_steps=num_steps)
+            pipeline.pipeline.step_scheduler(state, noise_pred)
     with profile_range(":vae-decode"):
-        return pipeline.post_decode(state)
+        return pipeline.pipeline.post_decode(state)
 
 
 def _run_baseline(
@@ -195,7 +195,7 @@ def _run_cuda_graph(
     import torch
 
     # Build the state once; capture uses these specific tensor addresses.
-    state = pipeline.prepare({"prompt": sd_input.prompt})
+    state = pipeline.pipeline.prepare_encode({"prompt": sd_input.prompt})
     num_steps = state.metadata["num_steps"]
 
     # ``pipeline`` is a ``DiffusionRunner`` wrapper; the wrapped
@@ -220,9 +220,9 @@ def _run_cuda_graph(
         inner.scheduler.set_timesteps(num_steps)
         inner.scheduler.timesteps = inner.scheduler.timesteps.pin_memory()
         for step in range(num_steps):
-            noise_pred = pipeline.denoise_step(state, step=step, num_steps=num_steps)
-            pipeline.step_scheduler(state, noise_pred)
-        return pipeline.post_decode(state)
+            noise_pred = pipeline.pipeline.denoise_step(state, step=step, num_steps=num_steps)
+            pipeline.pipeline.step_scheduler(state, noise_pred)
+        return pipeline.pipeline.post_decode(state)
 
     # Warmup the kernels on a side stream (compile CUDA cache + cuDNN).
     side = torch.cuda.Stream()

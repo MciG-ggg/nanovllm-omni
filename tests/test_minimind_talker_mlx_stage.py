@@ -62,3 +62,57 @@ def test_talker_runners_declare_dense_batch_support() -> None:
 
     assert MlxTalkerRunner.supports_batched_dense is False
     assert TorchTalkerRunner.supports_batched_dense is True
+
+
+def test_talker_stage_uses_only_public_runner_contract() -> None:
+    """The dense path must not reach into ``_device`` / ``_model`` / ``_logits``."""
+
+    class _FakeDenseRunner:
+        supports_batched_dense = True
+        device = "cpu"
+        model_dtype = torch.float32
+
+        def __init__(self) -> None:
+            self.logits_calls = 0
+
+        def logits(self, bridge, audio_codes, speaker_embedding, cache=None):
+            del audio_codes, speaker_embedding, cache
+            self.logits_calls += 1
+            return [torch.zeros(bridge.shape[0], 1, 2056, dtype=self.model_dtype) for _ in range(8)]
+
+        def generate(self, request):
+            raise AssertionError("dense path must use logits()")
+
+    stage = TalkerStage(
+        None,
+        SimpleNamespace(
+            max_num_seqs=4,
+            extra={"talker_impl": "rewritten", "talker_kv": "dense"},
+            dtype="float32",
+            model="m",
+            device="cpu",
+        ),
+    )
+    fake = _FakeDenseRunner()
+    stage._ensure_runner = lambda: fake  # type: ignore[method-assign]
+    payload = TalkerInputPayload(
+        input_ids=torch.zeros(1, 3, dtype=torch.long),
+        bridge_states=torch.zeros(1, 3, 8),
+        text_token_ids=(1, 2),
+        prompt_token_ids=(1,),
+        metadata={"start_pos": 1, "num_steps": 2},
+    )
+    stage.add_request(
+        StageRequest(
+            "r",
+            payload,
+            SamplingParams(seed=0, extra={"audio_temperature": 0.2}),
+        )
+    )
+
+    finished: list[tuple[str, object]] = []
+    while stage.has_pending():
+        finished.extend(stage.step())
+
+    assert [request_id for request_id, _ in finished] == ["r"]
+    assert fake.logits_calls == 2

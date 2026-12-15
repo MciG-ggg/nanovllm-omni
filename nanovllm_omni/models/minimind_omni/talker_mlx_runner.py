@@ -34,9 +34,8 @@ def _as_mx(value: Any, dtype: Any) -> mx.array:
 class MlxTalkerRunner:
     """Decodes MiniMind audio codes with MLX ops."""
 
-    # The MLX runner owns the whole dense decode in ``generate``; it does not
-    # expose the torch batch primitives (``_device`` / ``_logits``) the stage's
-    # batched dense path uses.
+    # The MLX runner owns the whole dense decode in ``generate``; the stage's
+    # torch dense-batch path is not used on MLX (``supports_batched_dense``).
     supports_batched_dense = False
 
     def __init__(
@@ -56,9 +55,27 @@ class MlxTalkerRunner:
             )
         if kv not in ("dense", "windowed"):
             raise ValueError(f"unknown talker_kv {kv!r}; expected 'dense' or 'windowed'")
+        self._device = device
         self._kv = kv
         self._dtype = getattr(mx, dtype)
         self._model = load_mlx_talker(model_path, dtype=dtype, device=device)
+
+    @property
+    def device(self) -> str:
+        return self._device
+
+    @property
+    def model_dtype(self) -> Any:
+        return self._dtype
+
+    def logits(
+        self,
+        bridge: Any,
+        audio_codes: Any,
+        speaker_embedding: Any,
+        cache: Any = None,
+    ) -> Any:
+        return self._model(bridge, audio_codes, speaker_embedding, cache)
 
     def generate(self, request: TalkerRequest) -> list[list[int]]:
         """Decode the audio codes and return the emitted frames."""

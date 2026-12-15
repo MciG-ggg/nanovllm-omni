@@ -134,7 +134,7 @@ class SmolVLAActionPipeline:
         state.step_index += 1
 
     def post_decode(self, state: Any) -> Any:
-        """Truncate to original_action_dim → ActionArtifact."""
+        """Truncate to original_action_dim → explicit actions output."""
         from nanovllm_omni.diffusion.interface import DiffusionOutput
 
         original_action_dim = state.metadata["original_action_dim"]
@@ -144,7 +144,7 @@ class SmolVLAActionPipeline:
             actions = actions[0]
         array = actions.detach().cpu().numpy().astype("float32")
         return DiffusionOutput(
-            images=[ActionArtifact.from_array(array)],
+            actions=[ActionArtifact.from_array(array)],
             finished=True,
         )
 

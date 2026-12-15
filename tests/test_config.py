@@ -96,7 +96,6 @@ def test_deploy_config_parses_stage_resources_and_unknown_sampling_keys(tmp_path
         "    max_num_seqs: '2'\n"
         "    gpu_memory_utilization: '0.6'\n"
         "    device: cpu\n"
-        "    devices: [cpu, cpu]\n"
         "    default_sampling_params: {temperature: 0.7, custom_key: keep}\n",
         encoding="utf-8",
     )
@@ -105,7 +104,6 @@ def test_deploy_config_parses_stage_resources_and_unknown_sampling_keys(tmp_path
     assert stage.max_num_seqs == 2
     assert stage.gpu_memory_utilization == 0.6
     assert stage.device == "cpu"
-    assert stage.devices == ("cpu", "cpu")
     assert stage.default_sampling_params["custom_key"] == "keep"
 
 
@@ -254,13 +252,12 @@ def test_register_pipeline_adds_entry():
 
 # ---------------------------------------------------------------------------
 # PipelineConfig extra fields (TK-010-rev alignment with vllm-omni):
-# ``hf_architectures`` + ``hf_config_predicate`` drive the layer-6
-# disambiguator in ``OmniBase.try_infer_model_type``.
+# ``hf_architectures`` drives the layer-6 disambiguator in
+# ``OmniBase.try_infer_model_type``.
 # ---------------------------------------------------------------------------
 
 
-def test_pipeline_config_accepts_hf_architectures_and_predicate():
-    pred = lambda c: getattr(c, "version", "") == "4.5"  # noqa: E731
+def test_pipeline_config_accepts_hf_architectures():
     cfg = PipelineConfig(
         name="fake_o",
         stages=(
@@ -274,10 +271,8 @@ def test_pipeline_config_accepts_hf_architectures_and_predicate():
         ),
         default_deploy_config_name="fake_o.yaml",
         hf_architectures=("FakeArch",),
-        hf_config_predicate=pred,
     )
     assert cfg.hf_architectures == ("FakeArch",)
-    assert cfg.hf_config_predicate is pred
 
 
 def test_pipeline_config_hf_fields_default_to_empty():
@@ -295,7 +290,6 @@ def test_pipeline_config_hf_fields_default_to_empty():
         default_deploy_config_name="minimal.yaml",
     )
     assert cfg.hf_architectures == ()
-    assert cfg.hf_config_predicate is None
 
 
 def test_smolvla_pipeline_declares_hf_architectures():

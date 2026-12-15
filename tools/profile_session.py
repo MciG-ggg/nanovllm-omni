@@ -85,7 +85,6 @@ if WHICH == "smolvla":
                 kind=StageExecutionType.LLM_AR,
                 stage_factory=(FAMILY + ".vlm_stage", "_vlm_stage"),
                 process_input=None,
-                input_sources=(),
                 is_terminal=False,
             ),
             StageConfig(
@@ -94,7 +93,6 @@ if WHICH == "smolvla":
                 kind=StageExecutionType.DIFFUSION,
                 stage_factory=(FAMILY + ".action_stage", "_action_stage"),
                 process_input=(FAMILY + ".stage_processors", "vlm2action"),
-                input_sources=(0,),
                 is_terminal=True,
                 final_output_type="actions",
             ),
@@ -112,8 +110,6 @@ if WHICH == "smolvla":
         extra={{
             "image": torch.randn(3, 224, 224).byte(),
             "state": __import__("numpy").random.randn(7).astype("float32"),
-            "chunk_len": 10,
-            "action_dim": 7,
             "num_inference_steps": 10,
         }},
     )

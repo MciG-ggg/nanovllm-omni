@@ -254,8 +254,39 @@ bench 的 `same_audio` 列现在只能部分覆盖这件事：它拿每个请求
   因为一次一个，记的是各自的耗时。两者不能相加，也不该横向比较。
 - **`AsyncOmni.generate` 按完成顺序逐个 yield**（`executor.stream_many`，2026-12-15 起）：
   同一批提交、谁先完成谁先出，不再是整批齐了才返回。这仍然不是 token 级流式。
-- **`input_sources` 仍然没被读取**：所有现有 pipeline 都是线性的，所以它是装饰性
-  字段；改成非线性的拓扑前要先实现它。
+- **`input_sources` 已被删除（2026-12-15，见「修正」）**：它从来没被读过，所有现有
+  pipeline 都是线性的；留着一个永不读的字段比删掉更容易误导。改非线性拓扑时再按需求
+  设计，不要复活它。
+
+## 修正（2026-12-15）：控制面收敛与零消费者配置字段清理
+
+阶段 3 + 阶段 4 之后，本 ADR 的两块内容过时了，按代码的实际形状改写如下。
+
+**控制面**：执行侧不再是「调用方进 `run_many` 全程持锁 + drain」，而是
+`nanovllm_omni/engine/executor.py` 的 `PipelineExecutor._engine_loop` —— 一个后台线程独占
+`PipelineRunner`，调用方只投 `_Submission` 并拿 per-request `Future`；`BatchGate` 已删除，
+HTTP adapter 直接走 `engine.generate()`。攒批的等待不再是入口线程的时间窗口，而是调度器内的
+准入策略（`nanovllm_omni/engine/admission.py` 的 `ar_prefill_admission_min_batch` /
+`max_wait_ms` / `min_running`，默认全 0 = 关）。`AsyncOmni.generate` 走 `stream_many`，
+按完成顺序逐个 yield。
+
+**配置字段清理**：删掉五个零消费者字段与两个死载荷字段——
+
+| 位置 | 字段 | 删除理由 |
+|---|---|---|
+| `config/registry.py` `StageConfig` | `input_sources` | 全仓无读取者；现有 pipeline 全线性 |
+| 同上 | `diffusers_class_name` | 明写 placeholder，无人设置 |
+| `config/registry.py` `PipelineConfig` | `hf_config_predicate` | 全仓无设定者 |
+| 同上 | `supported_pipeline_kinds` | 永远只剩 `("full",)` |
+| `config/registry.py` `DeployStageConfig` | `devices`（含 `_parse_devices`） | 只抄进 `args.extra`，无消费者 |
+| `models/smolvla/stage_processors.py` | `ActionInputPayload.chunk_len` / `action_dim` | `action_stage` 从不读取 |
+
+`StageConfig.kind` **保留**，但语义收窄为「声明式拓扑元数据」：`config/registry.py` 的
+`StageConfig` docstring 写明它只做校验与 pipeline 检视，**执行派发走 `stage_factory`**。
+这不是半悬空——它有校验消费者（`__post_init__` 检查必须是 `StageExecutionType` 成员）。
+
+**批处理语义不变**：出厂 `max_num_seqs` 仍是 1，本章前面关于「一个 step 跑完整批」「`stage_ms`
+同批相同」的边界描述仍然有效。
 
 ## 复现
 

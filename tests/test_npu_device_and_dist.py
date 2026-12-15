@@ -122,6 +122,60 @@ def test_cuda_stage_runner_keeps_previous_arguments(monkeypatch):
     assert "device" not in runner.kwargs
 
 
+def test_torch_npu_delegates_every_protocol_method_to_ascend(monkeypatch, fake_npu):
+    import functools
+
+    import torch
+
+    from nanovllm_omni.backend import ascend_backend
+
+    monkeypatch.setattr(stage_runner, "_ensure_dist", lambda: None)
+    monkeypatch.setattr(stage_runner, "StageRunner", _FakeRunner)
+
+    def fake_config(*args, **kwargs):
+        return types.SimpleNamespace(
+            max_model_len=4096,
+            kvcache_block_size=256,
+            max_num_seqs=4,
+            num_blocks=None,
+            enforce_eager=False,
+        )
+
+    monkeypatch.setattr(stage_runner, "get_stage_config", fake_config)
+    torch_npu = TorchBackend(device="npu", dtype="bfloat16")
+    ascend = ascend_backend.AscendBackend(dtype="bfloat16")
+
+    assert torch_npu.make_config("m").num_blocks == ascend.make_config("m").num_blocks
+
+    torch_cfg = fake_config()
+    ascend_cfg = fake_config()
+    with torch._dynamo.config.patch(disable=False):
+        torch_npu.prepare_stage(torch_cfg)
+        assert torch._dynamo.config.disable is True
+    with torch._dynamo.config.patch(disable=False):
+        ascend.prepare_stage(ascend_cfg)
+        assert torch._dynamo.config.disable is True
+    assert torch_cfg.enforce_eager is ascend_cfg.enforce_eager is True
+
+    with torch._dynamo.config.patch(disable=False):
+        torch_runner = torch_npu.make_stage_runner(object, torch_cfg)
+        ascend_runner = ascend.make_stage_runner(object, ascend_cfg)
+    assert torch_runner.kwargs["device"] == ascend_runner.kwargs["device"] == "npu"
+    torch_bound = torch_runner.kwargs["model_class"]
+    ascend_bound = ascend_runner.kwargs["model_class"]
+    assert isinstance(torch_bound, functools.partial)
+    assert isinstance(ascend_bound, functools.partial)
+    assert (
+        torch_bound.keywords["attention_cls"].keywords
+        == ascend_bound.keywords["attention_cls"].keywords
+    )
+
+    torch_exec = torch_npu.make_ar_execution(torch_runner)
+    ascend_exec = ascend.make_ar_execution(ascend_runner)
+    assert type(torch_exec) is type(ascend_exec)
+    assert torch_exec.scheduler_mixed_batch is ascend_exec.scheduler_mixed_batch is False
+
+
 def test_npu_make_config_derives_num_blocks(monkeypatch):
     fake = types.SimpleNamespace(
         max_model_len=4096,

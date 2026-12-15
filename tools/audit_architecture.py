@@ -35,6 +35,13 @@ MODEL_MEMBER_NAMES = {
 }
 PAIRED_SUFFIXES = ("_torch", "_mlx")
 PAIRED_PREFIXES = ("torch_", "mlx_")
+FAMILY_WORDS = ("minimind", "smolvlm", "smolvla", "talker", "thinker")
+PROTOCOL_FORBIDDEN_METHODS = {
+    "checkpoint_for_role",
+    "make_decode_helper",
+    "make_family_runner",
+    "make_family_support",
+}
 PRIVATE_IMPORT_LIMIT = 5
 TINY_FILE_LINES = 30
 STUB_TESTS = (
@@ -68,6 +75,24 @@ def _imports(tree: ast.AST, module_name: str) -> list[tuple[int, str]]:
     return found
 
 
+def _is_forbidden_name(name: str) -> bool:
+    lowered = name.lower()
+    return (
+        name.endswith(PAIRED_SUFFIXES)
+        or name.startswith(PAIRED_PREFIXES)
+        or any(word in lowered for word in FAMILY_WORDS)
+    )
+
+
+def _allowed_backend_hint(path: Path, value: str) -> bool:
+    return (
+        path.parent.name == "backend"
+        and path.name == "__init__.py"
+        and "mlx-vlm" in value
+        and "was removed" in value
+    )
+
+
 def check_imports() -> list[str]:
     violations: list[str] = []
     rules = {
@@ -80,6 +105,19 @@ def check_imports() -> list[str]:
             for line, name in _imports(tree, _module_name(path)):
                 if any(name == bad or name.startswith(bad + ".") for bad in forbidden):
                     violations.append(f"{path.relative_to(REPO)}:{line}: imports {name}")
+    for path in _py_files(PACKAGE / "backend"):
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and any(word in node.value.lower() for word in FAMILY_WORDS)
+                and not _allowed_backend_hint(path, node.value)
+            ):
+                violations.append(
+                    f"{path.relative_to(REPO)}:{node.lineno}: model-family literal "
+                    f"{node.value[:60]!r}"
+                )
     return violations
 
 
@@ -110,7 +148,51 @@ def check_member_names() -> list[str]:
                         violations.append(
                             f"{path.relative_to(REPO)}:{item.lineno}: " f"{node.name}.{name}"
                         )
+    protocol_path = PACKAGE / "backend" / "base.py"
+    tree = ast.parse(protocol_path.read_text())
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        for item in node.body:
+            if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            names = [item.name]
+            arguments = [
+                *item.args.posonlyargs,
+                *item.args.args,
+                *item.args.kwonlyargs,
+            ]
+            names.extend(argument.arg for argument in arguments)
+            for name in names:
+                if name in PROTOCOL_FORBIDDEN_METHODS or _is_forbidden_name(name):
+                    violations.append(
+                        f"{protocol_path.relative_to(REPO)}:{item.lineno}: " f"{node.name}.{name}"
+                    )
     return violations
+
+
+def check_private_backend_imports() -> list[str]:
+    warnings: list[str] = []
+    for path in _py_files(PACKAGE / "models"):
+        tree = ast.parse(path.read_text())
+        package_parts = _module_name(path).rsplit(".", 1)[0].split(".")
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom) or not node.module:
+                continue
+            if node.level:
+                prefix = package_parts[: len(package_parts) - (node.level - 1)]
+                resolved = ".".join([*prefix, node.module])
+            else:
+                resolved = node.module
+            if not resolved.startswith("nanovllm_omni.backend"):
+                continue
+            private = [alias.name for alias in node.names if alias.name.startswith("_")]
+            if private:
+                warnings.append(
+                    f"{path.relative_to(REPO)}:{node.lineno}: imports "
+                    f"{', '.join(private)} from {resolved}"
+                )
+    return warnings
 
 
 def check_split_stickiness() -> list[str]:
@@ -182,6 +264,11 @@ def main() -> int:
                 print(f"  - {violation}")
         else:
             print(f"[PASS] {label}")
+    private_warnings = check_private_backend_imports()
+    if private_warnings:
+        print("[WARN] private backend imports (tracked for #3)")
+        for warning in private_warnings:
+            print(f"  - {warning}")
     return 1 if failures else 0
 
 

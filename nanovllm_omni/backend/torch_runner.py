@@ -3,8 +3,7 @@
 One file, one concept: the fork (``third_party/nano-vllm``)
 attention is the only AR backend in this project, so all AR plumbing
 and the per-stage runner live here. Model families that use fork
-attention (currently only MiniMind-O) write their own decode recipe
-on top — see ``models/minimind_omni/stage_runner.py``.
+attention write their own decode recipe on top.
 
 Contents:
 - ``_ensure_dist`` — monkey-patches ``dist.init_process_group`` so
@@ -19,11 +18,10 @@ Contents:
   (``set_context`` / ``forward`` / ``sample`` / ``reset_context``)
   wrap the fork's module-level globals.
 
-Each stage owns its own KV cache. Cross-stage state (thinker →
-talker bridge hidden states) is passed through ``decode_minimind`` /
-``recapture_bridge_minimind`` rather than shared memory or shared
-block tables — same pattern as vllm-omni's ``StagePool``, where
-every stage has independent KV.
+Each stage owns its own KV cache. Cross-stage state is passed through
+family functions rather than shared memory or shared block tables --
+same pattern as vllm-omni's ``StagePool``, where every stage has
+independent KV.
 
 Fork imports are lazy: ``nanovllm.engine.model_runner`` and
 ``nanovllm.layers.attention`` pull in ``triton``, which a CPU-only
@@ -96,7 +94,7 @@ def _ensure_dist() -> None:
 
     The fork's ``ModelRunner.__init__`` unconditionally calls
     ``dist.init_process_group(...)``.  Creating two
-    ``ModelRunner`` instances (thinker + talker) would crash on the
+    ``ModelRunner`` instances would crash on the
     second call.  We monkey-patch ``dist.init_process_group`` to a
     no-op when ``dist.is_initialized()``, so the first ``ModelRunner``
     goes through and the second's call is harmless.
@@ -147,9 +145,8 @@ def stage_kwargs_from_args(args: Any) -> dict[str, Any]:
     max_num_seqs = getattr(args, "max_num_seqs", None)
     tensor_parallel_size = getattr(args, "tensor_parallel_size", 1)
     dtype = getattr(args, "dtype", None)
-    # The MiniMind-O stages ignore this flag: they register their own
-    # config class, so the fork Config loads no remote code. Other
-    # families pass it through to the fork Config.
+    # Families that register their own config class ignore this flag;
+    # other families pass it through to the fork Config.
     trust_remote_code = getattr(args, "trust_remote_code", True)
     return {
         "gpu_memory_utilization": (
@@ -187,8 +184,7 @@ class StageRunner:
 
     Model families that need a custom decode loop (vendor recipe,
     filler clocking, bridge accumulation, …) compose this runner
-    with their own ``decode_*`` function rather than subclassing —
-    see ``models/minimind_omni/stage_runner.py``.
+    with their own ``decode_*`` function rather than subclassing.
 
     ponytail: this class does not share state across stages. KV
     tensors, sampler, CUDA graphs are per-stage.
@@ -222,8 +218,8 @@ class StageRunner:
             model_class=model_class,
             **runner_kwargs,
         )
-        # Per-stage vocab sampler; thinker (text) and talker (audio
-        # codebook heads) cannot share.
+        # Per-stage vocab sampler; stages with different vocabularies
+        # cannot share.
         self.sampler = Sampler()
 
     def set_context(
@@ -267,8 +263,8 @@ class StageRunner:
 
         Delegates to ``model_runner.run_model``, which accepts
         ``inputs_embeds`` so multimodal preps can pass a pre-computed
-        hidden. For text AR ``inputs_embeds=None``; for talker-like
-        multimodal preps the runner forces a non-graph forward because
+        hidden. For text AR ``inputs_embeds=None``; for precomputed
+        multimodal embeds the runner forces a non-graph forward because
         the captured graph binds to ``input_ids``.
         """
         return self.model_runner.run_model(
@@ -360,8 +356,7 @@ class StageRunner:
     def bridge_hidden(self) -> Any:
         """Hidden states the model produced this step.
 
-        Only families with a second stage call this: MiniMind-O's
-        thinker hands the buffer to the talker.
+        Only families with a second stage call this.
         """
         return self.model_runner.model.get_bridge_hidden()
 

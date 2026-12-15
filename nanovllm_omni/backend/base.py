@@ -100,7 +100,7 @@ class StageRunner(Protocol):
         """The model object behind this runner.
 
         Families that run a non-AR path over the same weights reach for
-        it directly -- SmolVLM's vision tower and connector.
+        it directly -- e.g. a vision tower and connector.
         """
 
 
@@ -138,31 +138,6 @@ class Backend(Protocol):
         The stage hands this object to ``ARStage`` so the stage never
         branches on a backend name or probes the runner's attributes.
         """
-
-    def prepare_model_class(self, model_class: type, *, vision: bool = False) -> type:
-        """Bind backend-specific model-class options.
-
-        Ascend's plain-transformers vision tower asks for eager attention;
-        torch and MLX return the class unchanged.
-        """
-
-    def make_decode_helper(self, runner: StageRunner, family: Any) -> Any:
-        """Optional family decode helper (MiniMind's ``MlxDecode``); else None."""
-
-    def make_family_runner(
-        self,
-        *,
-        torch_factory: Any,
-        mlx_factory: Any,
-        **kwargs: Any,
-    ) -> Any:
-        """Choose a family-provided runner for this backend's hardware."""
-
-    def make_family_support(self, *, torch_factory: Any, mlx_factory: Any) -> Any:
-        """Choose a family-provided support object for this backend's hardware."""
-
-    def checkpoint_for_role(self, checkpoint: str, role: str) -> str:
-        """Map a family checkpoint to this backend's on-disk layout."""
 
 
 __all__ = ["Backend", "StageRunner"]

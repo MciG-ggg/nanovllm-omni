@@ -27,6 +27,7 @@ below is the same on both tracks.
 
 from __future__ import annotations
 
+import functools
 from typing import Any
 
 from nanovllm_omni.engine.ar_stage import ARRequest, ARStage
@@ -36,6 +37,15 @@ from .smolvlm import SmolVLMForConditionalGeneration
 
 _MODEL_ID = "HuggingFaceTB/SmolVLM-500M-Instruct"
 _DTYPE_ALLOWED = ("bfloat16", "float16", "float32")
+_VISION_CLASS_KWARGS = {"ascend": {"vision_attn_implementation": "eager"}}
+
+
+def _vision_model_class(backend_name: str, model_class: type) -> type:
+    """Apply SmolVLM's per-backend vision-tower class options."""
+    cls_kwargs = _VISION_CLASS_KWARGS.get(backend_name)
+    if cls_kwargs is None:
+        return model_class
+    return functools.partial(model_class, **cls_kwargs)
 
 
 def _vlm_stage(deploy: Any, args: Any, model_class: Any = None) -> Any:
@@ -198,28 +208,28 @@ class SmolVLMStage(ARStage):
         # eager path. 2048 covers one image plus 512 generated tokens.
         config.graph_max_seq_len = 2048
         backend.prepare_stage(config)
-        model_cls = backend.prepare_model_class(
-            model_class or SmolVLMForConditionalGeneration, vision=True
+        model_cls = _vision_model_class(
+            backend.name, model_class or SmolVLMForConditionalGeneration
         )
         # The backend chooses the runner class; the model family only
         # supplies its MLX loader/cache/forward adapter.
         from .vlm_mlx import SmolVlmMlxFamily
 
-        family = SmolVlmMlxFamily()
+        mlx_family = SmolVlmMlxFamily() if backend.name == "mlx" else None
         self.stage_runner = backend.make_stage_runner(
-            model_class=model_cls, config=config, family=family
+            model_class=model_cls, config=config, family=mlx_family
         )
         self.model = self.stage_runner.model
         self.model.eval()
-        self.vlm = backend.make_family_support(
-            torch_factory=lambda: self._make_torch_support(
+        if mlx_family is not None:
+            self.vlm = mlx_family.make_support(self.stage_runner)
+        else:
+            self.vlm = self._make_torch_support(
                 model_id=model_id,
                 dtype_str=dtype_str,
                 allow_hf=allow_hf,
                 transformers=transformers,
-            ),
-            mlx_factory=lambda: family.make_support(self.stage_runner),
-        )
+            )
         self.processor = self.vlm.processor
         self.image_token_id = self.vlm.image_token_id
         self.eos_token_id = self.vlm.eos_token_id

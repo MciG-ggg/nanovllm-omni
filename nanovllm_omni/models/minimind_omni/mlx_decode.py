@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from nanovllm_omni.backend.mlx_runner import MlxFamilyAdapter
-
 
 def _mx_to_torch(array: Any) -> Any:
     """An MLX array as a float32 torch tensor."""
@@ -61,7 +59,6 @@ class MlxDecode:
         self._seed_key = _seed_key
         self._sampling: dict[Any, Any] = {}
         self._keys: dict[Any, Any] = {}
-        self._cache_sequences: list[Any] = []
         self._bridge_layer = _bridge_layer_index(runner.model)
         self._recorder = _BridgeRecorder()
         self._install_bridge_recorder()
@@ -115,15 +112,6 @@ class MlxDecode:
         self._sampling[sequence] = sampling
         self._keys[sequence] = self._seed_key(self._mx, sampling)
 
-    def prepare_step(self, scheduler: Any) -> None:
-        """Drop cache rows for sequences that left the running batch."""
-        self._filter(scheduler)
-
-    def sample(self, sequences: list[Any], logits: Any, temperatures: Any) -> list[int]:
-        """Draw one token per sequence and keep the advanced keys."""
-        sampler = self.make_sampler(sequences)
-        return self._runner.sample(logits, temperatures, sampler=sampler).tolist()
-
     def make_sampler(self, sequences: list[Any]) -> Any:
         """A closure that draws one token per sequence and advances its key."""
         current_keys = [self._keys[sequence] for sequence in sequences]
@@ -161,14 +149,6 @@ class MlxDecode:
             else:
                 state.bridge_hidden = torch.cat((state.bridge_hidden, captured), dim=0)
 
-    def after_prefill(self, sequences: list[Any]) -> None:
-        """A prefilled sequence now owns a row of the dense cache."""
-        self._cache_sequences.extend(sequences)
-
-    def finish_step(self, scheduler: Any) -> None:
-        """Drop rows that ``postprocess`` just finished or preempted."""
-        self._filter(scheduler)
-
     def text_state(self, logits: Any, position: int) -> Any:
         """One decode logit row as a torch tensor."""
         return _mx_to_torch(logits[position])
@@ -180,20 +160,11 @@ class MlxDecode:
             return fallback
         return _mx_to_torch(captured)
 
-    def _filter(self, scheduler: Any) -> None:
-        keep_indices = [
-            index
-            for index, sequence in enumerate(self._cache_sequences)
-            if sequence in scheduler.running
-        ]
-        if len(keep_indices) == len(self._cache_sequences):
-            return
-        self._runner.filter_cache_rows(keep_indices)
-        self._cache_sequences = [self._cache_sequences[index] for index in keep_indices]
+
+_DECODE_HELPERS = {"mlx": MlxDecode}
 
 
-class MiniMindMlxFamily(MlxFamilyAdapter):
-    """MiniMind's MLX loader plus its bridge-aware decode helper."""
-
-    def make_decode(self, runner: Any) -> Any:
-        return MlxDecode(runner)
+def decode_helper_for(backend_name: str, runner: Any) -> Any:
+    """MiniMind's per-backend decode helper table (``MlxDecode`` on MLX)."""
+    helper = _DECODE_HELPERS.get(backend_name)
+    return None if helper is None else helper(runner)

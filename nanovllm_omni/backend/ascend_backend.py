@@ -18,7 +18,7 @@ from typing import Any
 
 @dataclass(frozen=True)
 class AscendBackend:
-    """Ascend NPU through ``torch_npu``; thinker only."""
+    """Ascend NPU through ``torch_npu``."""
 
     device: str = "npu"
     dtype: str = "bfloat16"
@@ -54,6 +54,7 @@ class AscendBackend:
 
     def make_stage_runner(self, model_class: type, config: Any, *, family: Any = None) -> Any:
         """Build the fork-backed runner with Ascend attention bound in."""
+        self.prepare_stage(config)
         import torch_npu  # noqa: F401
 
         del family
@@ -74,29 +75,6 @@ class AscendBackend:
         from .ar_execution import PagedARExecution
 
         return PagedARExecution(runner, mixed_batch=False)
-
-    def prepare_model_class(self, model_class: type, *, vision: bool = False) -> type:
-        if not vision:
-            return model_class
-        # Plain transformers vision tower: eager attention avoids an
-        # SDPA/flash backend dependency on torch.npu.
-        return functools.partial(model_class, vision_attn_implementation="eager")
-
-    def make_decode_helper(self, runner: Any, family: Any) -> Any:
-        del runner, family
-        return None
-
-    def make_family_runner(self, *, torch_factory: Any, mlx_factory: Any, **kwargs: Any) -> Any:
-        del torch_factory, mlx_factory, kwargs
-        raise ValueError("MiniMind talker has no Ascend runner")
-
-    def make_family_support(self, *, torch_factory: Any, mlx_factory: Any) -> Any:
-        del mlx_factory
-        return torch_factory()
-
-    def checkpoint_for_role(self, checkpoint: str, role: str) -> str:
-        del role
-        return checkpoint
 
 
 __all__ = ["AscendBackend"]

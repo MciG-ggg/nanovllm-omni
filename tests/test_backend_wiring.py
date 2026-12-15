@@ -89,70 +89,45 @@ def test_ascend_backend_keeps_the_two_phase_schedule() -> None:
     assert execution.scheduler_mixed_batch is False
 
 
-def test_family_runner_and_support_are_selected_by_the_backend() -> None:
-    from nanovllm_omni.backend.mlx_backend import MlxBackend
-    from nanovllm_omni.backend.torch_backend import TorchBackend
+def test_family_tables_own_runner_and_support_dispatch() -> None:
+    from nanovllm_omni.backend.base import Backend
+    from nanovllm_omni.models.minimind_omni import talker_stage
+    from nanovllm_omni.models.smolvlm import stage as smolvlm_stage
 
-    torch_runner, mlx_runner = object(), object()
-    assert (
-        TorchBackend().make_family_runner(
-            torch_factory=lambda **kwargs: torch_runner,
-            mlx_factory=lambda **kwargs: mlx_runner,
-        )
-        is torch_runner
-    )
-    assert (
-        MlxBackend().make_family_runner(
-            torch_factory=lambda **kwargs: torch_runner,
-            mlx_factory=lambda **kwargs: mlx_runner,
-        )
-        is mlx_runner
-    )
-
-    torch_support, mlx_support = object(), object()
-    assert (
-        TorchBackend().make_family_support(
-            torch_factory=lambda: torch_support,
-            mlx_factory=lambda: mlx_support,
-        )
-        is torch_support
-    )
-    assert (
-        MlxBackend().make_family_support(
-            torch_factory=lambda: torch_support,
-            mlx_factory=lambda: mlx_support,
-        )
-        is mlx_support
-    )
+    assert set(talker_stage._TALKER_RUNNER_FACTORIES) == {"torch", "mlx"}
+    assert set(smolvlm_stage._VISION_CLASS_KWARGS) == {"ascend"}
+    assert "make_family_runner" not in dir(Backend)
+    assert "make_family_support" not in dir(Backend)
 
 
 def test_ascend_binds_vision_model_classes_only_for_vision() -> None:
     import functools
 
-    from nanovllm_omni.backend.ascend_backend import AscendBackend
-    from nanovllm_omni.backend.torch_backend import TorchBackend
+    from nanovllm_omni.models.smolvlm.stage import _vision_model_class
 
     class _Model:
         pass
 
-    assert TorchBackend().prepare_model_class(_Model) is _Model
-    assert AscendBackend().prepare_model_class(_Model) is _Model
-    bound = AscendBackend().prepare_model_class(_Model, vision=True)
+    assert _vision_model_class("torch", _Model) is _Model
+    assert _vision_model_class("mlx", _Model) is _Model
+    bound = _vision_model_class("ascend", _Model)
     assert isinstance(bound, functools.partial)
     assert bound.func is _Model
     assert bound.keywords == {"vision_attn_implementation": "eager"}
 
 
-def test_checkpoint_for_role_is_backend_owned(tmp_path) -> None:
+def test_resolve_model_path_is_family_owned(tmp_path) -> None:
+    from types import SimpleNamespace
+
     from nanovllm_omni.models.minimind_omni.stage import resolve_model_path
 
-    assert resolve_model_path(get_backend("torch"), "ckpt", "talker") == "ckpt"
+    assert resolve_model_path(SimpleNamespace(name="torch"), "ckpt", "talker") == "ckpt"
     (tmp_path / "mlx-thinker").mkdir()
-    assert resolve_model_path(get_backend("mlx"), str(tmp_path), "thinker") == str(
+    assert resolve_model_path(SimpleNamespace(name="mlx"), str(tmp_path), "thinker") == str(
         tmp_path / "mlx-thinker"
     )
     with pytest.raises(FileNotFoundError):
-        resolve_model_path(get_backend("mlx"), str(tmp_path), "talker")
+        resolve_model_path(SimpleNamespace(name="mlx"), str(tmp_path), "talker")
 
 
 def test_engine_stage_runner_satisfies_protocol(monkeypatch: pytest.MonkeyPatch) -> None:

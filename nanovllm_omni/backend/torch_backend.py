@@ -33,13 +33,19 @@ class TorchBackend:
             object.__setattr__(self, "device", default_torch_device())
         if self.dtype is None:
             object.__setattr__(self, "dtype", "float16")
+        if self.device == "npu":
+            from .ascend_backend import AscendBackend
+
+            object.__setattr__(self, "_ascend", AscendBackend(dtype=self.dtype))
+
+    def _ascend_backend(self) -> Any:
+        """The single Ascend delegate used by every NPU protocol method."""
+        return self._ascend  # type: ignore[attr-defined]
 
     def make_config(self, model_path: str, **kwargs: Any) -> Any:
         """Build the fork ``Config`` for one stage."""
         if self.device == "npu":
-            from .ascend_backend import AscendBackend
-
-            return AscendBackend().make_config(model_path, **kwargs)
+            return self._ascend_backend().make_config(model_path, **kwargs)
         from .torch_runner import get_stage_config
 
         # The fork Config has no ``device`` field; ModelRunner selects CUDA
@@ -51,9 +57,7 @@ class TorchBackend:
     def prepare_stage(self, config: Any) -> None:
         """Initialize the fork's process group before any model is built."""
         if self.device == "npu":
-            from .ascend_backend import AscendBackend
-
-            AscendBackend().prepare_stage(config)
+            self._ascend_backend().prepare_stage(config)
             return
         from .torch_runner import _ensure_dist
 
@@ -63,38 +67,19 @@ class TorchBackend:
         """Build the fork-backed runner for one stage."""
         del family
         if self.device == "npu":
-            from .ascend_backend import AscendBackend
-
-            return AscendBackend().make_stage_runner(model_class, config)
+            return self._ascend_backend().make_stage_runner(model_class, config)
+        self.prepare_stage(config)
         from .torch_runner import StageRunner
 
         return StageRunner(model_class=model_class, config=config)
 
     def make_ar_execution(self, runner: Any) -> Any:
         """Paged mix-batch steps on the torch track."""
+        if self.device == "npu":
+            return self._ascend_backend().make_ar_execution(runner)
         from .ar_execution import PagedARExecution
 
         return PagedARExecution(runner, mixed_batch=True)
-
-    def prepare_model_class(self, model_class: type, *, vision: bool = False) -> type:
-        del vision
-        return model_class
-
-    def make_decode_helper(self, runner: Any, family: Any) -> Any:
-        del runner, family
-        return None
-
-    def make_family_runner(self, *, torch_factory: Any, mlx_factory: Any, **kwargs: Any) -> Any:
-        del mlx_factory
-        return torch_factory(**kwargs)
-
-    def make_family_support(self, *, torch_factory: Any, mlx_factory: Any) -> Any:
-        del mlx_factory
-        return torch_factory()
-
-    def checkpoint_for_role(self, checkpoint: str, role: str) -> str:
-        del role
-        return checkpoint
 
 
 __all__ = ["TorchBackend"]

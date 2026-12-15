@@ -84,11 +84,6 @@ class MlxFamilyAdapter:
     ) -> Any:
         return model(input_ids, cache=cache)
 
-    def make_decode(self, runner: Any) -> Any:
-        """Optional family decode helper; ``MlxDecode`` overrides this."""
-        del runner
-        return None
-
 
 class MlxStageRunner(MlxRunnerBase):
     """Runs AR steps on an ``mlx_lm`` model.

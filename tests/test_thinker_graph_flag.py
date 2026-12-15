@@ -37,7 +37,6 @@ def _fake_backend(config: SimpleNamespace, captured: dict | None = None) -> Simp
         make_stage_runner=lambda model_class, config, family=None: SimpleNamespace(
             model_class=model_class, config=config
         ),
-        make_decode_helper=lambda runner, family: None,
         make_ar_execution=lambda runner: PagedARExecution(runner, mixed_batch=True),
     )
 

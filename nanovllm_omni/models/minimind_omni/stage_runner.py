@@ -256,11 +256,10 @@ class ThinkerDecodeSession(ThinkerStageHooks, ARStage):
         self._talker_tail = talker_tail
         from nanovllm_omni.backend import get_backend
 
-        from .mlx_decode import MiniMindMlxFamily
+        from .mlx_decode import decode_helper_for
 
         backend_obj = get_backend(backend)
-        family = MiniMindMlxFamily()
-        self._mlx = backend_obj.make_decode_helper(stage_runner, family)
+        self._mlx = decode_helper_for(backend, stage_runner)
         if eos_id is None:
             eos_id = getattr(stage_runner.config, "eos", None)
         if eos_id is None and self._mlx is not None:

@@ -62,6 +62,7 @@ class MlxBackend:
     def make_stage_runner(
         self, model_class: type, config: Any, *, family: Any = None
     ) -> MlxStageRunner:
+        self.prepare_stage(config)
         return MlxStageRunner(model_class=model_class, config=config, family=family)
 
     def make_ar_execution(self, runner: Any) -> Any:
@@ -69,33 +70,6 @@ class MlxBackend:
         from .ar_execution import DenseARExecution
 
         return DenseARExecution(runner)
-
-    def prepare_model_class(self, model_class: type, *, vision: bool = False) -> type:
-        del vision
-        return model_class
-
-    def make_decode_helper(self, runner: Any, family: Any) -> Any:
-        return family.make_decode(runner)
-
-    def make_family_runner(self, *, torch_factory: Any, mlx_factory: Any, **kwargs: Any) -> Any:
-        del torch_factory
-        return mlx_factory(**kwargs)
-
-    def make_family_support(self, *, torch_factory: Any, mlx_factory: Any) -> Any:
-        del torch_factory
-        return mlx_factory()
-
-    def checkpoint_for_role(self, checkpoint: str, role: str) -> str:
-        import os
-
-        subdir = "mlx-talker" if role == "talker" else "mlx-thinker"
-        path = os.path.join(checkpoint, subdir)
-        if not os.path.isdir(path):
-            raise FileNotFoundError(
-                f"no {subdir} at {path}; run "
-                f"scripts/convert_minimind_{subdir.split('-')[-1]}_mlx.py"
-            )
-        return path
 
 
 __all__ = [

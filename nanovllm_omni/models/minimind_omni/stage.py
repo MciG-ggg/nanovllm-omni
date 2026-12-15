@@ -64,6 +64,36 @@ _THINKER_PAD_TOKEN = 0
 _TALKER_TAIL = 64
 
 
+_MLX_ROLE_SUBDIRS = {"thinker": "mlx-thinker", "talker": "mlx-talker"}
+
+
+def _resolve_mlx_role(checkpoint: str, role: str) -> str:
+    import os
+
+    subdir = _MLX_ROLE_SUBDIRS.get(role)
+    if subdir is None:
+        raise ValueError(f"unknown MiniMind role {role!r}")
+    path = os.path.join(checkpoint, subdir)
+    if not os.path.isdir(path):
+        raise FileNotFoundError(
+            f"no {subdir} at {path}; run scripts/convert_minimind_{role}_mlx.py"
+        )
+    return path
+
+
+def _resolve_native_role(checkpoint: str, role: str) -> str:
+    if role == "thinker":
+        return _thinker_only_dir(checkpoint)
+    return checkpoint
+
+
+_PATH_RESOLVERS = {
+    "mlx": _resolve_mlx_role,
+    "torch": _resolve_native_role,
+    "ascend": _resolve_native_role,
+}
+
+
 def resolve_model_path(backend: Any, checkpoint: str, role: str = "thinker") -> str:
     """Shape one checkpoint for this backend and role.
 
@@ -72,12 +102,7 @@ def resolve_model_path(backend: Any, checkpoint: str, role: str = "thinker") -> 
     the MLX track reads a converted ``mlx-thinker`` / ``mlx-talker``
     directory next to the checkpoint.
     """
-    resolved = backend.checkpoint_for_role(checkpoint, role)
-    if resolved != checkpoint:
-        return resolved
-    if role == "thinker":
-        return _thinker_only_dir(checkpoint)
-    return checkpoint
+    return _PATH_RESOLVERS.get(backend.name, _resolve_native_role)(checkpoint, role)
 
 
 def _stage_backend(args: Any, extra: dict[str, Any]) -> str:
@@ -238,21 +263,18 @@ class ThinkerStage(ThinkerStageHooks, ARStage):
         )
         self.config.enforce_eager = not extra.get("use_thinker_cuda_graph", True)
         backend.prepare_stage(self.config)
-        from .mlx_decode import MiniMindMlxFamily
-
-        family = MiniMindMlxFamily()
         self.stage_runner = backend.make_stage_runner(
             model_class=self.model_class,
             config=self.config,
-            family=family,
         )
         self._tokenizer_path = model_path
         self._tokenizer: Any = None
-        self._mlx = None
         self._enter_token = _THINKER_ENTER_TOKEN
         self._pad_token = _THINKER_PAD_TOKEN
         self._talker_tail = _TALKER_TAIL
-        self._mlx = backend.make_decode_helper(self.stage_runner, family)
+        from .mlx_decode import decode_helper_for
+
+        self._mlx = decode_helper_for(self._backend_name, self.stage_runner)
         eos_id = getattr(self.config, "eos", None)
         if eos_id is None and self._mlx is not None:
             eos_id = self._mlx.eos_id(self.stage_runner)

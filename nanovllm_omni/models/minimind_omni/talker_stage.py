@@ -18,6 +18,25 @@ from nanovllm_omni.engine.stage_engine import StageEngine
 from .stage import _stage_backend, resolve_model_path
 
 
+def _build_torch_talker(**kwargs: Any) -> Any:
+    from .talker_torch import TorchTalkerRunner
+
+    return TorchTalkerRunner(**kwargs)
+
+
+def _build_mlx_talker(**kwargs: Any) -> Any:
+    from .talker_mlx_runner import MlxTalkerRunner
+
+    kwargs["device"] = "gpu"
+    return MlxTalkerRunner(**kwargs)
+
+
+_TALKER_RUNNER_FACTORIES = {
+    "torch": _build_torch_talker,
+    "mlx": _build_mlx_talker,
+}
+
+
 @dataclass
 class TalkerOutput:
     """Talker output: per-frame audio codes consumed by ``talker2code2wav``."""
@@ -95,21 +114,10 @@ class TalkerStage(StageEngine):
         from ...backend.device import default_torch_device
 
         device = getattr(self.args, "device", None) or default_torch_device()
-
-        def torch_talker(**kwargs: Any) -> Any:
-            from .talker_torch import TorchTalkerRunner
-
-            return TorchTalkerRunner(**kwargs)
-
-        def mlx_talker(**kwargs: Any) -> Any:
-            from .talker_mlx_runner import MlxTalkerRunner
-
-            kwargs["device"] = "gpu"
-            return MlxTalkerRunner(**kwargs)
-
-        self._runner = backend.make_family_runner(
-            torch_factory=torch_talker,
-            mlx_factory=mlx_talker,
+        factory = _TALKER_RUNNER_FACTORIES.get(backend.name)
+        if factory is None:
+            raise ValueError(f"no MiniMind talker runner for backend {backend.name!r}")
+        self._runner = factory(
             model_path=model_path,
             device=device,
             dtype=dtype,

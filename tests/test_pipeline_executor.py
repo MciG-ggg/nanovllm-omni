@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 
 import pytest
 
@@ -15,9 +16,10 @@ from nanovllm_omni.config.registry import (
     StageExecutionType,
 )
 from nanovllm_omni.engine.executor import PipelineExecutor
+from tests import _stage_factories as fac
 
 
-def _make_executor(max_concurrent: int = 1) -> PipelineExecutor:
+def _make_executor() -> PipelineExecutor:
     pipeline = PipelineConfig(
         name="t",
         stages=(
@@ -32,9 +34,7 @@ def _make_executor(max_concurrent: int = 1) -> PipelineExecutor:
         default_deploy_config_name="t.yaml",
     )
     args = OmniEngineArgs(model="m", device="cpu")
-    return PipelineExecutor(
-        pipeline=pipeline, deploy=DeployConfig(), args=args, max_concurrent=max_concurrent
-    )
+    return PipelineExecutor(pipeline=pipeline, deploy=DeployConfig(), args=args)
 
 
 def _make_overlap_executor() -> PipelineExecutor:
@@ -52,7 +52,64 @@ def _make_overlap_executor() -> PipelineExecutor:
         default_deploy_config_name="t.yaml",
     )
     args = OmniEngineArgs(model="m", device="cpu")
-    return PipelineExecutor(pipeline=pipeline, deploy=DeployConfig(), args=args, max_concurrent=4)
+    return PipelineExecutor(pipeline=pipeline, deploy=DeployConfig(), args=args)
+
+
+def _make_staggered_executor() -> PipelineExecutor:
+    pipeline = PipelineConfig(
+        name="staggered",
+        stages=(
+            StageConfig(
+                0,
+                "s",
+                StageExecutionType.LLM_AR,
+                ("tests._stage_factories", "staggered_simple"),
+                is_terminal=True,
+            ),
+        ),
+        default_deploy_config_name="t.yaml",
+    )
+    return PipelineExecutor(
+        pipeline=pipeline, deploy=DeployConfig(), args=OmniEngineArgs(model="m", device="cpu")
+    )
+
+
+def _make_raising_executor() -> PipelineExecutor:
+    pipeline = PipelineConfig(
+        name="raising",
+        stages=(
+            StageConfig(
+                0,
+                "s",
+                StageExecutionType.LLM_AR,
+                ("tests._stage_factories", "raising_simple"),
+                is_terminal=True,
+            ),
+        ),
+        default_deploy_config_name="t.yaml",
+    )
+    return PipelineExecutor(
+        pipeline=pipeline, deploy=DeployConfig(), args=OmniEngineArgs(model="m", device="cpu")
+    )
+
+
+def _make_blocking_executor() -> PipelineExecutor:
+    pipeline = PipelineConfig(
+        name="blocking",
+        stages=(
+            StageConfig(
+                0,
+                "s",
+                StageExecutionType.LLM_AR,
+                ("tests._stage_factories", "blocking_simple"),
+                is_terminal=True,
+            ),
+        ),
+        default_deploy_config_name="t.yaml",
+    )
+    return PipelineExecutor(
+        pipeline=pipeline, deploy=DeployConfig(), args=OmniEngineArgs(model="m", device="cpu")
+    )
 
 
 def test_executor_submit_is_async():
@@ -114,19 +171,13 @@ def test_run_many_retires_earlier_requests_when_one_fails_to_enter(monkeypatch):
         executor.close()
 
 
-def test_executor_max_concurrent_must_be_positive():
-    with pytest.raises(ValueError):
-        _make_executor(max_concurrent=0)
-
-
 def test_executor_serialises_concurrent_sync_callers():
-    """The runner keeps in-flight state, so concurrent callers must not overlap.
+    """The single engine loop serialises concurrent callers' steps.
 
     Two threads inside ``step`` at once would both drive ``_in_flight`` and
     one would consume the other's finished request. ``overlap_stage``
     records the deepest overlap it saw, which makes the race very likely to
-    show up rather than certain to; without the lock it hangs, so it does
-    discriminate in practice.
+    show up rather than certain to; the single loop keeps it at 1.
     """
     executor = _make_overlap_executor()
     # White-box on purpose: the stage is where the overlap is observable.
@@ -153,3 +204,133 @@ def test_executor_serialises_concurrent_sync_callers():
     assert errors == []
     assert len(results) == 20
     assert stage.max_depth == 1
+
+
+def test_stream_many_yields_fast_completion_before_slow_one():
+    executor = _make_staggered_executor()
+
+    async def collect() -> list[str]:
+        return [
+            payload async for payload, _ in executor.stream_many(["slow", "fast"], [None, None])
+        ]
+
+    try:
+        assert asyncio.run(collect()) == ["out(fast)", "out(slow)"]
+    finally:
+        executor.close()
+
+
+def test_stream_many_enqueues_the_whole_batch_before_first_step():
+    fac.reset_batch_sizes()
+    pipeline = PipelineConfig(
+        name="batch",
+        stages=(
+            StageConfig(
+                0,
+                "s",
+                StageExecutionType.LLM_AR,
+                ("tests._stage_factories", "batching_simple"),
+                is_terminal=True,
+            ),
+        ),
+        default_deploy_config_name="t.yaml",
+    )
+    executor = PipelineExecutor(
+        pipeline=pipeline,
+        deploy=DeployConfig(),
+        args=OmniEngineArgs(model="m", device="cpu"),
+    )
+
+    async def collect() -> list[str]:
+        return [payload async for payload, _ in executor.stream_many(["a", "b"], [None, None])]
+
+    try:
+        assert sorted(asyncio.run(collect())) == ["b|a", "b|b"]
+    finally:
+        executor.close()
+    assert fac.get_batch_sizes() == [2]
+
+
+def test_concurrent_run_callers_never_raise_request_never_finished():
+    executor = _make_executor()
+    results: list[str] = []
+    errors: list[BaseException] = []
+
+    def worker(index: int) -> None:
+        try:
+            for offset in range(5):
+                results.append(executor.run(f"p{index}-{offset}")[0])
+        except BaseException as exc:  # noqa: BLE001 - surfaced below
+            errors.append(exc)
+
+    try:
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        executor.close()
+
+    assert errors == []
+    assert len(results) == 20
+
+
+def test_executor_propagates_stage_error_and_clears_in_flight():
+    executor = _make_raising_executor()
+    try:
+        with pytest.raises(RuntimeError, match="stage exploded"):
+            executor.run("a")
+        assert not executor._runner.has_unfinished()
+    finally:
+        executor.close()
+
+
+def test_stream_many_propagates_stage_error_to_async_iterator():
+    executor = _make_raising_executor()
+
+    async def collect() -> None:
+        async for _ in executor.stream_many(["a"], [None]):
+            pass
+
+    try:
+        with pytest.raises(RuntimeError, match="stage exploded"):
+            asyncio.run(collect())
+    finally:
+        executor.close()
+
+
+def test_close_unblocks_in_flight_caller_and_retires_runner():
+    fac.reset_blocking_stages()
+    executor = _make_blocking_executor()
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            executor.run("a")
+        except BaseException as exc:  # noqa: BLE001 - surfaced below
+            errors.append(exc)
+
+    worker_thread = threading.Thread(target=worker)
+    worker_thread.start()
+    deadline = time.perf_counter() + 2
+    stage = None
+    while stage is None and time.perf_counter() < deadline:
+        stage = fac.get_blocking_stage()
+        if stage is None:
+            time.sleep(0.005)
+    assert stage is not None
+    assert stage.entered.wait(timeout=2)
+
+    close_thread = threading.Thread(target=executor.close)
+    close_thread.start()
+    worker_thread.join(timeout=2)
+    assert not worker_thread.is_alive()
+    assert len(errors) == 1
+    assert isinstance(errors[0], RuntimeError)
+    assert "closed" in str(errors[0])
+
+    stage.release.set()
+    close_thread.join(timeout=2)
+    assert not close_thread.is_alive()
+    assert not executor._runner.has_unfinished()

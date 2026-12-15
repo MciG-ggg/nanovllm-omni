@@ -253,11 +253,17 @@ class OmniBase:
 
             pipeline = self._resolve_pipeline()
             deploy = self._resolve_deploy()
-            max_concurrent = int((self.engine_args.extra or {}).get("max_concurrent", 1))
             self._executor = PipelineExecutor(
                 pipeline=pipeline,
                 deploy=deploy,
                 args=self.engine_args,
-                max_concurrent=max_concurrent,
             )
         return self._executor
+
+    def close(self) -> None:
+        """Stop the engine loop owned by this entrypoint."""
+        if self._executor is not None:
+            close = getattr(self._executor, "close", None)
+            if close is not None:
+                close()
+            self._executor = None

@@ -282,6 +282,7 @@ class ThinkerStage(ThinkerStageHooks, ARStage):
             self.stage_runner,
             execution=backend.make_ar_execution(self.stage_runner),
             eos_id=eos_id,
+            extra=extra,
         )
 
     def prepare_ar_request(self, payload: Any, sampling: Any) -> ARRequest:

@@ -205,12 +205,42 @@ class DeployStageConfig:
     device: str | None = None
     devices: str | tuple[str, ...] | None = None
     backend: str | None = None
+    ar_prefill_admission_min_batch: int | None = None
+    ar_prefill_admission_max_wait_ms: float | None = None
+    ar_prefill_admission_min_running: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.default_sampling_params, dict):
             raise ValueError("default_sampling_params must be a mapping")
         _validate_optional_runtime_int("max_num_batched_tokens", self.max_num_batched_tokens)
         _validate_optional_runtime_int("max_num_seqs", self.max_num_seqs)
+        for field_name in (
+            "ar_prefill_admission_min_batch",
+            "ar_prefill_admission_min_running",
+        ):
+            value = getattr(self, field_name)
+            if value is not None:
+                _validate_runtime_int(field_name, value, minimum=0)
+        if self.ar_prefill_admission_max_wait_ms is not None and (
+            isinstance(self.ar_prefill_admission_max_wait_ms, bool)
+            or not isinstance(self.ar_prefill_admission_max_wait_ms, (int, float))
+            or self.ar_prefill_admission_max_wait_ms < 0
+        ):
+            raise ValueError(
+                "ar_prefill_admission_max_wait_ms must be >= 0, "
+                f"got {self.ar_prefill_admission_max_wait_ms!r}"
+            )
+        if (
+            self.ar_prefill_admission_min_batch is not None
+            and self.ar_prefill_admission_min_batch > 1
+            and (
+                self.ar_prefill_admission_max_wait_ms is None
+                or self.ar_prefill_admission_max_wait_ms <= 0
+            )
+        ):
+            raise ValueError(
+                "ar_prefill_admission_min_batch > 1 needs " "ar_prefill_admission_max_wait_ms > 0"
+            )
         if self.gpu_memory_utilization is not None and not (
             isinstance(self.gpu_memory_utilization, (int, float))
             and not isinstance(self.gpu_memory_utilization, bool)
@@ -255,12 +285,12 @@ def _validate_runtime_int(name: str, value: Any, minimum: int | None = None) -> 
         raise ValueError(f"{name} must be >= {minimum}, got {value}")
 
 
-def _validate_optional_runtime_int(name: str, value: Any) -> None:
+def _validate_optional_runtime_int(name: str, value: Any, *, minimum: int = 1) -> None:
     if value is not None:
-        _validate_runtime_int(name, value, minimum=1)
+        _validate_runtime_int(name, value, minimum=minimum)
 
 
-def _parse_optional_int(data: Mapping[str, Any], key: str) -> int | None:
+def _parse_optional_int(data: Mapping[str, Any], key: str, *, minimum: int = 1) -> int | None:
     value = data.get(key)
     if value is None:
         return None
@@ -272,7 +302,7 @@ def _parse_optional_int(data: Mapping[str, Any], key: str) -> int | None:
         raise ValueError(f"{key} must be an integer, got {value!r}") from exc
     if isinstance(value, float) and not value.is_integer():
         raise ValueError(f"{key} must be an integer, got {value!r}")
-    _validate_optional_runtime_int(key, parsed)
+    _validate_optional_runtime_int(key, parsed, minimum=minimum)
     return parsed
 
 
@@ -398,6 +428,15 @@ def load_deploy_config(path: str | Path) -> DeployConfig:
                 device=s.get("device"),
                 devices=_parse_devices(s),
                 backend=s.get("backend"),
+                ar_prefill_admission_min_batch=_parse_optional_int(
+                    s, "ar_prefill_admission_min_batch", minimum=0
+                ),
+                ar_prefill_admission_max_wait_ms=_parse_optional_float(
+                    s, "ar_prefill_admission_max_wait_ms"
+                ),
+                ar_prefill_admission_min_running=_parse_optional_int(
+                    s, "ar_prefill_admission_min_running", minimum=0
+                ),
             )
             for s in data.get("stages", [])
         ),

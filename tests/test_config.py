@@ -166,6 +166,52 @@ def test_deploy_stage_config_rejects_invalid_runtime_values(
         load_deploy_config(path)
 
 
+def test_deploy_stage_config_parses_prefill_admission_fields(tmp_path: Path):
+    path = tmp_path / "admission.yaml"
+    path.write_text(
+        "stages:\n"
+        "  - name: thinker\n"
+        "    ar_prefill_admission_min_batch: 4\n"
+        "    ar_prefill_admission_max_wait_ms: 8.0\n"
+        "    ar_prefill_admission_min_running: 1\n",
+        encoding="utf-8",
+    )
+    stage = load_deploy_config(path).stages[0]
+    assert stage.ar_prefill_admission_min_batch == 4
+    assert stage.ar_prefill_admission_max_wait_ms == 8.0
+    assert stage.ar_prefill_admission_min_running == 1
+
+
+@pytest.mark.parametrize(
+    ("yaml_body", "message"),
+    [
+        (
+            "    ar_prefill_admission_min_batch: 2\n",
+            "max_wait_ms > 0",
+        ),
+        (
+            "    ar_prefill_admission_min_batch: -1\n",
+            "ar_prefill_admission_min_batch",
+        ),
+        (
+            "    ar_prefill_admission_max_wait_ms: -1\n",
+            "ar_prefill_admission_max_wait_ms",
+        ),
+        (
+            "    ar_prefill_admission_min_running: -1\n",
+            "ar_prefill_admission_min_running",
+        ),
+    ],
+)
+def test_deploy_stage_config_rejects_invalid_prefill_admission(
+    tmp_path: Path, yaml_body: str, message: str
+):
+    path = tmp_path / "invalid-admission.yaml"
+    path.write_text(f"stages:\n  - name: thinker\n{yaml_body}", encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        load_deploy_config(path)
+
+
 def test_deploy_config_ignores_keys_no_stage_reads(tmp_path: Path):
     """Only ``stages`` survives; a knob the engine never reads is not parsed."""
     path = tmp_path / "legacy.yaml"

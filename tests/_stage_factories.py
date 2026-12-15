@@ -181,6 +181,71 @@ def incremental_simple(deploy: Any, args: Any) -> Any:
     return _IncrementalStage()
 
 
+class _StaggeredStage(StageEngine):
+    """Finish ``fast`` in one step and every other payload after three steps."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._active: dict[str, tuple[int, Any]] = {}
+
+    def has_pending(self) -> bool:
+        return bool(self._pending) or bool(self._active)
+
+    def step(self) -> list[tuple[str, Any]]:
+        while self._pending:
+            request = self._pending.popleft()
+            steps = 1 if request.payload == "fast" else 3
+            self._active[request.request_id] = (steps, request.payload)
+        finished = []
+        for request_id in list(self._active):
+            remaining, payload = self._active[request_id]
+            remaining -= 1
+            if remaining <= 0:
+                del self._active[request_id]
+                finished.append((request_id, f"out({payload})"))
+            else:
+                self._active[request_id] = (remaining, payload)
+        return finished
+
+
+def staggered_simple(deploy: Any, args: Any) -> Any:
+    """One-stage stub that lets a fast request finish before a slow one."""
+    return _StaggeredStage()
+
+
+_blocking_stages: list[Any] = []
+
+
+def reset_blocking_stages() -> None:
+    _blocking_stages.clear()
+
+
+def get_blocking_stage() -> Any:
+    return _blocking_stages[-1] if _blocking_stages else None
+
+
+class _BlockingStage(StageEngine):
+    """Stage stub that blocks until its test releases it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def __call__(self, payload: Any, sampling: Any) -> Any:
+        self.entered.set()
+        if not self.release.wait(timeout=5):
+            raise RuntimeError("blocking stage timed out")
+        return f"out({payload})"
+
+
+def blocking_simple(deploy: Any, args: Any) -> Any:
+    """One-stage stub whose in-flight step can be held for close tests."""
+    stage = _BlockingStage()
+    _blocking_stages.append(stage)
+    return stage
+
+
 class _OverlapStage(StageEngine):
     """Stage stub that records the deepest overlap it observed."""
 

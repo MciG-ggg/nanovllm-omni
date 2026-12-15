@@ -231,6 +231,7 @@ class SmolVLMStage(ARStage):
             self.stage_runner,
             execution=backend.make_ar_execution(self.stage_runner),
             eos_id=self.eos_token_id,
+            extra=extra,
         )
 
     def _make_torch_support(

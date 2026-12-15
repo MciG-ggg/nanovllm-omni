@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from nanovllm_omni.engine.admission import AdmissionScheduler, PrefillAdmissionPolicy
 from nanovllm_omni.engine.ar_execution import ARExecution, ARStepData
 from nanovllm_omni.engine.prefix_cache import install_multimodal_prefix_cache
 from nanovllm_omni.engine.sampling import SamplingSpec, fork_temperature
@@ -47,10 +48,12 @@ class ARStage(StageEngine):
         *,
         execution: ARExecution,
         eos_id: int | None = None,
+        extra: Mapping[str, Any] | None = None,
     ) -> None:
         self._runner = stage_runner
         self._execution = execution
         self._sampler = execution.sampler
+        self._admission_policy = PrefillAdmissionPolicy.from_extra(extra)
         self._eos_id = getattr(stage_runner.config, "eos", None) if eos_id is None else eos_id
         self._scheduler_inst: Any = None
         self._states: dict[Any, _ARSeqState] = {}
@@ -73,11 +76,10 @@ class ARStage(StageEngine):
     @property
     def _scheduler(self) -> Any:
         if self._scheduler_inst is None:
-            from nanovllm.engine.scheduler import Scheduler
-
-            sched = Scheduler(
+            sched = AdmissionScheduler(
                 self._runner.config,
                 mixed_batch=self._execution.scheduler_mixed_batch,
+                policy=self._admission_policy,
             )
             install_multimodal_prefix_cache(sched, self._image_sequences.__contains__)
             self._scheduler_inst = sched
@@ -109,6 +111,7 @@ class ARStage(StageEngine):
         request_id: str,
         *,
         state_request: Any = None,
+        arrival_time: float | None = None,
     ) -> Any:
         """Admit one prepared ``ARRequest`` into the persistent scheduler."""
         from nanovllm.engine.sequence import Sequence
@@ -123,6 +126,8 @@ class ARStage(StageEngine):
                 ignore_eos=True,
             ),
         )
+        if arrival_time is not None:
+            sequence.arrival_time = arrival_time
         if request.inputs_embeds is not None:
             self._image_sequences.add(sequence)
         self._scheduler.add(sequence)
@@ -174,10 +179,15 @@ class ARStage(StageEngine):
     def step(self) -> list[tuple[str, Any]]:
         """Admit queued requests, advance one scheduler step, format finished outputs."""
         while self._pending:
-            request = self._pending[0]
-            prepared = self.prepare_ar_request(request.payload, request.sampling)
+            pending = self._pending[0]
+            prepared = self.prepare_ar_request(pending.payload, pending.sampling)
             self._pending.popleft()
-            self.enqueue_ar(prepared, request.request_id, state_request=prepared.extra or prepared)
+            self.enqueue_ar(
+                prepared,
+                pending.request_id,
+                state_request=prepared.extra or prepared,
+                arrival_time=pending.arrival_time,
+            )
         if not self.has_work():
             return []
         finished = self.step_ar()

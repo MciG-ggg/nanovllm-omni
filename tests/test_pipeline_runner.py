@@ -240,6 +240,9 @@ def test_runner_passes_mode_and_stage_resources_to_factory():
                 gpu_memory_utilization=0.6,
                 device="cpu",
                 devices=("cpu",),
+                ar_prefill_admission_min_batch=2,
+                ar_prefill_admission_max_wait_ms=25.0,
+                ar_prefill_admission_min_running=1,
             ),
         ),
     )
@@ -252,6 +255,9 @@ def test_runner_passes_mode_and_stage_resources_to_factory():
     assert observed_args.gpu_memory_utilization == 0.6
     assert observed_args.device == "cpu"
     assert observed_args.extra["devices"] == ("cpu",)
+    assert observed_args.extra["ar_prefill_admission_min_batch"] == 2
+    assert observed_args.extra["ar_prefill_admission_max_wait_ms"] == 25.0
+    assert observed_args.extra["ar_prefill_admission_min_running"] == 1
 
 
 def test_minimind_full_mode_is_only_supported_kind():

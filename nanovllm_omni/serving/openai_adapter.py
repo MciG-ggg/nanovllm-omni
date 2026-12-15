@@ -19,7 +19,7 @@ from nanovllm_omni import Omni, SamplingParams
 from nanovllm_omni.config.params import OmniPromptType
 from nanovllm_omni.config.registry import load_deploy_config
 
-from .batch_gate import DEFAULT_BATCH_WINDOW_MS, DEFAULT_MAX_BATCH, BatchGate
+from .openai_responses import chat_completion
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "deploy" / "minimind_omni.yaml"
 
@@ -84,7 +84,14 @@ def _extract_text(messages: list[dict[str, Any]]) -> str:
     return text
 
 
-def _build_state(config_path: Path, model_id: str, mimi_id: str, device: str | None):
+def _build_state(
+    config_path: Path,
+    model_id: str,
+    mimi_id: str,
+    device: str | None,
+    *,
+    admission: dict[str, Any] | None = None,
+):
     """Load deployment options and construct the aligned Omni engine."""
     deploy = load_deploy_config(config_path)
     defaults = next(
@@ -95,6 +102,12 @@ def _build_state(config_path: Path, model_id: str, mimi_id: str, device: str | N
     # would silently drop it.
     allowed = {"temperature", "top_p", "top_k", "max_tokens", "stop", "seed"}
     sampling = SamplingParams(**{key: value for key, value in defaults.items() if key in allowed})
+    extra: dict[str, Any] = {"deploy_config_path": str(config_path)}
+    if admission:
+        from nanovllm_omni.engine.admission import PrefillAdmissionPolicy
+
+        PrefillAdmissionPolicy.from_extra(admission)
+        extra.update(admission)
     return (
         Omni(
             model_id,
@@ -102,7 +115,7 @@ def _build_state(config_path: Path, model_id: str, mimi_id: str, device: str | N
             mimi_model_id=mimi_id,
             # The engine reads ``deploy_config_path``; it reloads the YAML
             # so per-stage resource knobs reach it too.
-            extra={"deploy_config_path": str(config_path)},
+            extra=extra,
         ),
         sampling,
     )
@@ -112,20 +125,9 @@ def serve(
     state,
     host: str,
     port: int,
-    *,
-    batch_window_ms: float = DEFAULT_BATCH_WINDOW_MS,
-    max_batch: int = DEFAULT_MAX_BATCH,
-    log_path: Path | None = None,
 ) -> None:
     engine, sampling = state
     default_model = getattr(engine, "model", "")
-    gate = BatchGate(
-        engine,
-        sampling,
-        window_ms=batch_window_ms,
-        max_batch=max_batch,
-        log_path=log_path,
-    )
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:  # silence stderr access log
@@ -164,8 +166,12 @@ def serve(
                 prompt: OmniPromptType = text
                 if image is not None:
                     prompt = {"prompt": text, "image": image}
-                payload = gate.submit(prompt, model, len(text.split()))
-                self._json(200, payload)
+                outputs = engine.generate([prompt], sampling)
+                if not outputs:
+                    raise RuntimeError("engine returned no output")
+                payload = outputs[0].to_dict()
+                body = chat_completion(payload, model, len(text.split()))
+                self._json(200, body)
             except (ValueError, TypeError) as exc:
                 self._json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
             except Exception as exc:  # HTTP boundary must return a 500 response.
@@ -173,15 +179,15 @@ def serve(
                 self._json(500, {"error": {"message": str(exc), "type": "server_error"}})
 
     print(
-        f"Omni adapter on http://{host}:{port}/v1/chat/completions "
-        f"batch_window_ms={batch_window_ms} max_batch={max_batch}",
+        f"Omni adapter on http://{host}:{port}/v1/chat/completions engine_loop=single",
         file=sys.stderr,
     )
     try:
         ThreadingHTTPServer((host, port), Handler).serve_forever()
     finally:
-        gate.close()
-        gate.write_histogram()
+        close = getattr(engine, "close", None)
+        if close is not None:
+            close()
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -192,19 +198,23 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--batch-window-ms", type=float, default=DEFAULT_BATCH_WINDOW_MS)
-    parser.add_argument("--max-batch", type=int, default=DEFAULT_MAX_BATCH)
-    parser.add_argument("--log-path", type=Path, default=None)
+    parser.add_argument("--ar-prefill-admission-min-batch", type=int, default=0)
+    parser.add_argument("--ar-prefill-admission-max-wait-ms", type=float, default=0.0)
+    parser.add_argument("--ar-prefill-admission-min-running", type=int, default=0)
     args = parser.parse_args(argv)
-    state = _build_state(args.config, args.model_id, args.mimi_model_id, args.device)
-    serve(
-        state,
-        args.host,
-        args.port,
-        batch_window_ms=args.batch_window_ms,
-        max_batch=args.max_batch,
-        log_path=args.log_path,
+    admission = {
+        "ar_prefill_admission_min_batch": args.ar_prefill_admission_min_batch,
+        "ar_prefill_admission_max_wait_ms": args.ar_prefill_admission_max_wait_ms,
+        "ar_prefill_admission_min_running": args.ar_prefill_admission_min_running,
+    }
+    state = _build_state(
+        args.config,
+        args.model_id,
+        args.mimi_model_id,
+        args.device,
+        admission=admission,
     )
+    serve(state, args.host, args.port)
 
 
 if __name__ == "__main__":

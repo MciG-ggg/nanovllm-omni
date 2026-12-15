@@ -1,9 +1,9 @@
 """AsyncOmni: async-iterator aligned entry point.
 
-Returns an ``AsyncIterator[OmniRequestOutput]`` that submits each prompt
-to ``PipelineExecutor.submit`` and awaits the result. The underlying
-``PipelineRunner`` is synchronous; the executor wraps it in
-``run_in_executor`` so the event loop is not blocked.
+Returns an ``AsyncIterator[OmniRequestOutput]`` that submits the prompt
+batch to the executor's single engine loop and yields each request as it
+completes. The underlying ``PipelineRunner`` stays single-threaded; the
+executor bridges completions to the asyncio event loop with futures.
 
 ``AsyncOmni`` shares ``OmniBase`` with ``Omni`` but does not subclass
 ``Omni``: the reference keeps them as siblings because their ``generate``
@@ -43,12 +43,11 @@ class AsyncOmni(OmniBase):
         executor = self._ensure_executor()
         final_output_type = self._final_output_type()
         prepared = [_split_prompt(prompt) for prompt in prompts_list]
-        results = await executor.submit_many(
+        async for payload, stage_ms in executor.stream_many(
             [text for text, _ in prepared],
             [per_prompt[idx] if idx < len(per_prompt) else None for idx in range(len(prepared))],
             [modal for _, modal in prepared],
-        )
-        for payload, stage_ms in results:
+        ):
             yield _make_output(payload, stage_ms, final_output_type)
 
 

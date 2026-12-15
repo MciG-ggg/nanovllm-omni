@@ -66,6 +66,7 @@ class _InFlight:
     modal: dict[str, Any] | None = None
     stage_ms: dict[str, float] = field(default_factory=dict)
     stage_started_at: float = 0.0
+    arrival_time: float = 0.0
 
 
 class PipelineRunner:
@@ -77,7 +78,7 @@ class PipelineRunner:
     import-time side effects (model loading) are deferred.
 
     Not reentrant: ``step`` is the only writer to in-flight state, and
-    ``PipelineExecutor`` holds a lock across every call into the runner.
+    ``PipelineExecutor`` runs every call on its single engine-loop thread.
     """
 
     def __init__(
@@ -114,6 +115,14 @@ class PipelineRunner:
                 setattr(args, field_name, value)
         if stage_deploy.devices is not None:
             args.extra["devices"] = stage_deploy.devices
+        for field_name in (
+            "ar_prefill_admission_min_batch",
+            "ar_prefill_admission_max_wait_ms",
+            "ar_prefill_admission_min_running",
+        ):
+            value = getattr(stage_deploy, field_name)
+            if value is not None:
+                args.extra[field_name] = value
         args.validate_backend()
         return args
 
@@ -197,6 +206,7 @@ class PipelineRunner:
                 request_id=request.request_id,
                 payload=payload,
                 sampling=sampling,
+                arrival_time=(request.arrival_time if stage_index == 0 else time.monotonic()),
             )
         )
         request.stage_started_at = time.perf_counter()
@@ -223,6 +233,7 @@ class PipelineRunner:
         request_id: str | None = None,
         *,
         modal: dict[str, Any] | None = None,
+        arrival_time: float | None = None,
     ) -> str:
         """Put one request in flight; returns its id.
 
@@ -232,7 +243,13 @@ class PipelineRunner:
         request_id = request_id or uuid.uuid4().hex
         if request_id in self._in_flight:
             raise ValueError(f"request {request_id!r} is already in flight")
-        request = _InFlight(request_id=request_id, prompt=prompt, sampling=sampling, modal=modal)
+        request = _InFlight(
+            request_id=request_id,
+            prompt=prompt,
+            sampling=sampling,
+            modal=modal,
+            arrival_time=time.monotonic() if arrival_time is None else arrival_time,
+        )
         self._in_flight[request_id] = request
         try:
             self._submit(0, request, prompt)

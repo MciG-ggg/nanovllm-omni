@@ -1,25 +1,28 @@
-"""PipelineExecutor: async wrapper around PipelineRunner.
+"""PipelineExecutor: one background engine loop around ``PipelineRunner``.
 
-Dispatches synchronous runner calls to a thread pool executor so that
-multiple HTTP requests or ``AsyncOmni`` consumers can share a single GPU.
-``max_concurrent=1`` by default (single GPU).
+``PipelineRunner`` is deliberately synchronous and not reentrant. A single
+daemon thread owns every call into it: callers enqueue requests, wait on
+per-request ``Future`` objects, and the loop admits requests then advances
+the pipeline one step at a time. This mirrors vllm-omni's single engine
+event loop instead of having every caller poll a step method under a
+coarse lock.
 
-``submit_request`` / ``step_once`` expose the engine loop to the HTTP
-layer: a request is admitted immediately and a single step advances
-every request in flight. ``run_many`` is the batched convenience: it
-puts every request in flight, then drains with one step at a time.
-
-Design basis: 10-round grill session Q3 = (i). Sanity layer for HTTP and
-AsyncOmni; the underlying model loading is synchronous.
+``run_many`` and ``submit_many`` enqueue their whole batch atomically before
+waking the loop, so a batching stage sees every request in one step.
+``stream_many`` enqueues the batch once and yields each completion as it
+returns, which is the contract ``AsyncOmni.generate`` needs.
 """
 
 from __future__ import annotations
 
 import asyncio
-import functools
 import threading
-from collections.abc import AsyncIterator  # noqa: F401 (re-exported for callers)
-from concurrent.futures import ThreadPoolExecutor
+import time
+import uuid
+from collections import deque
+from collections.abc import AsyncIterator
+from concurrent.futures import Future
+from dataclasses import dataclass
 from typing import Any
 
 from nanovllm_omni.config.params import OmniEngineArgs, SamplingParams
@@ -27,36 +30,162 @@ from nanovllm_omni.config.registry import DeployConfig, PipelineConfig
 from nanovllm_omni.engine.runner import PipelineRunner
 
 
+@dataclass
+class _Submission:
+    request_id: str
+    prompt: Any
+    sampling: SamplingParams | None
+    modal: dict[str, Any] | None
+    arrival_time: float
+    future: Future[tuple[Any, dict[str, float]]]
+
+
+def _fail(future: Future[tuple[Any, dict[str, float]]], exc: BaseException) -> None:
+    if not future.done():
+        future.set_exception(exc)
+
+
 class PipelineExecutor:
-    """Async wrapper around a single ``PipelineRunner``."""
+    """Single-loop async wrapper around one ``PipelineRunner``."""
 
     def __init__(
         self,
         pipeline: PipelineConfig,
         deploy: DeployConfig,
         args: OmniEngineArgs,
-        max_concurrent: int = 1,
     ) -> None:
-        if max_concurrent < 1:
-            raise ValueError("max_concurrent must be >= 1")
         self._runner = PipelineRunner(pipeline, deploy, args)
-        self._semaphore = asyncio.Semaphore(max_concurrent)
-        self._executor = ThreadPoolExecutor(
-            max_workers=max_concurrent,
-            thread_name_prefix="pipeline-runner",
+        self._condition = threading.Condition()
+        self._incoming: deque[_Submission] = deque()
+        self._outstanding: dict[str, Future[tuple[Any, dict[str, float]]]] = {}
+        self._closed = False
+        self._thread = threading.Thread(
+            target=self._engine_loop,
+            name="pipeline-engine-loop",
+            daemon=True,
         )
-        # The runner keeps mutable in-flight state and is not reentrant, so
-        # every entry point takes this lock. It is held per call, not across
-        # a whole drain: requests submitted between steps are admitted by
-        # the next step. ``max_concurrent`` bounds how many callers may
-        # queue, not how many run at once.
-        self._lock = threading.Lock()
-        # Completions are buffered so the thread that owns a request can
-        # collect it even when another caller's step finished it.
-        self._completed: dict[str, Any] = {}
+        self._thread.start()
 
     def close(self) -> None:
-        self._executor.shutdown(wait=False)
+        """Stop the engine loop; callers waiting on requests receive an error."""
+        with self._condition:
+            self._closed = True
+            outstanding = list(self._outstanding.values())
+            self._outstanding.clear()
+            self._incoming.clear()
+            self._condition.notify_all()
+        error = RuntimeError("executor is closed")
+        for future in outstanding:
+            _fail(future, error)
+        self._thread.join(timeout=5)
+
+    # -- request submission -------------------------------------------------
+
+    def _submit(
+        self,
+        prompt: Any,
+        sampling: SamplingParams | None,
+        modal: dict[str, Any] | None,
+    ) -> Future[tuple[Any, dict[str, float]]]:
+        return self._submit_batch([prompt], [sampling], [modal])[0]
+
+    def _submit_batch(
+        self,
+        prompts: list[Any],
+        samplings: list[SamplingParams | None],
+        modals: list[dict[str, Any] | None] | None,
+    ) -> list[Future[tuple[Any, dict[str, float]]]]:
+        if modals is None:
+            modals = [None] * len(prompts)
+        pairs = list(zip(prompts, samplings, modals, strict=True))
+        now = time.monotonic()
+        submissions: list[_Submission] = []
+        futures: list[Future[tuple[Any, dict[str, float]]]] = []
+        for prompt, sampling, modal in pairs:
+            request_id = uuid.uuid4().hex
+            future: Future[tuple[Any, dict[str, float]]] = Future()
+            submissions.append(_Submission(request_id, prompt, sampling, modal, now, future))
+            futures.append(future)
+        with self._condition:
+            if self._closed:
+                raise RuntimeError("executor is closed")
+            for submission in submissions:
+                self._incoming.append(submission)
+                self._outstanding[submission.request_id] = submission.future
+            if submissions:
+                self._condition.notify_all()
+        return futures
+
+    # -- engine loop --------------------------------------------------------
+
+    def _engine_loop(self) -> None:
+        while True:
+            with self._condition:
+                while not self._incoming and not self._runner.has_unfinished() and not self._closed:
+                    self._condition.wait()
+                if self._closed:
+                    batch: list[_Submission] = []
+                    closed = True
+                else:
+                    closed = False
+                    batch = list(self._incoming)
+                    self._incoming.clear()
+            if closed:
+                self._shutdown_runner()
+                return
+            if batch:
+                self._admit(batch)
+            if not self._runner.has_unfinished():
+                continue
+            try:
+                finished = self._runner.step()
+            except BaseException as exc:  # noqa: BLE001 - fail every waiter
+                self._fail_outstanding(exc)
+                continue
+            self._deliver(finished)
+
+    def _shutdown_runner(self) -> None:
+        with self._condition:
+            outstanding = list(self._outstanding.values())
+            self._outstanding.clear()
+            self._incoming.clear()
+        if self._runner.has_unfinished():
+            self._runner.retire_all()
+        error = RuntimeError("executor is closed")
+        for future in outstanding:
+            _fail(future, error)
+
+    def _admit(self, batch: list[_Submission]) -> None:
+        for submission in batch:
+            try:
+                self._runner.add_request(
+                    submission.prompt,
+                    submission.sampling,
+                    request_id=submission.request_id,
+                    modal=submission.modal,
+                    arrival_time=submission.arrival_time,
+                )
+            except BaseException as exc:  # noqa: BLE001 - propagate to callers
+                self._runner.retire_all()
+                self._fail_outstanding(exc)
+                return
+
+    def _deliver(self, finished: list[Any]) -> None:
+        for item in finished:
+            with self._condition:
+                future = self._outstanding.pop(item.request_id, None)
+            if future is not None:
+                future.set_result((item.payload, item.stage_ms))
+
+    def _fail_outstanding(self, exc: BaseException) -> None:
+        with self._condition:
+            futures = list(self._outstanding.values())
+            self._outstanding.clear()
+            self._incoming.clear()
+        for future in futures:
+            _fail(future, exc)
+
+    # -- caller APIs --------------------------------------------------------
 
     def run(
         self,
@@ -65,71 +194,8 @@ class PipelineExecutor:
         *,
         modal: dict[str, Any] | None = None,
     ) -> tuple[Any, dict[str, float]]:
-        """Run one request on the calling thread (``Omni`` path)."""
-        request_id = self.submit_request(prompt, sampling, modal=modal)
-        while True:
-            item, unfinished = self._take_completed_or_unfinished(request_id)
-            if item is not None:
-                return item.payload, item.stage_ms
-            if not unfinished:
-                raise RuntimeError(f"request {request_id!r} never finished")
-            self.step_once()
-
-    def submit_request(
-        self,
-        prompt: Any,
-        sampling: SamplingParams | None = None,
-        *,
-        modal: dict[str, Any] | None = None,
-    ) -> str:
-        """Admit one request; returns its id. Safe to call between steps."""
-        with self._lock:
-            return self._runner.add_request(prompt, sampling, modal=modal)
-
-    def step_once(self) -> list[Any]:
-        """Advance the engine by one step; only one stepper at a time."""
-        with self._lock:
-            if not self._runner.has_unfinished():
-                return []
-            finished = self._runner.step()
-            for item in finished:
-                self._completed[item.request_id] = item
-            return finished
-
-    def take_completed(self, request_id: str) -> Any | None:
-        with self._lock:
-            return self._completed.pop(request_id, None)
-
-    def _take_many_or_unfinished(self, request_ids: list[str]) -> tuple[dict[str, Any], bool]:
-        """Pop completions and report in-flight status under one lock.
-
-        ``take_completed`` followed by ``has_unfinished`` is not atomic:
-        another caller's step can finish this request between the two
-        calls, so the caller sees "nothing in flight" and raises although
-        its completion is already buffered. Keep both reads under the same
-        lock so a request is either completed or still in flight.
-        """
-        with self._lock:
-            found: dict[str, Any] = {}
-            for request_id in request_ids:
-                item = self._completed.pop(request_id, None)
-                if item is not None:
-                    found[request_id] = item
-            return found, bool(self._runner.has_unfinished())
-
-    def _take_completed_or_unfinished(self, request_id: str) -> tuple[Any | None, bool]:
-        found, unfinished = self._take_many_or_unfinished([request_id])
-        return found.get(request_id), unfinished
-
-    def drain_completed(self) -> list[Any]:
-        with self._lock:
-            items = list(self._completed.values())
-            self._completed.clear()
-            return items
-
-    def has_unfinished(self) -> bool:
-        with self._lock:
-            return self._runner.has_unfinished()
+        """Submit one request and block until its result is ready."""
+        return self._submit(prompt, sampling, modal).result()
 
     def run_many(
         self,
@@ -137,36 +203,9 @@ class PipelineExecutor:
         samplings: list[SamplingParams | None],
         modals: list[dict[str, Any] | None] | None = None,
     ) -> list[tuple[Any, dict[str, float]]]:
-        """Run several requests together, in submission order.
-
-        Every request goes in flight before the first step, so a stage
-        that batches sees them as one batch. If putting one of them in
-        flight raises, the ones already queued are retired rather than
-        left to be drained and discarded by the next caller.
-        """
-        if modals is None:
-            modals = [None] * len(prompts)
-        request_ids: list[str] = []
-        try:
-            for prompt, sampling, modal in zip(prompts, samplings, modals, strict=True):
-                request_ids.append(self.submit_request(prompt, sampling, modal=modal))
-        except BaseException:
-            with self._lock:
-                self._runner.retire_all()
-            raise
-        results: dict[str, tuple[Any, dict[str, float]]] = {}
-        while len(results) < len(request_ids):
-            missing = [rid for rid in request_ids if rid not in results]
-            found, unfinished = self._take_many_or_unfinished(missing)
-            for request_id, item in found.items():
-                results[request_id] = (item.payload, item.stage_ms)
-            if len(results) == len(request_ids):
-                break
-            if not unfinished:
-                missing = [rid for rid in request_ids if rid not in results]
-                raise RuntimeError(f"requests never finished: {missing}")
-            self.step_once()
-        return [results[request_id] for request_id in request_ids]
+        """Submit the whole batch atomically and return results in order."""
+        futures = self._submit_batch(prompts, samplings, modals)
+        return [future.result() for future in futures]
 
     async def submit(
         self,
@@ -175,13 +214,9 @@ class PipelineExecutor:
         *,
         modal: dict[str, Any] | None = None,
     ) -> tuple[Any, dict[str, float]]:
-        """Submit one request and await ``(payload, stage_ms)``."""
-        async with self._semaphore:
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(
-                self._executor,
-                functools.partial(self.run, prompt, sampling, modal=modal),
-            )
+        """Submit one request and await its ``(payload, stage_ms)``."""
+        future = self._submit(prompt, sampling, modal)
+        return await asyncio.wrap_future(future)
 
     async def submit_many(
         self,
@@ -190,9 +225,24 @@ class PipelineExecutor:
         modals: list[dict[str, Any] | None] | None = None,
     ) -> list[tuple[Any, dict[str, float]]]:
         """Submit several requests together and await all of them."""
-        async with self._semaphore:
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(
-                self._executor,
-                functools.partial(self.run_many, prompts, samplings, modals),
-            )
+        futures = self._submit_batch(prompts, samplings, modals)
+        loop = asyncio.get_running_loop()
+        return list(
+            await asyncio.gather(*(asyncio.wrap_future(future, loop=loop) for future in futures))
+        )
+
+    async def stream_many(
+        self,
+        prompts: list[Any],
+        samplings: list[SamplingParams | None],
+        modals: list[dict[str, Any] | None] | None = None,
+    ) -> AsyncIterator[tuple[Any, dict[str, float]]]:
+        """Submit one batch and yield each request as it completes."""
+        futures = self._submit_batch(prompts, samplings, modals)
+        loop = asyncio.get_running_loop()
+        waiters = [asyncio.wrap_future(future, loop=loop) for future in futures]
+        for waiter in asyncio.as_completed(waiters):
+            yield await waiter
+
+
+__all__ = ["PipelineExecutor"]

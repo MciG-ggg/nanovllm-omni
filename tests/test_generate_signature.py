@@ -78,6 +78,12 @@ class _AsyncSubmitStub:
             for prompt, sampling, modal in zip(prompts, samplings, modals, strict=True)
         ]
 
+    async def stream_many(self, prompts: list, samplings: list, modals: list | None = None):
+        if modals is None:
+            modals = [None] * len(prompts)
+        for prompt, sampling, modal in zip(prompts, samplings, modals, strict=True):
+            yield await self.submit(prompt, sampling, modal=modal)
+
 
 def _make_async_omni(runner: _RunnerStub) -> tuple[object, _AsyncSubmitStub]:
     from nanovllm_omni.entrypoints.async_omni import AsyncOmni
@@ -235,6 +241,45 @@ def test_async_output_carries_stage_ms() -> None:
 
     outputs = asyncio.run(collect())
     assert outputs[0].custom_output["stage_ms"] == {"s": 1.0}
+
+
+def test_async_generate_streams_completions_as_they_finish() -> None:
+    """``AsyncOmni.generate`` yields the fast request before the slow one."""
+    import asyncio
+
+    from nanovllm_omni.config.registry import (
+        DeployConfig,
+        PipelineConfig,
+        StageConfig,
+        StageExecutionType,
+    )
+    from nanovllm_omni.entrypoints.async_omni import AsyncOmni
+
+    pipeline = PipelineConfig(
+        name="staggered",
+        stages=(
+            StageConfig(
+                0,
+                "s",
+                StageExecutionType.LLM_AR,
+                ("tests._stage_factories", "staggered_simple"),
+                is_terminal=True,
+                final_output_type="text",
+            ),
+        ),
+        default_deploy_config_name="t.yaml",
+    )
+
+    async def collect() -> list[str]:
+        omni = AsyncOmni("stub")
+        omni._pipeline = pipeline
+        omni._deploy = DeployConfig()
+        try:
+            return [output.outputs async for output in omni.generate(["slow", "fast"])]
+        finally:
+            omni.close()
+
+    assert asyncio.run(collect()) == ["out(fast)", "out(slow)"]
 
 
 def test_generate_accepts_dict_prompt_with_image() -> None:

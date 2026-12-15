@@ -27,13 +27,15 @@ class StageRequest:
     request_id: str
     payload: Any
     sampling: Any
+    arrival_time: float | None = None
 
 
 class StageEngine:
     """Base stage: serves its queued requests one at a time.
 
     Single-threaded: the queue and ``step`` are not atomic as a pair, so
-    every caller must hold the same lock (``PipelineExecutor`` does).
+    every caller must run on the engine loop thread (``PipelineExecutor``
+    owns that one thread).
     """
 
     def __init__(self) -> None:

@@ -111,8 +111,10 @@ def _serve(args: argparse.Namespace) -> None:
     print(
         f"bench_config commit={commit} torch={torch.__version__} cuda={torch.version.cuda} "
         f"gpu={torch.cuda.get_device_name(0)} flash_attn={flash_attn} "
-        f"capture_bs=8 max_num_seqs=8 max_tokens=16 window_ms={args.batch_window_ms} "
-        f"max_batch={args.max_batch}",
+        f"capture_bs=8 max_num_seqs=8 max_tokens=16 "
+        f"ar_prefill_admission_min_batch={args.ar_prefill_admission_min_batch} "
+        f"ar_prefill_admission_max_wait_ms={args.ar_prefill_admission_max_wait_ms} "
+        f"ar_prefill_admission_min_running={args.ar_prefill_admission_min_running}",
         flush=True,
     )
     engine = Omni(
@@ -122,16 +124,13 @@ def _serve(args: argparse.Namespace) -> None:
         extra={
             "deploy_config_path": str(deploy_path),
             "thinker_max_capture_bs": 8,
+            "ar_prefill_admission_min_batch": args.ar_prefill_admission_min_batch,
+            "ar_prefill_admission_max_wait_ms": args.ar_prefill_admission_max_wait_ms,
+            "ar_prefill_admission_min_running": args.ar_prefill_admission_min_running,
         },
     )
     sampling = SamplingParams(temperature=1e-5, top_p=1.0, max_tokens=16)
-    serve(
-        (engine, sampling),
-        args.host,
-        args.port,
-        batch_window_ms=args.batch_window_ms,
-        max_batch=args.max_batch,
-    )
+    serve((engine, sampling), args.host, args.port)
 
 
 def _post(url: str, prompt: str) -> tuple[int, dict | None]:
@@ -218,10 +217,12 @@ def _client(args: argparse.Namespace) -> None:
         args.model,
         "--mimi",
         args.mimi,
-        "--batch-window-ms",
-        str(args.batch_window_ms),
-        "--max-batch",
-        str(args.max_batch),
+        "--ar-prefill-admission-min-batch",
+        str(args.ar_prefill_admission_min_batch),
+        "--ar-prefill-admission-max-wait-ms",
+        str(args.ar_prefill_admission_max_wait_ms),
+        "--ar-prefill-admission-min-running",
+        str(args.ar_prefill_admission_min_running),
         "--deploy-path",
         args.deploy_path,
     ]
@@ -308,8 +309,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--levels", default="1,2,4,8")
     parser.add_argument("--runs", type=int, default=7)
     parser.add_argument("--warmup", type=int, default=1)
-    parser.add_argument("--batch-window-ms", type=float, default=8.0)
-    parser.add_argument("--max-batch", type=int, default=8)
+    parser.add_argument("--ar-prefill-admission-min-batch", type=int, default=8)
+    parser.add_argument("--ar-prefill-admission-max-wait-ms", type=float, default=8.0)
+    parser.add_argument("--ar-prefill-admission-min-running", type=int, default=0)
     parser.add_argument("--deploy-path", default="/tmp/minimind-omni-http-bench.yaml")
     parser.add_argument(
         "--log",

@@ -29,10 +29,7 @@
   - **MLX**：新请求单独 prefill 成 `BatchKVCache`，再用 `extend` 右对齐补进正在
     跑的 cache；退出的行用 `filter` 回收。
 
-实现入口：`ThinkerDecodeSession`（`models/minimind_omni/stage_runner.py`）持有
-scheduler 与每序列状态；`ThinkerStage.step()` 是唯一的批处理 stage 覆写。其余
-5 个 `StageEngine` 子类（talker、SmolVLM、SmolVLA、diffusion、code2wav）的
-正确增量就是「一次一个请求」，继承基类即可，没有代码改动。
+实现入口（**2026-12-15 现状**，按 `8e5962d`）：**`ARStage`**（`nanovllm_omni/engine/ar_stage.py`）持有 scheduler（`_scheduler` 属性，首次用时就地构造 `AdmissionScheduler`）与每序列状态（`_states`）；`ThinkerStage`（`models/minimind_omni/stage.py`）与 `SmolVLMStage`（`models/smolvlm/stage.py`）都继承它，批量步进走同一份 `ARStage.step()`。`ThinkerDecodeSession`（`models/minimind_omni/stage_runner.py`）现在是 `ARStage` 的薄门面，给直接调 session 的 bench 与测试用，不再是唯一的实现入口。`TalkerStage` 仍是 `StageEngine` 子类，但有自己的 dense 批译码循环（`supports_batched_dense` 为真时 `step()` 一次推进一批）；`SmolVLAVlmStage` / `DiffusionRunner` / `code2wav` 仍是一次一个请求。多模态载荷经 `StageRequest.modal` 显式透传（`nanovllm_omni/engine/stage_engine.py`）。
 
 ## 后果
 

@@ -146,6 +146,33 @@ rg -n "torch_factory|mlx_factory|checkpoint_for_role|make_decode_helper|make_fam
 实跑（这台 Mac 上没有 `rg`，用 `grep -rn --include='*.py' ...` 等价执行）：第一条只命中
 `nanovllm_omni/backend/__init__.py` 的 `_REMOVED_BACKENDS` 迁移提示两行（`:28-29`），第二条 0 命中。
 
+## 修订（2026-12-15 之二）：多模态载荷与设备探测退出接缝
+
+这一轮把两件原本横在 stage 与 backend 之间的东西挪走了。**接缝形状没变**（`Backend` 仍是
+4 个纯 backend 方法，`backend/` 仍不认识任何模型族与框架名），变的是**载荷怎么进 stage**。
+
+- **`ModalPayload` 成为显式的多模态通道**：`nanovllm_omni/config/params.py` 定义
+  `OmniTextPrompt`（`TypedDict`，对应上游 `OmniTextPrompt` 的形状）与只读的
+  `ModalPayload(Mapping[str, Any])`；`normalize_modal_inputs` 在入口把 dict prompt 与旧的
+  `SamplingParams(extra={"image": ...})` 归一。`StageRequest.modal`
+  （`nanovllm_omni/engine/stage_engine.py` 的 `StageRequest`）逐 stage 透传。
+- **`SamplingParams.extra` 不再充当多模态载荷通道**：`PipelineRunner._submit`
+  （`nanovllm_omni/engine/runner.py`）不再把 `request.modal` 合并回 `sampling.extra`；
+  它只把 deploy YAML 的 stage 默认采样参数叠上去。兼容性留在边界：外部继续传 dict prompt 或
+  旧字母 `extra` 也行，但进引擎后只有 `ModalPayload` 一个形状。
+- **跨 stage 偷渡模型对象已删**：`policy_ref` 从 `SmolVLAVlmStage` 的 `metadata` 里消失
+  （`nanovllm_omni/models/smolvla/vlm_stage.py`），`SmolVLAActionPipeline` 用构造期共享的
+  `self.policy`（`action_stage.py`），不再从上一层 output 的 metadata 里取。
+- **设备探测统一到一处**：`nanovllm_omni/backend/device.py` 的
+  `default_torch_device(*, include_mps: bool = True)`；fork 的 AR 路径用
+  `include_mps=False`（`config/params.py` 的 `_default_device = partial(...)`），其余 torch
+  辅助路径保留 MPS。原先两套 `cuda → npu → cpu` 探测已合并。
+
+**为什么这不算把接缝往模型族方向挪**：`ModalPayload` 是载荷容器、`device.py` 是设备探测，
+两者都待在 `nanovllm_omni/config` 与 `backend/` 的通用位置，签名里没有模型族名、也没有
+`torch_factory` / `mlx_factory` 这类框架名；`backend/` 对 `models/` 的引用仍为零
+（「修订（2026-12-15）」的验证方式那两条 grep 未变）。
+
 ## 工作量评估
 
 | 工作项 | 行数 | 难度 | 说明 |

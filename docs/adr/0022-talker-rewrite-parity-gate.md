@@ -267,3 +267,25 @@ allocated min/median/max：dense `216.16 / 216.34 / 216.62` MiB，windowed `318.
 
 - `nanovllm_omni/engine/stage_runner.py:95` 与 `third_party/nano-vllm/nanovllm/engine/model_runner.py:142` 写死 `tcp://localhost:2333`，没有端口参数。测试里的端口探测是权宜。正解是 engine 接收端口。本阶段不改。
 - 入口的 8 ms 窗口是补丁——**已作废**（2026-12-15，`2c91246`）：`BatchGate` 已删除，控制面收敛成单一 engine loop（`PipelineExecutor._engine_loop` 独占 `PipelineRunner`，per-request `Future` 交付），HTTP adapter 直接走 `engine.generate()`，与离线调用同一条 loop。原句「这是下一阶段的候选，阶段 4 不做」：**其前提（让 HTTP 也按 step 收请求）已被阶段 3 满足**——请求现在进同一个 executor 输入队列，由调度器每步 admit（`engine/admission.py`）。阶段 4 不重做这件事。
+
+## 契约收口（2026-12-15）
+
+ADR 0017 的「重写」结论不变，但驱动的**接口形状**收了一次：`TalkerStage` 不再直接摸
+runner 的私有属性。
+
+- **`TalkerRunner` 协议补了三个公共成员**：`device`、`model_dtype`、`logits(...)`
+  （`nanovllm_omni/models/minimind_omni/talker_recipe.py` 的 `TalkerRunner`）。`TalkerStage`
+  改用这三个公共接口，`runner._device` / `runner._model` / `runner._logits` 的访问全部删除；
+  `tests/test_minimind_talker_mlx_stage.py::test_talker_stage_uses_only_public_runner_contract`
+  用一个只实现协议成员的假 runner 钉住这件事（假 runner 的 `generate()` 直接抛错，确保 dense
+  路径走 `logits()`）。
+- **采样数学逐字未动**：`talker_torch.py` 与 `talker_mlx_runner.py` 这一轮只加了属性与
+  `logits(...)` 转发，采样、repetition penalty、发射门的代码没有改。**这是刻意保持的**——
+  数值行为归本 ADR 的 parity 闸门管，不归接口重构管。
+- **闸门仍全部在位**：`tests/test_talker_batch_parity.py`、
+  `tests/test_talker_dense_vs_reference.py`、`tests/test_minimind_talker_mlx_stage.py`
+  在 Mac 上绿；`tests/test_minimind_talker_parity.py`（本 ADR 的 CUDA 闸门）保留未被删改，
+  **CUDA 真卡未验证**（WSL 不可用）。
+- 同一轮里 `DiffusionOutput` 拆了 `images` / `actions`（`nanovllm_omni/diffusion/interface.py`），
+  `ActionArtifact` 不再塞进 `images`；这与 talker 无关，记在这里只为说明「同一批契约收口」
+  的范围。

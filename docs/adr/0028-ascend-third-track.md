@@ -22,7 +22,7 @@ ADR 0014 把轨道数定在两条：3050（CUDA）与 Mac（MLX）。两条都�
 
 | 事实 | 证据 |
 |---|---|
-| backend 接缝已在，画在「一步执行」 | ADR 0013；`nanovllm_omni/backend/base.py:56-193` |
+| backend 接缝已在，画在「一步执行」 | ADR 0013「接口」；`nanovllm_omni/backend/base.py` 的 `Backend` / `StageRunner` 协议 |
 | NPU 属于 torch 方言，不是另一套框架 | `torch_npu` 在 `torch` 上提供 `torch.npu` 设备；与 MLX 的处境不同 |
 | fork 的 device 硬编码只有三处 | `third_party/nano-vllm/nanovllm/engine/model_runner.py:109-113`（`nccl`、`torch.cuda.set_device`、`set_default_device("cuda")`） |
 | attention 模块顶层 `import triton`，KV 写入无回退 | `third_party/nano-vllm/nanovllm/layers/attention.py:3-4, 196-198`；SDPA 只回退了计算 |
@@ -51,9 +51,10 @@ ADR 0014 把轨道数定在两条：3050（CUDA）与 Mac（MLX）。两条都�
 5. **计算算子**：`torch_npu.npu_fusion_attention` 默认，varlen 用
    `actual_seq_lengths`；SDPA 作回退。精度 bf16。不做显存自动估算：
    `num_blocks` 由 backend 按 `max_model_len × max_num_seqs` 推导。
-   **2026-12-13 现状**：已落地——`nanovllm_omni/backend/torch_backend.py:62-63` 仅在
-   `device == "npu"` 时写入 `config.num_blocks`，CUDA 仍走 fork 的自动 sizing（有测试钉住
-   `num_blocks is None`）。仍不做显存自动估算。
+   **2026-12-15 现状**：已落地——`config.num_blocks` 由 `nanovllm_omni/backend/ascend_backend.py`
+   的 `make_config` 写入（`max_model_len` 向上取整到 `kvcache_block_size` 的倍数 × `max_num_seqs`）；
+   `TorchBackend(device="npu")` 委托给它（见「实现差距」）。CUDA 仍走 fork 的自动 sizing
+   （有测试钉住 `num_blocks is None`）。仍不做显存自动估算。
 6. **里程碑**：(1) bs=1 prefill+decode 跑通，出 TTFT / 吞吐 / 显存；
    (2) varlen + continuous batching。graph **当期**不进计划——但见「真卡进展（2026-12-13）」：
    平台**有** ACL Graph API 且可行性已验证，未接入是我们没做，不是平台限制。

@@ -5,7 +5,7 @@ they need). Mirrors the ``stage.py`` convention used by
 The fork-AR-Engine adapter layer (``StageRunner`` /
 ``_ensure_dist`` / ``get_stage_config`` /
 ``stage_kwargs_from_args``) lives in
-:mod:`nanovllm_omni.engine.stage_runner`. This module owns
+:mod:`nanovllm_omni.backend.torch_runner`. This module owns
 only the MiniMind-O specific bits:
 
   - weight slicing for the thinker-only safetensors
@@ -37,16 +37,17 @@ from __future__ import annotations
 from typing import Any
 
 from nanovllm_omni.backend import get_backend
-from nanovllm_omni.engine.ar_stage import ARRequest, ARStage, _ARSeqState
-from nanovllm_omni.engine.stage_runner import _ensure_dist, stage_kwargs_from_args
+from nanovllm_omni.backend.torch_runner import _ensure_dist, stage_kwargs_from_args
+from nanovllm_omni.engine.ar_stage import ARRequest, ARStage
 from nanovllm_omni.models.minimind_omni.hf_config import register_minimind_config
 from nanovllm_omni.models.minimind_omni.stage_runner import (
-    _advance_thinker_token,
-    _as_ar_request,
-    _build_thinker_decoded,
-    _collect_bridge_torch,
-    _sampler_with_rp,
-    _track_mlx_thinker,
+    ThinkerSeqState,
+    advance_thinker_token,
+    as_ar_request,
+    build_thinker_decoded,
+    collect_bridge_torch,
+    sampler_with_rp,
+    track_mlx_thinker,
 )
 
 # ---------------------------------------------------------------------------
@@ -242,16 +243,15 @@ class ThinkerStage(ARStage):
         if not checkpoint:
             raise ValueError("OmniEngineArgs.model is required to construct a StageRunner")
         model_path = resolve_model_path(backend, _resolve_snapshot(checkpoint), "thinker")
-        if backend.capabilities.dense_kv:
-            self.model_class = model_class
-        else:
+        if backend.capabilities.device_kwarg:
             stage_kwargs["device"] = getattr(args, "device", None)
         self.config = backend.make_config(
             model_path=model_path,
             **stage_kwargs,
         )
-        if not backend.capabilities.dense_kv:
+        if backend.capabilities.graph_capture:
             self.config.enforce_eager = not extra.get("use_thinker_cuda_graph", True)
+        if backend.capabilities.process_group:
             _ensure_dist()
         self.stage_runner = backend.make_stage_runner(
             model_class=self.model_class,
@@ -260,6 +260,9 @@ class ThinkerStage(ARStage):
         self._tokenizer_path = model_path
         self._tokenizer: Any = None
         self._mlx = None
+        self._enter_token = _THINKER_ENTER_TOKEN
+        self._pad_token = _THINKER_PAD_TOKEN
+        self._talker_tail = _TALKER_TAIL
         if self._backend_name == "mlx":
             from .mlx_decode import MlxDecode
 
@@ -267,16 +270,20 @@ class ThinkerStage(ARStage):
         eos_id = getattr(self.config, "eos", None)
         if eos_id is None and self._mlx is not None:
             eos_id = self._mlx.eos_id(self.stage_runner)
-        self._init_ar(self.stage_runner, backend=self._backend_name, eos_id=eos_id)
+        self._init_ar(
+            self.stage_runner,
+            execution=backend.make_ar_execution(),
+            eos_id=eos_id,
+        )
 
     def prepare_ar_request(self, payload: Any, sampling: Any) -> ARRequest:
         """Tokenize one prompt and return an ``ARRequest`` carrying ``ThinkerDecode``."""
         tokenizer = self._get_tokenizer()
-        return _as_ar_request(self._prepare_decode(payload, sampling, tokenizer))
+        return as_ar_request(self._prepare_decode(payload, sampling, tokenizer))
 
-    def format_ar_output(self, request: Any, state: _ARSeqState) -> Any:
+    def format_ar_output(self, request: Any, state: ThinkerSeqState) -> Any:
         """Re-capture bridge rows and build ``ThinkerStageOutput``."""
-        decoded = _build_thinker_decoded(self._runner, state, self._mlx)
+        decoded = build_thinker_decoded(self._runner, state, self._mlx)
         return self._stage_output(request, decoded, self._get_tokenizer())
 
     def state_slice(self, request_id: str) -> Any:
@@ -290,38 +297,37 @@ class ThinkerStage(ARStage):
             return bridge
         raise KeyError(request_id)
 
+    def _make_state(self, request: Any) -> ThinkerSeqState:
+        return ThinkerSeqState(request=request)
+
     def _on_sequence_added(self, sequence: Any, request: ARRequest) -> None:
-        _track_mlx_thinker(self._mlx, sequence, request.extra)
+        track_mlx_thinker(self._mlx, sequence, request.extra)
 
-    def _on_forward_torch(self, seqs: list[Any], is_prefill: bool) -> None:
-        _collect_bridge_torch(self._runner, seqs, self._states)
-
-    def _on_forward_mlx(self, seqs: list[Any], is_prefill: bool) -> None:
+    def on_forward(self, seqs: list[Any], is_prefill: bool) -> None:
         if self._mlx is not None:
             self._mlx.collect_bridge(seqs, is_prefill, self._states)
+        else:
+            collect_bridge_torch(self._runner, seqs, self._states)
 
-    def _sample_torch(self, seqs: list[Any], logits: Any, temperatures: Any) -> list[int]:
-        return self._runner.sample(
-            logits, temperatures, sampler=_sampler_with_rp(seqs, self._states)
-        ).tolist()
+    def custom_sampler(self, seqs: list[Any]) -> Any | None:
+        if self._mlx is not None:
+            return self._mlx.make_sampler(seqs)
+        return sampler_with_rp(seqs, self._states)
 
-    def _sample_mlx(self, mx: Any, seqs: list[Any], logits: Any, temperatures: Any) -> list[int]:
-        return self._mlx.sample(seqs, logits, temperatures)
+    def partial_chunk_token(self) -> int:
+        return self._pad_token
 
-    def _partial_chunk_token(self) -> int:
-        return _THINKER_PAD_TOKEN
-
-    def _advance_token(
+    def advance_token(
         self,
         sequence: Any,
-        state: _ARSeqState,
+        state: ThinkerSeqState,
         sampled_id: int,
         position: int,
         is_prefill: bool,
         logits: Any,
         per_sequence_decode: bool,
     ) -> int:
-        return _advance_thinker_token(
+        return advance_thinker_token(
             sequence,
             state,
             sampled_id,
@@ -330,9 +336,9 @@ class ThinkerStage(ARStage):
             logits,
             per_sequence_decode=per_sequence_decode,
             eos_id=self._eos_id,
-            enter_token=_THINKER_ENTER_TOKEN,
-            pad_token=_THINKER_PAD_TOKEN,
-            talker_tail=_TALKER_TAIL,
+            enter_token=self._enter_token,
+            pad_token=self._pad_token,
+            talker_tail=self._talker_tail,
             mlx_helper=self._mlx,
         )
 

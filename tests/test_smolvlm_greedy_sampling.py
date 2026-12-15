@@ -5,12 +5,11 @@ from __future__ import annotations
 import pytest
 import torch
 
-from nanovllm_omni.engine.ar_stage import (
-    ARRequest,
-    _ARSeqState,
+from nanovllm_omni.backend.sampling import (
     _sample_mlx_default,
     _sample_torch_default,
 )
+from nanovllm_omni.engine.ar_stage import ARRequest, _ARSeqState
 
 
 class _Seq:

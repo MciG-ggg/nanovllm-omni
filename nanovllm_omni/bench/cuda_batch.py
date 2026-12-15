@@ -50,7 +50,7 @@ def _batches(text: str) -> list[int]:
 
 def _load(model: str, max_num_seqs: int):
     from nanovllm_omni.backend.torch_backend import TorchBackend
-    from nanovllm_omni.engine.stage_runner import _ensure_dist
+    from nanovllm_omni.backend.torch_runner import _ensure_dist
     from nanovllm_omni.models.minimind_omni.hf_config import register_minimind_config
     from nanovllm_omni.models.minimind_omni.stage import resolve_model_path
     from nanovllm_omni.models.minimind_omni.thinker import MiniMindThinker

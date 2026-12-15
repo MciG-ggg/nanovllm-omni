@@ -5,6 +5,35 @@ from __future__ import annotations
 from typing import Any
 
 
+class _BridgeRecorder:
+    """A plain holder for the bridge rows; not an array framework module."""
+
+    def __init__(self) -> None:
+        self.rows: Any = None
+
+
+def _bridge_layer_index(model: Any) -> int:
+    """Which transformer layer the talker's bridge comes from.
+
+    The vendor default is ``num_hidden_layers // 2 - 1`` (3 for this
+    checkpoint); the fork reads ``bridge_layer`` from its config with the
+    same fallback. A converted model that carries the key wins.
+    """
+    args = getattr(model, "args", None)
+    config = getattr(model, "config", None)
+    for holder in (args, config):
+        if holder is None:
+            continue
+        value = getattr(holder, "bridge_layer", None)
+        if value is None and isinstance(holder, dict):
+            value = holder.get("bridge_layer")
+        if value is not None:
+            return int(value)
+    layers = getattr(getattr(model, "model", None), "layers", None)
+    count = len(layers) if layers is not None else 0
+    return count // 2 - 1
+
+
 class MlxDecode:
     """Dense-cache bookkeeping and the MLX sampler for one session."""
 
@@ -20,6 +49,46 @@ class MlxDecode:
         self._sampling: dict[Any, Any] = {}
         self._keys: dict[Any, Any] = {}
         self._cache_sequences: list[Any] = []
+        self._bridge_layer = _bridge_layer_index(runner.model)
+        self._recorder = _BridgeRecorder()
+        self._install_bridge_recorder()
+
+    def _install_bridge_recorder(self) -> None:
+        """Wrap the bridge layer so its output is recorded."""
+        body = getattr(self._runner.model, "model", None)
+        layers = getattr(body, "layers", None)
+        if not layers or not 0 <= self._bridge_layer < len(layers):
+            return
+        from mlx import nn
+
+        recorder = self._recorder
+        inner = layers[self._bridge_layer]
+
+        class _Recording(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.inner = inner
+
+            def __call__(self, x: Any, *args: Any, **kwargs: Any) -> Any:
+                out = inner(x, *args, **kwargs)
+                recorder.rows = out
+                return out
+
+        layers[self._bridge_layer] = _Recording()
+
+    def bridge_hidden(self) -> Any:
+        """The thinker's bridge rows, ``[B, T, hidden]``; ``None`` before the first forward."""
+        return self._recorder.rows
+
+    def recapture_bridge(self, token_ids: list[int]) -> Any:
+        """One full-sequence re-run, returning bridge rows ``[T, hidden]``."""
+        if not token_ids:
+            return None
+        self._runner.forward_full_sequence(token_ids)
+        rows = self.bridge_hidden()
+        if rows is None:
+            return None
+        return rows[0]
 
     def eos_id(self, runner: Any) -> int | None:
         """The smallest tokenizer eos, for a config that left it unset."""
@@ -39,17 +108,26 @@ class MlxDecode:
 
     def sample(self, sequences: list[Any], logits: Any, temperatures: Any) -> list[int]:
         """Draw one token per sequence and keep the advanced keys."""
+        sampler = self.make_sampler(sequences)
+        return self._runner.sample(logits, temperatures, sampler=sampler).tolist()
+
+    def make_sampler(self, sequences: list[Any]) -> Any:
+        """A closure that draws one token per sequence and advances its key."""
         current_keys = [self._keys[sequence] for sequence in sequences]
-        sampler = self._make_sampler(
+        raw = self._make_sampler(
             self._mx,
             sequences,
             [self._sampling[sequence] for sequence in sequences],
             current_keys,
         )
-        sampled_ids = self._runner.sample(logits, temperatures, sampler=sampler).tolist()
-        for sequence, key in zip(sequences, current_keys, strict=True):
-            self._keys[sequence] = key
-        return sampled_ids
+
+        def sampler(logits: Any, temperatures: Any) -> Any:
+            sampled = raw(logits, temperatures)
+            for sequence, key in zip(sequences, current_keys, strict=True):
+                self._keys[sequence] = key
+            return sampled
+
+        return sampler
 
     def collect_bridge(
         self, sequences: list[Any], is_prefill: bool, states: dict[Any, Any]
@@ -59,7 +137,7 @@ class MlxDecode:
 
         from .decode_mlx import _mx_to_torch
 
-        bridge = self._runner.bridge_hidden()
+        bridge = self.bridge_hidden()
         for index, sequence in enumerate(sequences):
             if bridge is None:
                 continue
@@ -90,7 +168,7 @@ class MlxDecode:
         """Full-sequence bridge rows; the decode rows are not bit-equal."""
         from .decode_mlx import _mx_to_torch
 
-        captured = self._runner.recapture_bridge(token_ids)
+        captured = self.recapture_bridge(token_ids)
         if captured is None:
             return fallback
         return _mx_to_torch(captured)

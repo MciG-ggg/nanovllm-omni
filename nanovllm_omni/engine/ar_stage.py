@@ -4,16 +4,22 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
-from nanovllm_omni.engine.ar_sampling import (
-    _GREEDY_TEMPERATURE,
-    _sample_mlx_default,
-    _sample_torch_default,
-)
-from nanovllm_omni.engine.ar_state import _ARSeqState
+from nanovllm_omni.engine.ar_execution import ARExecution
+from nanovllm_omni.engine.prefix_cache import install_multimodal_prefix_cache
 from nanovllm_omni.engine.stage_engine import StageEngine, StageRequest
+
+
+@dataclass
+class _ARSeqState:
+    """Mutable per-sequence state tracked across incremental steps."""
+
+    request: Any
+    generated: list[int] = field(default_factory=list)
+    generator: Any = None
+    mlx_key: Any = None
 
 
 @dataclass(frozen=True)
@@ -34,25 +40,6 @@ class ARRequest:
     extra: Any = None
 
 
-def _install_image_cache_guard(block_manager: Any, image_sequences: set[Any]) -> None:
-    """Skip prefix-cache hashing and hits for multimodal sequences."""
-    orig_can_allocate = block_manager.can_allocate
-    orig_hash_blocks = block_manager.hash_blocks
-
-    def can_allocate(seq: Any) -> int:
-        if seq in image_sequences:
-            return 0 if len(block_manager.free_block_ids) >= seq.num_blocks else -1
-        return orig_can_allocate(seq)
-
-    def hash_blocks(seq: Any) -> None:
-        if seq in image_sequences:
-            return
-        orig_hash_blocks(seq)
-
-    block_manager.can_allocate = can_allocate
-    block_manager.hash_blocks = hash_blocks
-
-
 class ARStage(StageEngine):
     """Autoregressive stage with a persistent fork ``Scheduler`` and runner."""
 
@@ -60,36 +47,40 @@ class ARStage(StageEngine):
         self,
         stage_runner: Any,
         *,
-        backend: str,
+        execution: ARExecution,
         eos_id: int | None = None,
     ) -> None:
-        if backend not in ("torch", "ascend", "mlx"):
-            raise ValueError(
-                f"unknown AR backend {backend!r}; expected 'torch', 'ascend', or 'mlx'"
-            )
         self._runner = stage_runner
-        self._ar_backend = backend
-        self._is_mlx = backend == "mlx"
-        self._mixed_batch = backend == "torch"
+        self._execution = execution
         self._eos_id = getattr(stage_runner.config, "eos", None) if eos_id is None else eos_id
         self._scheduler_inst: Any = None
         self._states: dict[Any, _ARSeqState] = {}
         self._ar_requests: dict[Any, ARRequest] = {}
         self._request_ids: dict[Any, str] = {}
         self._image_sequences: set[Any] = set()
-        self._mlx_cache_sequences: list[Any] = []
         self._batch_sizes: Counter[int] = Counter()
-        if self._is_mlx and hasattr(self._runner, "filter_cache_rows"):
-            self._runner.filter_cache_rows([])
+        self._execution.reset(self)
+
+    @property
+    def runner(self) -> Any:
+        """The backend runner this stage drives."""
+        return self._runner
+
+    @property
+    def scheduler(self) -> Any:
+        """The persistent fork scheduler (built on first use)."""
+        return self._scheduler
 
     @property
     def _scheduler(self) -> Any:
         if self._scheduler_inst is None:
             from nanovllm.engine.scheduler import Scheduler
 
-            sched = Scheduler(self._runner.config, mixed_batch=self._mixed_batch)
-            if not self._is_mlx:
-                _install_image_cache_guard(sched.block_manager, self._image_sequences)
+            sched = Scheduler(
+                self._runner.config,
+                mixed_batch=self._execution.scheduler_mixed_batch,
+            )
+            install_multimodal_prefix_cache(sched, self._image_sequences.__contains__)
             self._scheduler_inst = sched
         return self._scheduler_inst
 
@@ -137,8 +128,8 @@ class ARStage(StageEngine):
             self._image_sequences.add(sequence)
         self._scheduler.add(sequence)
         self._ar_requests[sequence] = request
-        self._states[sequence] = _ARSeqState(
-            request=request if state_request is None else state_request
+        self._states[sequence] = self._make_state(
+            request if state_request is None else state_request
         )
         self._request_ids[sequence] = request_id
         self._on_sequence_added(sequence, request)
@@ -150,9 +141,7 @@ class ARStage(StageEngine):
             return []
         seqs = self._scheduler.schedule()
         self._batch_sizes[len(seqs)] += 1
-        if self._is_mlx:
-            return self._step_mlx(seqs)
-        return self._step_torch(seqs)
+        return self._execution.step(self, seqs)
 
     def step(self) -> list[tuple[str, Any]]:
         """Admit queued requests, advance one scheduler step, format finished outputs."""
@@ -185,9 +174,7 @@ class ARStage(StageEngine):
                 self._image_sequences.discard(sequence)
             sched.running.clear()
             sched.waiting.clear()
-        self._mlx_cache_sequences.clear()
-        if self._is_mlx and hasattr(self._runner, "filter_cache_rows"):
-            self._runner.filter_cache_rows([])
+        self._execution.reset(self)
         return request_ids
 
     def __call__(self, payload: Any, sampling: Any) -> Any:
@@ -201,134 +188,30 @@ class ARStage(StageEngine):
                 result = output
         return result
 
-    # -- execution paths ---------------------------------------------------
+    # -- step collaborators ------------------------------------------------
 
-    def _forward_step(
-        self, input_ids: Any, positions: Any, is_prefill: bool, inputs_embeds: Any | None
-    ) -> Any:
-        if inputs_embeds is None:
-            return self._runner.forward(input_ids, positions, is_prefill)
-        return self._runner.forward(input_ids, positions, is_prefill, inputs_embeds=inputs_embeds)
+    @property
+    def states(self) -> dict[Any, _ARSeqState]:
+        """Per-sequence state, read by the execution's default sampler."""
+        return self._states
 
-    def _step_torch(self, seqs: list[Any]) -> list[tuple[str, Any, _ARSeqState]]:
-        if self._mixed_batch:
-            input_ids, positions, is_prefill = self._runner.prepare_step(seqs)
-        else:
-            is_prefill = seqs[0].is_prefill
-            input_ids, positions = (
-                self._runner.prepare_prefill(seqs)
-                if is_prefill
-                else self._runner.prepare_decode(seqs)
-            )
-        inputs_embeds = self._pack_torch_embeds(seqs, input_ids) if is_prefill else None
-        temperatures = self._runner.prepare_sample(seqs)
-        logits = self._forward_step(input_ids, positions, is_prefill, inputs_embeds)
-        self._on_forward_torch(seqs, is_prefill)
-        sample_logits = (
-            self._runner.select_sample_logits(seqs, logits) if self._mixed_batch else logits
-        )
-        token_ids = self._sample_torch(seqs, sample_logits, temperatures)
-        effective_ids = self._advance_states(
-            seqs, token_ids, is_prefill, sample_logits, per_sequence_decode=self._mixed_batch
-        )
-        self._scheduler.postprocess(seqs, effective_ids)
-        self._runner.reset_context()
-        return self._take_finished(seqs)
+    def request_embeds(self, seq: Any) -> Any | None:
+        """Per-request multimodal embeddings, or None for text-only."""
+        return self._ar_requests[seq].inputs_embeds
 
-    def _pack_torch_embeds(self, seqs: list[Any], input_ids: Any) -> Any | None:
-        """Pack ``[sum(width), hidden]`` embeds when any scheduled row needs multimodal embeds."""
-        needs_embeds = any(
-            (embeds := self._ar_requests[seq].inputs_embeds) is not None
-            and seq.num_cached_tokens < embeds.shape[0]
-            for seq in seqs
-        )
-        if not needs_embeds:
-            return None
+    def embed_tokens(self, token_ids: Any) -> Any:
+        """Text embeddings in the backend's array framework."""
+        raise NotImplementedError("this model family does not embed text tokens on this path")
 
-        import torch
+    def custom_sampler(self, seqs: list[Any]) -> Any | None:
+        """Optional family sampler ``(logits, temperatures) -> token_ids``."""
+        return None
 
-        pieces = []
-        offset = 0
-        for sequence in seqs:
-            start = sequence.num_cached_tokens
-            width = sequence.num_scheduled_tokens
-            end = start + width
-            embeds = self._ar_requests[sequence].inputs_embeds
-            if embeds is None or start >= embeds.shape[0]:
-                pieces.append(self.embed_tokens_torch(input_ids[offset : offset + width]))
-            elif end <= embeds.shape[0]:
-                pieces.append(embeds[start:end])
-            else:
-                # A preempted multimodal sequence recomputes prompt embeds plus completion tokens.
-                prompt_end = embeds.shape[0]
-                tail_offset = offset + (prompt_end - start)
-                pieces.append(embeds[start:prompt_end])
-                pieces.append(self.embed_tokens_torch(input_ids[tail_offset : offset + width]))
-            offset += width
-        return torch.cat(pieces, dim=0)
+    def _make_state(self, request: Any) -> _ARSeqState:
+        """Per-sequence state object; families with extra fields override this."""
+        return _ARSeqState(request=request)
 
-    def _step_mlx(self, seqs: list[Any]) -> list[tuple[str, Any, _ARSeqState]]:
-        import mlx.core as mx
-
-        self._filter_mlx_cache()
-        is_prefill = seqs[0].is_prefill
-        self._runner.set_context(is_prefill=is_prefill)
-        input_ids, positions = (
-            self._runner.prepare_prefill(seqs) if is_prefill else self._runner.prepare_decode(seqs)
-        )
-        inputs_embeds = self._pack_mlx_embeds(mx, seqs) if is_prefill else None
-        temperatures = self._runner.prepare_sample(seqs)
-        logits = self._forward_step(input_ids, positions, is_prefill, inputs_embeds)
-        self._on_forward_mlx(seqs, is_prefill)
-        token_ids = self._sample_mlx(mx, seqs, logits, temperatures)
-        effective_ids = self._advance_states(
-            seqs, token_ids, is_prefill, logits, per_sequence_decode=False
-        )
-        if is_prefill:
-            self._mlx_cache_sequences.extend(seqs)
-        self._runner.reset_context()
-        self._scheduler.postprocess(seqs, effective_ids)
-        self._filter_mlx_cache()
-        return self._take_finished(seqs)
-
-    def _pack_mlx_embeds(self, mx: Any, seqs: list[Any]) -> Any | None:
-        """Left-pad ``[B, max_len, hidden]`` embeds when any prefill row has multimodal embeds."""
-        if all(self._ar_requests[seq].inputs_embeds is None for seq in seqs):
-            return None
-        if len(seqs) == 1:
-            return self._ar_requests[seqs[0]].inputs_embeds
-
-        max_len = max(len(sequence.token_ids) for sequence in seqs)
-        rows = []
-        for sequence in seqs:
-            embeds = self._ar_requests[sequence].inputs_embeds
-            if embeds is None:
-                ids = mx.array([list(sequence.token_ids)], dtype=mx.int32)
-                row = self.embed_tokens_mlx(ids)[0]
-            else:
-                row = embeds
-            pad = max_len - int(row.shape[0])
-            if pad > 0:
-                zeros = mx.zeros((pad, int(row.shape[1])), dtype=row.dtype)
-                row = mx.concatenate([zeros, row], axis=0)
-            rows.append(row)
-        return mx.stack(rows, axis=0)
-
-    def _filter_mlx_cache(self) -> None:
-        if not self._mlx_cache_sequences:
-            self._runner.filter_cache_rows([])
-            return
-        keep_indices = [
-            index
-            for index, sequence in enumerate(self._mlx_cache_sequences)
-            if sequence in self._scheduler.running
-        ]
-        if len(keep_indices) == len(self._mlx_cache_sequences):
-            return
-        self._runner.filter_cache_rows(keep_indices)
-        self._mlx_cache_sequences = [self._mlx_cache_sequences[index] for index in keep_indices]
-
-    def _advance_states(
+    def advance_states(
         self,
         seqs: list[Any],
         token_ids: list[int],
@@ -340,10 +223,10 @@ class ARStage(StageEngine):
         effective_ids: list[int] = []
         for position, (sequence, sampled_id) in enumerate(zip(seqs, token_ids, strict=True)):
             if sequence.num_cached_tokens + sequence.num_scheduled_tokens < sequence.num_tokens:
-                effective_ids.append(self._partial_chunk_token())
+                effective_ids.append(self.partial_chunk_token())
                 continue
             state = self._states[sequence]
-            effective = self._advance_token(
+            effective = self.advance_token(
                 sequence,
                 state,
                 sampled_id,
@@ -355,7 +238,7 @@ class ARStage(StageEngine):
             effective_ids.append(effective)
         return effective_ids
 
-    def _take_finished(self, seqs: list[Any]) -> list[tuple[str, Any, _ARSeqState]]:
+    def take_finished(self, seqs: list[Any]) -> list[tuple[str, Any, _ARSeqState]]:
         finished: list[tuple[str, Any, _ARSeqState]] = []
         for sequence in seqs:
             if not sequence.is_finished:
@@ -377,41 +260,16 @@ class ARStage(StageEngine):
         """Convert one finished sequence state into the stage output."""
         raise NotImplementedError
 
-    def embed_tokens_torch(self, token_ids: Any) -> Any:
-        """Text embeddings ``[N, hidden]`` for mixed/preempted torch steps."""
-        return self._runner.model.model.text_model.embed_tokens(token_ids)
-
-    def embed_tokens_mlx(self, token_ids: Any) -> Any:
-        """Text embeddings ``[1, T, hidden]`` for mixed MLX prefill steps."""
-        return self._runner.model.language_model.embed_tokens(token_ids)
-
     def _on_sequence_added(self, sequence: Any, request: ARRequest) -> None:
         pass
 
-    def _on_forward_torch(self, seqs: list[Any], is_prefill: bool) -> None:
+    def on_forward(self, seqs: list[Any], is_prefill: bool) -> None:
         pass
 
-    def _on_forward_mlx(self, seqs: list[Any], is_prefill: bool) -> None:
-        pass
-
-    def _sample_torch(self, seqs: list[Any], logits: Any, temperatures: Any) -> list[int]:
-        return self._runner.sample(
-            logits,
-            temperatures,
-            sampler=lambda rows, temps: _sample_torch_default(seqs, self._states, rows, temps),
-        ).tolist()
-
-    def _sample_mlx(self, mx: Any, seqs: list[Any], logits: Any, temperatures: Any) -> list[int]:
-        return self._runner.sample(
-            logits,
-            temperatures,
-            sampler=lambda rows, temps: _sample_mlx_default(mx, seqs, self._states, rows, temps),
-        ).tolist()
-
-    def _partial_chunk_token(self) -> int:
+    def partial_chunk_token(self) -> int:
         return 0
 
-    def _advance_token(
+    def advance_token(
         self,
         sequence: Any,
         state: _ARSeqState,
@@ -435,5 +293,4 @@ __all__ = [
     "ARRequest",
     "ARStage",
     "_ARSeqState",
-    "_GREEDY_TEMPERATURE",
 ]

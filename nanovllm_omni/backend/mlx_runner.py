@@ -19,35 +19,6 @@ from typing import Any
 from .mlx_runner_base import MlxRunnerBase
 
 
-class _BridgeRecorder:
-    """A plain holder for the bridge rows; not an array framework module."""
-
-    def __init__(self) -> None:
-        self.rows: Any = None
-
-
-def _bridge_layer_index(model: Any) -> int:
-    """Which transformer layer the talker's bridge comes from.
-
-    The vendor default is ``num_hidden_layers // 2 - 1`` (3 for this
-    checkpoint); the fork reads ``bridge_layer`` from its config with the
-    same fallback. A converted model that carries the key wins.
-    """
-    args = getattr(model, "args", None)
-    config = getattr(model, "config", None)
-    for holder in (args, config):
-        if holder is None:
-            continue
-        value = getattr(holder, "bridge_layer", None)
-        if value is None and isinstance(holder, dict):
-            value = holder.get("bridge_layer")
-        if value is not None:
-            return int(value)
-    layers = getattr(getattr(model, "model", None), "layers", None)
-    count = len(layers) if layers is not None else 0
-    return count // 2 - 1
-
-
 @dataclass
 class MlxConfig:
     """Per-stage config for the MLX backend.
@@ -70,6 +41,50 @@ class MlxConfig:
     eos: int | None = None
 
 
+class MlxFamilyAdapter:
+    """Model-family hooks for the generic MLX runner.
+
+    A model family that needs a non-``mlx_lm`` loader, processor or forward
+    shape supplies a subclass; the backend still chooses the runner class
+    and builds it through ``make_stage_runner``.
+    """
+
+    owns_sample_key = True
+    accepts_inputs_embeds = False
+
+    def load(self, model_path: str) -> tuple[Any, Any]:
+        from ..serving.weights import load_mlx_lm
+
+        return load_mlx_lm(model_path)
+
+    def eos_id(self, config: MlxConfig, model: Any, tokenizer: Any) -> int | None:
+        if config.eos is not None:
+            return config.eos
+        return min(int(token) for token in tokenizer.eos_token_ids)
+
+    def cache_class(self) -> Any:
+        from mlx_lm.models.cache import BatchKVCache
+
+        return BatchKVCache
+
+    def layer_count(self, model: Any) -> int:
+        return len(model.layers)
+
+    def realize(self, model: Any) -> None:
+        from ..serving.weights import realize_once
+
+        realize_once(model)
+
+    def forward(
+        self,
+        model: Any,
+        input_ids: Any,
+        inputs_embeds: Any | None,
+        cache: Any,
+    ) -> Any:
+        return model(input_ids, cache=cache)
+
+
 class MlxStageRunner(MlxRunnerBase):
     """Runs AR steps on an ``mlx_lm`` model.
 
@@ -80,51 +95,35 @@ class MlxStageRunner(MlxRunnerBase):
     member finishes. A single sequence keeps the unpadded ``KVCache`` path.
     """
 
-    def __init__(self, model_class: type, config: MlxConfig) -> None:
+    def __init__(
+        self,
+        model_class: type,
+        config: MlxConfig,
+        family: MlxFamilyAdapter | None = None,
+    ) -> None:
         import mlx.core as mx
 
         self._mx = mx
-        self.config = config
         mx.set_default_device(getattr(mx, config.device))
-        from ..serving.weights import load_mlx_lm
+        self._family = family or MlxFamilyAdapter()
 
         # ``model_class`` is the torch factory contract; MLX picks the
         # architecture from ``config.json`` in the model directory.
         # Parameters stay mapped until the first forward (ADR 0029).
-        self._model, self.tokenizer = load_mlx_lm(config.model_path)
-        if config.eos is None:
-            config.eos = min(int(token) for token in self.tokenizer.eos_token_ids)
+        self._model, self.tokenizer = self._family.load(config.model_path)
+        eos = self._family.eos_id(config, self._model, self.tokenizer)
+        if eos is not None:
+            config.eos = eos
         self._model.set_dtype(getattr(mx, config.dtype))
-        self._cache: Any = None
+        super().__init__(self._model, config)
         self._rng: Any = None
-        self._left_padding: list[int] = [0]
-        self._bridge: Any = None
-        self._bridge_layer = _bridge_layer_index(self._model)
-        self._install_bridge_recorder()
+        self._owns_sample_key = self._family.owns_sample_key
 
-    def _install_bridge_recorder(self) -> None:
-        """Wrap the bridge layer so its output is recorded."""
-        body = getattr(self._model, "model", None)
-        layers = getattr(body, "layers", None)
-        if not layers or not 0 <= self._bridge_layer < len(layers):
-            return
-        from mlx import nn
+    def _batch_cache_cls(self) -> Any:
+        return self._family.cache_class()
 
-        recorder = _BridgeRecorder()
-        inner = layers[self._bridge_layer]
-
-        class _Recording(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.inner = inner
-
-            def __call__(self, x: Any, *args: Any, **kwargs: Any) -> Any:
-                out = inner(x, *args, **kwargs)
-                recorder.rows = out
-                return out
-
-        layers[self._bridge_layer] = _Recording()
-        self._bridge = recorder
+    def _cache_layer_count(self) -> int:
+        return self._family.layer_count(self._model)
 
     # -- execution ---------------------------------------------------------
 
@@ -136,10 +135,8 @@ class MlxStageRunner(MlxRunnerBase):
         inputs_embeds: Any | None = None,
     ) -> Any:
         """Run the model for one step; returns the last-position logits."""
-        from ..serving.weights import realize_once
-
-        realize_once(self._model)
-        if inputs_embeds is not None:
+        self._family.realize(self._model)
+        if inputs_embeds is not None and not self._family.accepts_inputs_embeds:
             raise NotImplementedError("the MLX backend has no inputs_embeds path")
         if is_prefill:
             num_rows = input_ids.shape[0]
@@ -148,65 +145,29 @@ class MlxStageRunner(MlxRunnerBase):
                     f"input_ids has {num_rows} rows, but left_padding has "
                     f"length {len(self._left_padding)}"
                 )
-            from mlx_lm.models.cache import BatchKVCache
-
-            new_cache = [BatchKVCache(self._left_padding) for _ in range(len(self._model.layers))]
-            logits = self._model(input_ids, cache=new_cache)
-            if self._cache is None:
-                self._cache = new_cache
-            else:
-                for cached_layer, new_layer in zip(self._cache, new_cache, strict=True):
-                    cached_layer.extend(new_layer)
+            new_cache = self._new_batch_cache()
+            logits = self._family.forward(self._model, input_ids, inputs_embeds, new_cache)
+            self._adopt_prefill_cache(new_cache)
             return logits[:, -1, :]
         if self._cache is None:
             # A decode step without a prefill would feed one token into an
             # empty cache and return plausible-looking garbage.
             raise RuntimeError("the MLX backend needs a prefill before its first decode step")
         # MLX's cache carries the RoPE offset, so ``positions`` is not consumed.
-        logits = self._model(input_ids, cache=self._cache)
+        logits = self._family.forward(self._model, input_ids, inputs_embeds, self._cache)
         return logits[:, -1, :]
 
-    def filter_cache_rows(self, batch_indices: list[int]) -> None:
-        """Keep the cache rows for the still-running sequences."""
-        if self._cache is None:
-            return
-        if not batch_indices:
-            self._cache = None
-            return
-        for cache in self._cache:
-            cache.filter(batch_indices)
+    def forward_full_sequence(self, token_ids: list[int]) -> None:
+        """Run one unpadded full sequence against a fresh cache.
 
-    def recapture_bridge(self, token_ids: list[int]) -> Any:
-        """One full-sequence prefill, returning the bridge rows ``[T, hidden]``.
-
-        The decode loop forwards one token per step against the paged cache,
-        but the vendor runs full-sequence attention every step. The rows are
-        not bit-equal and the talker cross-attends to them, so the bridge
-        comes from this re-run instead.
-
-        The prefill uses a fresh cache, so the running decode state in
-        ``self._cache`` is untouched.
+        The running decode cache in ``self._cache`` is untouched. Families
+        that need the intermediate hidden states can wrap a model layer.
         """
-        from mlx_lm.models.cache import BatchKVCache
-
         if not token_ids:
-            return None
-        cache = [BatchKVCache([0]) for _ in range(len(self._model.layers))]
+            return
+        cache = self._new_batch_cache([0])
         ids = self._mx.array([list(token_ids)], dtype=self._mx.int32)
-        self._model(ids, cache=cache)
-        rows = self.bridge_hidden()
-        if rows is None:
-            return None
-        return rows[0]
-
-    def bridge_hidden(self) -> Any:
-        """The thinker's bridge rows, ``[B, T, hidden]``; ``None`` before the first forward.
-
-        The vendor takes the hidden states after layer ``bridge_layer`` and
-        before the final norm -- that is what the talker consumes, so the
-        recorder wraps that one layer instead of the model's output.
-        """
-        return self._bridge.rows if self._bridge is not None else None
+        self._family.forward(self._model, ids, None, cache)
 
 
 @dataclass
@@ -258,7 +219,7 @@ def _make_sampler(mx: Any, sequences: list[Any], samplings: list[Any], keys: lis
     """
 
     def sampler(logits: Any, temperatures: Any) -> Any:
-        from nanovllm_omni.engine.sampling import filter_logits_mlx
+        from nanovllm_omni.backend.sampling import filter_logits_mlx
 
         tokens = []
         for index, (sequence, sampling) in enumerate(zip(sequences, samplings, strict=True)):

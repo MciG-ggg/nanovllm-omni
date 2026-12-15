@@ -2,7 +2,7 @@
 
 Every method here forwards to the fork's ``ModelRunner`` / ``Sampler``.
 This file decides only what the backend *says* it can do: the fork's KV
-cache is paged, so ``dense_kv`` is false.
+cache is paged, so ``paged_kv`` is true.
 
 Selecting this backend must leave the pipeline byte-identical to the
 pre-backend code path: the fork's config, sampler and KV pool are the
@@ -43,7 +43,7 @@ class TorchBackend:
 
     def make_config(self, model_path: str, **kwargs: Any) -> Any:
         """Build the fork ``Config`` for one stage."""
-        from ..engine.stage_runner import get_stage_config
+        from .torch_runner import get_stage_config
 
         # The fork Config has no ``device`` field; ModelRunner selects CUDA
         # during initialization, so discard this backend option here.
@@ -56,9 +56,11 @@ class TorchBackend:
             config.num_blocks = blocks_per_sequence * config.max_num_seqs
         return config
 
-    def make_stage_runner(self, model_class: type, config: Any) -> Any:
+    def make_stage_runner(self, model_class: type, config: Any, **kwargs: Any) -> Any:
         """Build the fork-backed runner for one stage."""
-        from ..engine.stage_runner import StageRunner
+        from .torch_runner import StageRunner
+
+        del kwargs
 
         if self.device == "npu":
             from .device import disable_dynamo_for_device
@@ -68,6 +70,12 @@ class TorchBackend:
             config.enforce_eager = True
             return StageRunner(model_class=model_class, config=config, device=self.device)
         return StageRunner(model_class=model_class, config=config)
+
+    def make_ar_execution(self) -> Any:
+        """Paged mix-batch steps on the torch track."""
+        from .ar_execution import PagedARExecution
+
+        return PagedARExecution(mixed_batch=True)
 
 
 __all__ = ["TorchBackend"]

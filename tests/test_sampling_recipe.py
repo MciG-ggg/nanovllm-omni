@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from nanovllm_omni.engine.sampling import filter_logits
+from nanovllm_omni.backend.sampling import filter_logits
 
 _TOKEN_IDS = [3, 7, 7, 11, 60, 3, 0]
 
@@ -115,7 +115,7 @@ def test_filter_matches_mlx_recipe(temperature, penalty, top_p, token_ids) -> No
 def test_torch_and_mlx_paths_match_elementwise() -> None:
     torch = pytest.importorskip("torch")
     mx = pytest.importorskip("mlx.core")
-    from nanovllm_omni.engine.sampling import filter_logits_mlx, filter_logits_torch
+    from nanovllm_omni.backend.sampling import filter_logits_mlx, filter_logits_torch
 
     logits = _logits()
     kwargs = {
@@ -174,7 +174,7 @@ def _track_outputs(
     """CPU, MLX, and MPS when present. Each value is a float32 filter result."""
     torch = pytest.importorskip("torch")
     mx = pytest.importorskip("mlx.core")
-    from nanovllm_omni.engine.sampling import filter_logits_mlx, filter_logits_torch
+    from nanovllm_omni.backend.sampling import filter_logits_mlx, filter_logits_torch
 
     cpu = filter_logits_torch(torch.tensor(logits), token_ids, **kwargs)
     assert cpu.dtype == torch.float32

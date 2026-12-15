@@ -12,9 +12,9 @@ from pathlib import Path
 
 import pytest
 
+from nanovllm_omni.backend import torch_runner as stage_runner
 from nanovllm_omni.backend.device import default_torch_device, disable_dynamo_for_device
 from nanovllm_omni.backend.torch_backend import TorchBackend
-from nanovllm_omni.engine import stage_runner
 
 REPO = Path(__file__).resolve().parents[1]
 

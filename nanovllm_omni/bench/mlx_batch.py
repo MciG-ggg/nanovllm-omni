@@ -131,9 +131,13 @@ def _measure_ragged(
 
 
 def _smolvlm() -> None:
-    from nanovllm_omni.models.smolvlm.vlm_mlx import MlxVlmConfig, MlxVlmStageRunner, MlxVlmSupport
+    from nanovllm_omni.backend.mlx_backend import MlxBackend
+    from nanovllm_omni.backend.mlx_runner import MlxConfig
+    from nanovllm_omni.models.smolvlm.vlm_mlx import MlxVlmSupport, SmolVlmMlxFamily
 
-    runner = MlxVlmStageRunner(object, MlxVlmConfig(model_path=SMOLVLM))
+    runner = MlxBackend().make_stage_runner(
+        object, MlxConfig(model_path=SMOLVLM), family=SmolVlmMlxFamily()
+    )
     token_ids = MlxVlmSupport(runner).encode("Say hello.", [])[0][0].tolist()
     print("prompt_tokens", len(token_ids), "cache", "mlx_vlm.BatchKVCache", "sample", False)
     for batch in (1, 2, 4):
@@ -151,9 +155,13 @@ def _smolvlm() -> None:
 
 
 def _smolvlm_ragged() -> None:
-    from nanovllm_omni.models.smolvlm.vlm_mlx import MlxVlmConfig, MlxVlmStageRunner, MlxVlmSupport
+    from nanovllm_omni.backend.mlx_backend import MlxBackend
+    from nanovllm_omni.backend.mlx_runner import MlxConfig
+    from nanovllm_omni.models.smolvlm.vlm_mlx import MlxVlmSupport, SmolVlmMlxFamily
 
-    runner = MlxVlmStageRunner(object, MlxVlmConfig(model_path=SMOLVLM))
+    runner = MlxBackend().make_stage_runner(
+        object, MlxConfig(model_path=SMOLVLM), family=SmolVlmMlxFamily()
+    )
     support = MlxVlmSupport(runner)
     encoded = [support.encode(text, [])[0][0].tolist() for text in PROMPTS]
     _measure_ragged(runner, encoded, (1, 2, 4, 8), "mlx_vlm.BatchKVCache")
@@ -194,10 +202,14 @@ def _vlm_mem() -> None:
     import mlx.core as mx
     from mlx.utils import tree_flatten
 
-    from nanovllm_omni.models.smolvlm.vlm_mlx import MlxVlmConfig, MlxVlmStageRunner
+    from nanovllm_omni.backend.mlx_backend import MlxBackend
+    from nanovllm_omni.backend.mlx_runner import MlxConfig
+    from nanovllm_omni.models.smolvlm.vlm_mlx import SmolVlmMlxFamily
 
     base = mx.get_active_memory()
-    runner = MlxVlmStageRunner(object, MlxVlmConfig(model_path=SMOLVLM))
+    runner = MlxBackend().make_stage_runner(
+        object, MlxConfig(model_path=SMOLVLM), family=SmolVlmMlxFamily()
+    )
     token_ids = mx.array([[128000, 100, 200, 300]], dtype=mx.int32)
     runner._left_padding = [0]
     runner._cache = None

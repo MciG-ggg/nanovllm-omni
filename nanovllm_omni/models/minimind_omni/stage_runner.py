@@ -11,6 +11,17 @@ from nanovllm_omni.engine.ar_stage import ARRequest, ARStage, _ARSeqState
 from .bridge import recapture_bridge_minimind
 
 
+@dataclass
+class ThinkerSeqState(_ARSeqState):
+    """MiniMind-only per-sequence state on top of the engine's base fields."""
+
+    bridge_hidden: Any = None
+    text_state: Any = None
+    text_finished: bool = False
+    emitted_filler: bool = False
+    content_len: int | None = None
+
+
 @dataclass(frozen=True)
 class ThinkerDecode:
     """Per-request inputs for one thinker decode."""
@@ -42,13 +53,13 @@ class _MlxSampling:
     seed: int | None = None
 
 
-def _sampler_with_rp(scheduled: list[Any], states: dict[Any, _ARSeqState]) -> Any:
+def sampler_with_rp(scheduled: list[Any], states: dict[Any, _ARSeqState]) -> Any:
     """Vendor sampler for one CUDA step: last row, penalty, top-p, multinomial."""
 
     def sampler(logits: Any, temperatures: Any) -> Any:
         import torch
 
-        from nanovllm_omni.engine.sampling import filter_logits_torch
+        from nanovllm_omni.backend.sampling import filter_logits_torch
 
         sampled = []
         for position, sequence in enumerate(scheduled):
@@ -75,7 +86,7 @@ def _sampler_with_rp(scheduled: list[Any], states: dict[Any, _ARSeqState]) -> An
     return sampler
 
 
-def _collect_bridge_torch(runner: Any, seqs: list[Any], states: dict[Any, _ARSeqState]) -> None:
+def collect_bridge_torch(runner: Any, seqs: list[Any], states: dict[Any, _ARSeqState]) -> None:
     """Append this step's packed bridge rows (``num_scheduled_tokens`` per sequence)."""
     import torch
 
@@ -92,7 +103,7 @@ def _collect_bridge_torch(runner: Any, seqs: list[Any], states: dict[Any, _ARSeq
         offset += width
 
 
-def _advance_thinker_token(
+def advance_thinker_token(
     sequence: Any,
     state: _ARSeqState,
     sampled_id: int,
@@ -135,7 +146,7 @@ def _advance_thinker_token(
     return effective
 
 
-def _build_thinker_decoded(runner: Any, state: _ARSeqState, mlx_helper: Any) -> ThinkerDecoded:
+def build_thinker_decoded(runner: Any, state: _ARSeqState, mlx_helper: Any) -> ThinkerDecoded:
     """Re-capture full-sequence bridge rows and package ``ThinkerDecoded``."""
     full_ids = list(state.request.token_ids) + list(state.generated)
     if mlx_helper is not None:
@@ -149,7 +160,7 @@ def _build_thinker_decoded(runner: Any, state: _ARSeqState, mlx_helper: Any) -> 
     )
 
 
-def _as_ar_request(request: ThinkerDecode) -> ARRequest:
+def as_ar_request(request: ThinkerDecode) -> ARRequest:
     return ARRequest(
         token_ids=request.token_ids,
         max_tokens=request.max_tokens,
@@ -161,7 +172,7 @@ def _as_ar_request(request: ThinkerDecode) -> ARRequest:
     )
 
 
-def _track_mlx_thinker(mlx_helper: Any, sequence: Any, request: ThinkerDecode) -> None:
+def track_mlx_thinker(mlx_helper: Any, sequence: Any, request: ThinkerDecode) -> None:
     if mlx_helper is None:
         return
     mlx_helper.track(
@@ -202,11 +213,17 @@ class ThinkerDecodeSession(ARStage):
             eos_id = getattr(stage_runner.config, "eos", None)
         if eos_id is None and self._mlx is not None:
             eos_id = self._mlx.eos_id(stage_runner)
-        self._init_ar(stage_runner, backend=backend, eos_id=eos_id)
+        from nanovllm_omni.backend import get_backend
+
+        self._init_ar(
+            stage_runner,
+            execution=get_backend(backend).make_ar_execution(),
+            eos_id=eos_id,
+        )
 
     def add(self, request: ThinkerDecode, request_id: str) -> None:
         """Queue one ``ThinkerDecode``; it joins the batch on the next step."""
-        self.enqueue_ar(_as_ar_request(request), request_id, state_request=request)
+        self.enqueue_ar(as_ar_request(request), request_id, state_request=request)
 
     def step(self) -> list[tuple[str, ThinkerDecode, ThinkerDecoded]]:
         """Run one ``ARStage`` round and return finished ``(id, request, decoded)``."""
@@ -218,42 +235,41 @@ class ThinkerDecodeSession(ARStage):
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
         return [
-            (request_id, request, _build_thinker_decoded(self._runner, state, self._mlx))
+            (request_id, request, build_thinker_decoded(self._runner, state, self._mlx))
             for request_id, request, state in self.step_ar()
         ]
 
+    def _make_state(self, request: Any) -> ThinkerSeqState:
+        return ThinkerSeqState(request=request)
+
     def _on_sequence_added(self, sequence: Any, request: ARRequest) -> None:
-        _track_mlx_thinker(self._mlx, sequence, request.extra)
+        track_mlx_thinker(self._mlx, sequence, request.extra)
 
-    def _on_forward_torch(self, seqs: list[Any], is_prefill: bool) -> None:
-        _collect_bridge_torch(self._runner, seqs, self._states)
-
-    def _on_forward_mlx(self, seqs: list[Any], is_prefill: bool) -> None:
+    def on_forward(self, seqs: list[Any], is_prefill: bool) -> None:
         if self._mlx is not None:
             self._mlx.collect_bridge(seqs, is_prefill, self._states)
+        else:
+            collect_bridge_torch(self._runner, seqs, self._states)
 
-    def _sample_torch(self, seqs: list[Any], logits: Any, temperatures: Any) -> list[int]:
-        return self._runner.sample(
-            logits, temperatures, sampler=_sampler_with_rp(seqs, self._states)
-        ).tolist()
+    def custom_sampler(self, seqs: list[Any]) -> Any | None:
+        if self._mlx is not None:
+            return self._mlx.make_sampler(seqs)
+        return sampler_with_rp(seqs, self._states)
 
-    def _sample_mlx(self, mx: Any, seqs: list[Any], logits: Any, temperatures: Any) -> list[int]:
-        return self._mlx.sample(seqs, logits, temperatures)
-
-    def _partial_chunk_token(self) -> int:
+    def partial_chunk_token(self) -> int:
         return self._pad_token
 
-    def _advance_token(
+    def advance_token(
         self,
         sequence: Any,
-        state: _ARSeqState,
+        state: ThinkerSeqState,
         sampled_id: int,
         position: int,
         is_prefill: bool,
         logits: Any,
         per_sequence_decode: bool,
     ) -> int:
-        return _advance_thinker_token(
+        return advance_thinker_token(
             sequence,
             state,
             sampled_id,

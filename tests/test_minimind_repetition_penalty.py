@@ -18,7 +18,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from nanovllm_omni.engine.sampling import apply_repetition_penalty  # noqa: E402
+from nanovllm_omni.backend.sampling import apply_repetition_penalty  # noqa: E402
 
 # A history that repeats tokens: the set() must divide each one exactly once.
 _HISTORY = [3, 7, 7, 11, 60, 3, 0]

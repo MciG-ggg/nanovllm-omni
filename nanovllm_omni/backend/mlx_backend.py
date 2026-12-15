@@ -37,7 +37,13 @@ class MlxBackend:
 
     @property
     def capabilities(self) -> BackendCapabilities:
-        return BackendCapabilities(dense_kv=True)
+        return BackendCapabilities(
+            paged_kv=False,
+            process_group=False,
+            graph_capture=False,
+            device_kwarg=False,
+            array_framework="mlx",
+        )
 
     def make_config(self, model_path: str, **kwargs: Any) -> MlxConfig:
         # These shared stage kwargs belong to CUDA; MLX uses one device,
@@ -60,8 +66,16 @@ class MlxBackend:
             raise ValueError(f"unsupported MLX config kwargs: {', '.join(sorted(kwargs))}")
         return config
 
-    def make_stage_runner(self, model_class: type, config: Any) -> MlxStageRunner:
-        return MlxStageRunner(model_class=model_class, config=config)
+    def make_stage_runner(
+        self, model_class: type, config: Any, *, family: Any = None
+    ) -> MlxStageRunner:
+        return MlxStageRunner(model_class=model_class, config=config, family=family)
+
+    def make_ar_execution(self) -> Any:
+        """One dense left-padded batch per step."""
+        from .ar_execution import DenseARExecution
+
+        return DenseARExecution()
 
 
 __all__ = [

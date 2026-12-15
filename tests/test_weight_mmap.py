@@ -43,10 +43,14 @@ def test_text_prefill_leaves_the_vision_tower_mapped() -> None:
     from mlx_vlm.models.cache import BatchKVCache
     from mlx_vlm.utils import load as mlx_vlm_load
 
-    from nanovllm_omni.models.smolvlm.vlm_mlx import MlxVlmConfig, MlxVlmStageRunner
+    from nanovllm_omni.backend.mlx_backend import MlxBackend
+    from nanovllm_omni.backend.mlx_runner import MlxConfig
+    from nanovllm_omni.models.smolvlm.vlm_mlx import SmolVlmMlxFamily
 
     base = mx.get_active_memory()
-    runner = MlxVlmStageRunner(object, MlxVlmConfig(model_path=SMOLVLM))
+    runner = MlxBackend().make_stage_runner(
+        object, MlxConfig(model_path=SMOLVLM), family=SmolVlmMlxFamily()
+    )
     token_ids = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
     runner._left_padding = [0]
     runner._cache = None

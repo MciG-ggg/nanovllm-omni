@@ -17,117 +17,65 @@ importable on a machine without MLX.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
-from ...backend.mlx_runner_base import MlxRunnerBase
+from ...backend.mlx_runner import MlxFamilyAdapter
 
 
-@dataclass
-class MlxVlmConfig:
-    """Per-stage config for the MLX VLM backend.
+class SmolVlmMlxFamily(MlxFamilyAdapter):
+    """SmolVLM's MLX loader, cache and vision-prefill hooks."""
 
-    The scheduler knobs (``max_num_seqs`` ... ``num_kvcache_blocks``) are
-    what the fork ``Scheduler`` reads; MLX keeps one dense KV cache, so
-    the block table is bookkeeping only. ``eos`` is filled in by the
-    runner, which is the first thing to see the tokenizer.
-    """
+    # ``MlxVlmSupport.seed`` seeds the process-global MLX stream.
+    owns_sample_key = False
+    accepts_inputs_embeds = True
 
-    model_path: str
-    dtype: str = "float16"
-    device: str = "gpu"
-    enforce_eager: bool = True
-    max_capture_bs: int = 1
-    graph_max_seq_len: int = 2048
-    max_num_seqs: int = 1
-    max_num_batched_tokens: int = 16384
-    eos: int | None = None
-    kvcache_block_size: int = 256
-    num_kvcache_blocks: int = 64
-
-
-class MlxVlmStageRunner(MlxRunnerBase):
-    """Dense left-padded SmolVLM steps. Mask path: ``docs/dev/mlx-track.md`` Gotchas."""
-
-    def __init__(self, model_class: type, config: MlxVlmConfig) -> None:
-        import mlx.core as mx
-
-        self._mx = mx
-        self.config = config
-        mx.set_default_device(getattr(mx, config.device))
+    def load(self, model_path: str) -> tuple[Any, Any]:
         from ...serving.weights import load_mlx_vlm
 
-        # ``model_class`` is the torch factory contract; MLX picks the
-        # architecture from ``config.json`` in the model directory.
         # Parameters stay mapped until the first forward (ADR 0029).
-        self._model, self.processor = load_mlx_vlm(config.model_path)
-        self._model.set_dtype(getattr(mx, config.dtype))
+        return load_mlx_vlm(model_path)
+
+    def eos_id(self, config: Any, model: Any, tokenizer: Any) -> int | None:
         # The fork Scheduler stops on ``config.eos``; only the tokenizer
         # knows it, and the runner is what loads the tokenizer.
-        self.config.eos = self.processor.tokenizer.eos_token_id
-        self._cache: Any = None
-        self._left_padding = [0]
-        # ``MlxVlmSupport.seed`` seeds the process-global MLX stream.
-        self._owns_sample_key = False
+        return tokenizer.tokenizer.eos_token_id
+
+    def cache_class(self) -> Any:
+        from mlx_vlm.models.cache import BatchKVCache
+
+        return BatchKVCache
+
+    def layer_count(self, model: Any) -> int:
+        return len(model.language_model.layers)
+
+    def realize(self, model: Any) -> None:
+        from ...serving.weights import realize_once
+
+        # ``Model.parameters()`` includes the vision tower, which this step
+        # does not read (ADR 0029).
+        realize_once(model.language_model)
 
     def forward(
         self,
+        model: Any,
         input_ids: Any,
-        positions: Any,
-        is_prefill: bool,
-        inputs_embeds: Any | None = None,
+        inputs_embeds: Any | None,
+        cache: Any,
     ) -> Any:
-        """Run one dense step; returns the last-position logits ``[B, vocab]``."""
-        from ...serving.weights import realize_once
-
-        # ``Model.parameters()`` includes the vision tower, which this step does not read (ADR 0029).
-        realize_once(self._model.language_model)
-        if is_prefill:
-            num_rows = int(input_ids.shape[0])
-            if num_rows != len(self._left_padding):
-                raise ValueError(
-                    f"input_ids has {num_rows} rows, but left_padding has "
-                    f"length {len(self._left_padding)}"
-                )
-            from mlx_vlm.models.cache import BatchKVCache
-
-            new_cache = [
-                BatchKVCache(self._left_padding)
-                for _ in range(len(self._model.language_model.layers))
-            ]
-            outputs = self._language_forward(input_ids, inputs_embeds, new_cache)
-            if self._cache is None:
-                self._cache = new_cache
-            else:
-                for cached_layer, new_layer in zip(self._cache, new_cache, strict=True):
-                    cached_layer.extend(new_layer)
-            return outputs.logits[:, -1, :]
-        if self._cache is None:
-            raise RuntimeError("the MLX VLM backend needs a prefill before its first decode step")
-        outputs = self._language_forward(input_ids, inputs_embeds, self._cache)
-        return outputs.logits[:, -1, :]
-
-    def filter_cache_rows(self, batch_indices: list[int]) -> None:
-        """Keep the cache rows for the still-running sequences."""
-        if self._cache is None:
-            return
-        if not batch_indices:
-            self._cache = None
-            return
-        for cache in self._cache:
-            cache.filter(batch_indices)
-
-    def _language_forward(self, input_ids: Any, inputs_embeds: Any | None, cache: Any) -> Any:
-        """The text decoder. Rank-2 embeds are one unpadded sequence."""
         if inputs_embeds is None:
-            return self._model.language_model(input_ids, cache=cache)
+            return model.language_model(input_ids, cache=cache).logits
         if inputs_embeds.ndim == 2:
             if int(input_ids.shape[0]) != 1:
                 raise ValueError(
                     "a rank-2 inputs_embeds is one sequence; pass [B, T, H] for a batch"
                 )
-            inputs_embeds = self._mx.expand_dims(inputs_embeds, 0)
-        return self._model.language_model(input_ids, inputs_embeds=inputs_embeds, cache=cache)
+            import mlx.core as mx
+
+            inputs_embeds = mx.expand_dims(inputs_embeds, 0)
+        return model.language_model(input_ids, inputs_embeds=inputs_embeds, cache=cache).logits
+
+    def make_support(self, runner: Any) -> MlxVlmSupport:
+        return MlxVlmSupport(runner)
 
 
 class MlxVlmSupport:
@@ -137,9 +85,9 @@ class MlxVlmSupport:
     placeholder into the patch tokens and returns ``mx.array`` values.
     """
 
-    def __init__(self, runner: MlxVlmStageRunner) -> None:
+    def __init__(self, runner: Any) -> None:
         self._model = runner.model
-        self.processor = runner.processor
+        self.processor = runner.tokenizer
         self.image_token_id = self._model.config.image_token_index
         self.eos_token_id = runner.config.eos
 
@@ -181,7 +129,6 @@ class MlxVlmSupport:
 
 
 __all__ = [
-    "MlxVlmConfig",
-    "MlxVlmStageRunner",
+    "SmolVlmMlxFamily",
     "MlxVlmSupport",
 ]

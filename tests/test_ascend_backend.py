@@ -26,7 +26,8 @@ def test_ascend_capabilities() -> None:
     assert backend.name == "ascend"
     assert backend.device == "npu"
     assert backend.dtype == "bfloat16"
-    assert backend.capabilities.dense_kv is False
+    assert backend.capabilities.paged_kv is True
+    assert backend.capabilities.graph_capture is False
 
 
 def test_default_backend_is_torch_without_npu() -> None:

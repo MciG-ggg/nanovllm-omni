@@ -190,9 +190,9 @@ def _payload(num_steps: int = NUM_STEPS) -> TalkerInputPayload:
 
 _RENDEZVOUS_PORT = 2333
 _RENDEZVOUS_WHERE = (
-    "nanovllm_omni/engine/stage_runner.py:95 and "
-    "third_party/nano-vllm/nanovllm/engine/model_runner.py:142 "
-    "hardcode tcp://localhost:2333 with no override"
+    "DEFAULT_RENDEZVOUS_URL is tcp://localhost:2333 "
+    "(third_party/nano-vllm/nanovllm/utils/dist_env.py); "
+    "set NANOVLLM_RENDEZVOUS_URL to override"
 )
 
 

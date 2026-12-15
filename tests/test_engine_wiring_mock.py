@@ -15,13 +15,13 @@ import pytest
 def _get_stage_runner():
     """Lazy import — only runs inside test functions, not at collection time.
 
-    ``StageRunner`` lives in ``nanovllm_omni.engine.stage_runner``
+    ``StageRunner`` lives in ``nanovllm_omni.backend.torch_runner``
     (canonical home; the historical re-exports through ``_engine`` were removed
     in review Step 1, and ``_engine`` itself was renamed to ``stage`` in the
     following refactor).
     """
     try:
-        from nanovllm_omni.engine.stage_runner import StageRunner
+        from nanovllm_omni.backend.torch_runner import StageRunner
 
         return StageRunner
     except Exception:

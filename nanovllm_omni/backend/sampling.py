@@ -1,4 +1,4 @@
-"""Shared text-token logit filter: temperature, repetition penalty, then top-p.
+"""Shared text-token logit filters and default AR samplers for both frameworks.
 
 ``filter_logits`` is a float64 numpy reference, not the device contract.
 Torch and MLX run ``exp`` / ``sum`` / ``cumsum`` in float32 on the logit
@@ -15,9 +15,14 @@ uses 0.85. The device sort follows ``np.argsort(-x, kind="stable")``.
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import numpy as np
+
+# The fork rejects temperature <= 1e-10. Below this threshold a request is
+# greedy and must not touch the RNG (bf16 ties would otherwise flip at random).
+_GREEDY_TEMPERATURE = 1e-10
 
 
 def apply_repetition_penalty(
@@ -174,3 +179,71 @@ def filter_logits_mlx(
     removed = mx.concatenate([mx.array([False]), cumulative[:-1] > limit])
     kept = mx.where(removed, mx.array(-mx.inf, dtype=mx.float32), ordered)
     return mx.put_along_axis(values, order, kept, axis=-1)
+
+
+def _sample_torch_default(
+    seqs: list[Any],
+    states: dict[Any, Any],
+    logits: Any,
+    temperatures: Any,
+) -> Any:
+    """Per-sequence greedy argmax or isolated-generator multinomial sampling."""
+    import torch
+
+    chosen = []
+    for position, sequence in enumerate(seqs):
+        state = states[sequence]
+        if state.request.temperature <= _GREEDY_TEMPERATURE:
+            chosen.append(logits[position : position + 1].argmax(dim=-1))
+            continue
+        if state.generator is None:
+            state.generator = torch.Generator(device=logits.device)
+            if state.request.seed is not None:
+                state.generator.manual_seed(int(state.request.seed))
+            else:
+                state.generator.manual_seed(
+                    int(torch.empty((), dtype=torch.int64).random_().item())
+                )
+        scaled = filter_logits_torch(
+            logits[position],
+            [],
+            temperature=float(temperatures[position]),
+            repetition_penalty=1.0,
+            top_p=float(getattr(state.request, "top_p", 1.0)),
+        )
+        probs = torch.softmax(scaled, dim=-1)
+        chosen.append(torch.multinomial(probs, 1, generator=state.generator).view(-1))
+    return torch.cat(chosen)
+
+
+def _sample_mlx_default(
+    mx: Any,
+    seqs: list[Any],
+    states: dict[Any, Any],
+    logits: Any,
+    temperatures: Any,
+) -> Any:
+    """Per-sequence greedy argmax or isolated-key categorical sampling on MLX."""
+    chosen: list[int] = []
+    for position, sequence in enumerate(seqs):
+        state = states[sequence]
+        if state.request.temperature <= _GREEDY_TEMPERATURE:
+            chosen.append(int(mx.argmax(logits[position], axis=-1).item()))
+            continue
+        if state.mlx_key is None:
+            seed = (
+                int(state.request.seed)
+                if state.request.seed is not None
+                else time.time_ns() % (2**31)
+            )
+            state.mlx_key = mx.random.key(seed)
+        state.mlx_key, subkey = mx.random.split(state.mlx_key)
+        scaled = filter_logits_mlx(
+            logits[position],
+            [],
+            temperature=float(temperatures[position]),
+            repetition_penalty=1.0,
+            top_p=float(getattr(state.request, "top_p", 1.0)),
+        )
+        chosen.append(int(mx.random.categorical(scaled, axis=-1, key=subkey).item()))
+    return mx.array(chosen, dtype=mx.int32)

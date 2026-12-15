@@ -14,7 +14,7 @@ import sys
 import pytest
 from transformers import AutoConfig
 
-from nanovllm_omni.engine.stage_runner import get_stage_config
+from nanovllm_omni.backend.torch_runner import get_stage_config
 from nanovllm_omni.models.minimind_omni.hf_config import (
     MiniMindOConfig,
     register_minimind_config,

@@ -57,7 +57,8 @@ def stage():
 def test_capabilities_are_the_mlx_ones() -> None:
     capabilities = get_backend("mlx").capabilities
 
-    assert capabilities.dense_kv is True
+    assert capabilities.paged_kv is False
+    assert capabilities.array_framework == "mlx"
 
 
 def test_the_mlx_backend_defaults_to_the_gpu() -> None:

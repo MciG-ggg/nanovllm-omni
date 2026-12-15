@@ -1,4 +1,4 @@
-"""Unified fork-AR engine adapter.
+"""Unified fork-AR engine adapter for the torch/ascend tracks.
 
 One file, one concept: the fork (``third_party/nano-vllm``)
 attention is the only AR backend in this project, so all AR plumbing
@@ -275,6 +275,59 @@ class StageRunner:
             input_ids, positions, is_prefill, inputs_embeds=inputs_embeds
         )
 
+    def forward_full_sequence(self, token_ids: list[int]) -> None:
+        """Run one full sequence with no paged-cache writes.
+
+        Bridge recapture re-runs the whole prompt while other sequences may
+        still be decoding. The paged cache is detached for the call so the
+        fork attention reads only this sequence's freshly computed K/V; the
+        fork skips ``store_kvcache`` when the cache tensors are empty.
+        """
+        import torch
+
+        if not token_ids:
+            return
+        model = self.model_runner.model
+        try:
+            device = next(model.parameters()).device
+        except (StopIteration, AttributeError):
+            device = torch.device("cpu")
+        n_total = len(token_ids)
+        caches = [
+            (module, module.k_cache, module.v_cache)
+            for module in model.modules()
+            if hasattr(module, "k_cache") and hasattr(module, "v_cache")
+        ]
+        empty = torch.tensor([])
+        self.set_context(
+            is_prefill=True,
+            cu_seqlens_q=torch.tensor([0, n_total], dtype=torch.int32, device=device),
+            cu_seqlens_k=torch.tensor([0, n_total], dtype=torch.int32, device=device),
+            max_seqlen_q=n_total,
+            max_seqlen_k=n_total,
+            slot_mapping=None,
+            context_lens=None,
+            block_tables=None,
+        )
+        for module, _, _ in caches:
+            module.k_cache = module.v_cache = empty
+            hook = getattr(module, "begin_stateless", None)
+            if hook is not None:
+                hook()
+        try:
+            with torch.no_grad():
+                input_ids = torch.tensor(token_ids, dtype=torch.int64, device=device)
+                positions = torch.arange(n_total, dtype=torch.int64, device=device)
+                model(input_ids, positions)
+        finally:
+            for module, k_cache, v_cache in caches:
+                module.k_cache = k_cache
+                module.v_cache = v_cache
+                hook = getattr(module, "end_stateless", None)
+                if hook is not None:
+                    hook()
+            self.reset_context()
+
     def prepare_prefill(self, seqs: list[Any]) -> tuple[Any, Any]:
         """Build the batch tensors for a prefill step."""
         return self.model_runner.prepare_prefill(seqs)
@@ -295,6 +348,10 @@ class StageRunner:
     def select_sample_logits(self, seqs: list[Any], logits: Any) -> Any:
         """One logits row per request (the last scheduled token)."""
         return self.model_runner.select_sample_logits(seqs, logits)
+
+    def filter_cache_rows(self, batch_indices: list[int]) -> None:
+        """Paged cache rows are owned by the scheduler; nothing to filter here."""
+        del batch_indices
 
     def prepare_sample(self, seqs: list[Any]) -> Any:
         """Build the per-sequence sampling parameters."""

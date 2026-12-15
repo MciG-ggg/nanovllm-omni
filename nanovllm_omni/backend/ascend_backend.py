@@ -33,11 +33,11 @@ class AscendBackend:
 
     @property
     def capabilities(self) -> BackendCapabilities:
-        return BackendCapabilities()
+        return BackendCapabilities(graph_capture=False, device_kwarg=False)
 
     def make_config(self, model_path: str, **kwargs: Any) -> Any:
         """Build the fork ``Config`` for one stage."""
-        from ..engine.stage_runner import get_stage_config
+        from .torch_runner import get_stage_config
 
         kwargs.pop("device", None)
         kwargs["dtype"] = self.dtype
@@ -49,9 +49,11 @@ class AscendBackend:
         config.num_blocks = blocks_per_sequence * config.max_num_seqs
         return config
 
-    def make_stage_runner(self, model_class: type, config: Any) -> Any:
+    def make_stage_runner(self, model_class: type, config: Any, **kwargs: Any) -> Any:
         """Build the fork-backed runner with Ascend attention bound in."""
         import torch_npu  # noqa: F401
+
+        del kwargs
 
         from .device import disable_dynamo_for_device
 
@@ -59,8 +61,8 @@ class AscendBackend:
         # PyPI triton lacks it, so the NPU path runs eager until that is
         # installed and verified.
         disable_dynamo_for_device(self.device)
-        from ..engine.stage_runner import StageRunner
         from .ascend_attention import AscendAttention, configure
+        from .torch_runner import StageRunner
 
         # CUDA graph capture is CUDA-only; the stage defaults it on.
         config.enforce_eager = True
@@ -73,6 +75,12 @@ class AscendBackend:
         )
         bound = functools.partial(model_class, attention_cls=AscendAttention)
         return StageRunner(model_class=bound, config=config, device=self.device)
+
+    def make_ar_execution(self) -> Any:
+        """The Ascend track keeps the two-phase schedule."""
+        from .ar_execution import PagedARExecution
+
+        return PagedARExecution(mixed_batch=False)
 
 
 __all__ = ["AscendBackend"]

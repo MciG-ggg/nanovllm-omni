@@ -180,14 +180,11 @@ def test_recapture_bridge_returns_only_the_sequence_rows() -> None:
     class _StageRunner:
         model = _Model()
 
+        def forward_full_sequence(self, token_ids):
+            self.model(torch.tensor(token_ids), None)
+
         def bridge_hidden(self):
             return buffer
-
-        def set_context(self, **kwargs):
-            self.context = kwargs
-
-        def reset_context(self):
-            self.context = None
 
     out = recapture_bridge_minimind(_StageRunner(), list(range(n_total)), torch.empty(0))
 

@@ -70,10 +70,13 @@ def _mlx_bridge(token_ids: list[int]) -> object:
     backend = get_backend("mlx", device="gpu", dtype="float16")
     config = backend.make_config(model_path=MLX_THINKER)
     runner = backend.make_stage_runner(model_class=None, config=config)
+    from nanovllm_omni.models.minimind_omni.mlx_decode import MlxDecode
+
+    decode = MlxDecode(runner)
     ids = mx.array([token_ids], dtype=mx.int32)
     runner.set_context(is_prefill=True)
     runner.forward(ids, mx.arange(len(token_ids))[None, :], True)
-    return runner.bridge_hidden()
+    return decode.bridge_hidden()
 
 
 def test_bridge_rows_match_the_vendor() -> None:

@@ -272,6 +272,15 @@ class AscendAttention(nn.Module):
         self._slot_caches: OrderedDict[int, tuple[torch.Tensor, torch.Tensor]] = OrderedDict()
         self._packed_k: torch.Tensor | None = None
         self._packed_v: torch.Tensor | None = None
+        self._stateless = False
+
+    def begin_stateless(self) -> None:
+        """Mark the next forward as a no-cache full-sequence recapture."""
+        self._stateless = True
+
+    def end_stateless(self) -> None:
+        """Return to the normal paged-cache path."""
+        self._stateless = False
 
     def _cache_for(self, key: int, q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         # One contiguous cache per sequence, keyed by its first block id.
@@ -319,13 +328,9 @@ class AscendAttention(nn.Module):
             raise NotImplementedError("chunked prefill is not wired on Ascend")
 
         # Warmup has no block table, so slot_mapping is empty. Recapture
-        # clears k_cache/v_cache and must not overwrite live sequence slots.
+        # marks the step stateless explicitly and must not write live slots.
         slots = context.slot_mapping
-        stateless = (
-            slots is None
-            or slots.numel() == 0
-            or (self.k_cache.numel() == 0 and bool(self._slot_caches))
-        )
+        stateless = self._stateless or slots is None or slots.numel() == 0
         if not stateless:
             offset = 0
             for length in q_lens:
@@ -351,7 +356,7 @@ class AscendAttention(nn.Module):
         return _sdpa_prefill(q, k, v, q_lens, kv_lens, self.num_heads, self.scale)
 
     def _decode(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, context) -> torch.Tensor:
-        if self.k_cache.numel() == 0 and bool(self._slot_caches):
+        if self._stateless:
             raise RuntimeError("stateless decode is not supported")
         block_tables = context.block_tables
         context_lens = context.context_lens

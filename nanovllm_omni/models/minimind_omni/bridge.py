@@ -23,53 +23,20 @@ def recapture_bridge_minimind(
     talker cross-attends to them — so re-run the full sequence once
     and take that bridge instead.
 
-    The re-run detaches the paged KV tensors first. A request can finish
-    while others are still decoding, and a prefill writes the KV it
-    computes; with the paged cache attached that write would land on
-    slots owned by the running sequences. With the cache detached the
-    attention uses the freshly computed K/V and writes nothing.
+    The re-run uses the runner's explicit stateless full-sequence forward:
+    a request can finish while others are still decoding, so the prefill
+    must not write into the paged cache slots those sequences own.
     """
-    import torch
-
     if not full_ids or bridge_hidden is None:
         return bridge_hidden
-    model = stage_runner.model
     n_total = len(full_ids)
-    dev = bridge_hidden.device
-    caches = [
-        (module, module.k_cache, module.v_cache)
-        for module in model.modules()
-        if hasattr(module, "k_cache") and hasattr(module, "v_cache")
-    ]
-    empty = torch.tensor([])
-    stage_runner.set_context(
-        is_prefill=True,
-        cu_seqlens_q=torch.tensor([0, n_total], dtype=torch.int32, device=dev),
-        cu_seqlens_k=torch.tensor([0, n_total], dtype=torch.int32, device=dev),
-        max_seqlen_q=n_total,
-        max_seqlen_k=n_total,
-        slot_mapping=torch.arange(n_total, dtype=torch.int32, device=dev),
-        context_lens=None,
-        block_tables=None,
-    )
-    try:
-        for module, _, _ in caches:
-            module.k_cache = module.v_cache = empty
-        with torch.no_grad():
-            _in = torch.tensor(full_ids, dtype=torch.int64, device=dev)
-            _pos = torch.arange(n_total, dtype=torch.int64, device=dev)
-            _ = model(_in, _pos)
-        _full_bridge = stage_runner.bridge_hidden()
-        if _full_bridge is not None:
-            # The buffer holds ``max_position`` rows; only the first
-            # ``n_total`` carry this sequence. The talker embeds every
-            # row it gets, so the trailing zero rows must not travel.
-            bridge_hidden = _full_bridge[:n_total].detach().to(dev).clone()
-    finally:
-        for module, k_cache, v_cache in caches:
-            module.k_cache = k_cache
-            module.v_cache = v_cache
-        stage_runner.reset_context()
+    device = bridge_hidden.device
+    stage_runner.forward_full_sequence(full_ids)
+    full_bridge = stage_runner.bridge_hidden()
+    if full_bridge is not None:
+        # The buffer holds ``max_position`` rows; only the first ``n_total``
+        # carry this sequence.
+        bridge_hidden = full_bridge[:n_total].detach().to(device).clone()
     return bridge_hidden
 
 

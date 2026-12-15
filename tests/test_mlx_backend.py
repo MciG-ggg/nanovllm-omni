@@ -18,8 +18,9 @@ import pytest
 from nanovllm_omni.backend import StageRunner as StageRunnerProtocol
 from nanovllm_omni.backend import mlx_runner
 from nanovllm_omni.backend.mlx_backend import MlxBackend
-from nanovllm_omni.backend.mlx_runner import MlxConfig, MlxStageRunner
+from nanovllm_omni.backend.mlx_runner import MlxConfig, MlxFamilyAdapter, MlxStageRunner
 from nanovllm_omni.models.minimind_omni.decode_mlx import decode_minimind_mlx
+from nanovllm_omni.models.minimind_omni.mlx_decode import MlxDecode
 from nanovllm_omni.models.minimind_omni.stage_runner import (
     ThinkerDecode,
     ThinkerDecodeSession,
@@ -112,8 +113,7 @@ def _fake_runner(monkeypatch: pytest.MonkeyPatch, config: MlxConfig) -> MlxStage
     runner._cache = None
     runner._rng = None
     runner._left_padding = [0]
-    runner._bridge = None
-    runner._bridge_layer = 0
+    runner._family = MlxFamilyAdapter()
     return runner
 
 
@@ -206,7 +206,7 @@ def test_mlx_decode_filters_finished_cache_rows_before_next_step(monkeypatch) ->
         recaptured.append(len(token_ids))
         return np.zeros((len(token_ids), 4), dtype=np.float32)
 
-    runner.recapture_bridge = fake_recapture
+    monkeypatch.setattr(MlxDecode, "recapture_bridge", lambda self, ids: fake_recapture(ids))
     results = decode_minimind_mlx(runner, requests)
 
     assert runner._model.forward_rows == [1, 1, 1, 3, 2, 1]
@@ -229,7 +229,7 @@ def test_mlx_recapture_bridge_leaves_the_running_cache_alone(monkeypatch) -> Non
     runner.forward(input_ids, positions, True)
     running_cache = runner._cache
 
-    runner.recapture_bridge([1, 2, 3, 4, 5, 6, 7])
+    MlxDecode(runner).recapture_bridge([1, 2, 3, 4, 5, 6, 7])
 
     assert runner._cache is running_cache
 
@@ -245,7 +245,11 @@ def _patch_sampler(monkeypatch) -> None:
 
 def test_mlx_session_extends_a_running_cache_when_a_request_joins(monkeypatch) -> None:
     runner = _fake_runner(monkeypatch, MlxConfig(model_path="unused", eos=99))
-    runner.recapture_bridge = lambda token_ids: np.zeros((len(token_ids), 4), dtype=np.float32)
+    monkeypatch.setattr(
+        MlxDecode,
+        "recapture_bridge",
+        lambda self, token_ids: np.zeros((len(token_ids), 4), dtype=np.float32),
+    )
     _patch_sampler(monkeypatch)
     session = ThinkerDecodeSession(runner, backend="mlx")
 
@@ -268,7 +272,11 @@ def test_mlx_session_extends_a_running_cache_when_a_request_joins(monkeypatch) -
 
 def test_mlx_session_returns_a_finished_request_before_the_slow_one(monkeypatch) -> None:
     runner = _fake_runner(monkeypatch, MlxConfig(model_path="unused", eos=99))
-    runner.recapture_bridge = lambda token_ids: np.zeros((len(token_ids), 4), dtype=np.float32)
+    monkeypatch.setattr(
+        MlxDecode,
+        "recapture_bridge",
+        lambda self, token_ids: np.zeros((len(token_ids), 4), dtype=np.float32),
+    )
     _patch_sampler(monkeypatch)
     session = ThinkerDecodeSession(runner, backend="mlx")
     session.add(ThinkerDecode([1, 2, 3], 1, 1.0, seed=1), "fast")

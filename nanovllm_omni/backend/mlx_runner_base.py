@@ -17,6 +17,43 @@ class MlxRunnerBase:
     _rng: Any = None
     _owns_sample_key: bool = True
 
+    def __init__(self, model: Any, config: Any) -> None:
+        self._model = model
+        self.config = config
+        self._cache: Any = None
+        self._left_padding: list[int] = [0]
+
+    def _batch_cache_cls(self) -> Any:
+        """The framework's ``BatchKVCache`` class."""
+        raise NotImplementedError
+
+    def _cache_layer_count(self) -> int:
+        """How many layers the dense cache spans."""
+        raise NotImplementedError
+
+    def _new_batch_cache(self, left_padding: list[int] | None = None) -> list[Any]:
+        cache_cls = self._batch_cache_cls()
+        padding = self._left_padding if left_padding is None else left_padding
+        return [cache_cls(padding) for _ in range(self._cache_layer_count())]
+
+    def _adopt_prefill_cache(self, new_cache: list[Any]) -> None:
+        """Keep the first prefill; later prefills append their rows."""
+        if self._cache is None:
+            self._cache = new_cache
+            return
+        for cached_layer, new_layer in zip(self._cache, new_cache, strict=True):
+            cached_layer.extend(new_layer)
+
+    def filter_cache_rows(self, batch_indices: list[int]) -> None:
+        """Keep the cache rows for the still-running sequences."""
+        if self._cache is None:
+            return
+        if not batch_indices:
+            self._cache = None
+            return
+        for cache in self._cache:
+            cache.filter(batch_indices)
+
     def prepare_prefill(self, seqs: list[Any]) -> tuple[Any, Any]:
         """Left-padded prompt ids for the batch, plus their positions."""
         lengths = [len(seq.token_ids) for seq in seqs]
@@ -35,6 +72,18 @@ class MlxRunnerBase:
         ids = self._mx.array([[seq.last_token] for seq in seqs], dtype=self._mx.int32)
         positions = self._mx.array([[len(seq.token_ids) - 1] for seq in seqs], dtype=self._mx.int32)
         return ids, positions
+
+    def prepare_step(self, seqs: list[Any]) -> tuple[Any, Any, bool]:
+        """Build one homogeneous prefill or decode batch."""
+        is_prefill = seqs[0].is_prefill
+        input_ids, positions = (
+            self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+        )
+        return input_ids, positions, is_prefill
+
+    def select_sample_logits(self, seqs: list[Any], logits: Any) -> Any:
+        """MLX dense steps already return one last-position logit row per sequence."""
+        return logits
 
     def prepare_sample(self, seqs: list[Any]) -> Any:
         """Per-sequence temperatures."""

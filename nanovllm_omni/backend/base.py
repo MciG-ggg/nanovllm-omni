@@ -28,8 +28,20 @@ from typing import Any, Protocol, runtime_checkable
 class BackendCapabilities:
     """What a backend can do. Stages read this instead of guessing."""
 
-    dense_kv: bool = False
-    """Whether the KV cache is one dense batch, not paged blocks."""
+    paged_kv: bool = True
+    """Whether the fork scheduler's block table owns the KV cache."""
+
+    process_group: bool = True
+    """Whether runner construction needs ``torch.distributed`` initialized."""
+
+    graph_capture: bool = True
+    """Whether CUDA graph capture is available on this backend."""
+
+    device_kwarg: bool = True
+    """Whether the stage's torch device string is meaningful to ``make_config``."""
+
+    array_framework: str = "torch"
+    """The array framework a family-specific runner needs (``torch`` or ``mlx``)."""
 
 
 @runtime_checkable
@@ -64,6 +76,18 @@ class StageRunner(Protocol):
 
     def prepare_decode(self, seqs: list[Any]) -> tuple[Any, Any]:
         """Build the batch tensors for a decode step."""
+
+    def prepare_step(self, seqs: list[Any]) -> tuple[Any, Any, bool]:
+        """Build one step for a possibly mixed batch.
+
+        Returns ``(input_ids, positions, is_prefill)``.
+        """
+
+    def select_sample_logits(self, seqs: list[Any], logits: Any) -> Any:
+        """One logits row per request from a mixed or dense step."""
+
+    def filter_cache_rows(self, batch_indices: list[int]) -> None:
+        """Drop dense cache rows for sequences no longer running."""
 
     def prepare_sample(self, seqs: list[Any]) -> Any:
         """Build the per-sequence sampling parameters (temperatures)."""
@@ -118,8 +142,15 @@ class Backend(Protocol):
         a framework's config class.
         """
 
-    def make_stage_runner(self, model_class: type, config: Any) -> StageRunner:
+    def make_stage_runner(self, model_class: type, config: Any, **kwargs: Any) -> StageRunner:
         """Build the runner that executes AR steps for one stage."""
+
+    def make_ar_execution(self) -> Any:
+        """Build the one-step executor matching this backend's KV layout.
+
+        The stage hands this object to ``ARStage`` so the stage never
+        branches on a backend name or probes the runner's attributes.
+        """
 
 
 __all__ = ["Backend", "BackendCapabilities", "StageRunner"]

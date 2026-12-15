@@ -88,7 +88,7 @@ class TalkerStage(StageEngine):
         from nanovllm_omni.backend import get_backend
 
         backend = get_backend(backend_name, dtype=dtype)
-        if backend.capabilities.dense_kv:
+        if backend.capabilities.array_framework == "mlx":
             from .talker_mlx_runner import MlxTalkerRunner
 
             checkpoint = getattr(self.args, "model", None)

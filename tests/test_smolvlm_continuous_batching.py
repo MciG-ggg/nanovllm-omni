@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from nanovllm_omni.backend.ar_execution import PagedARExecution
 from nanovllm_omni.config.params import OmniEngineArgs, SamplingParams
 from nanovllm_omni.engine.ar_stage import ARRequest, ARStage
 from nanovllm_omni.engine.stage_engine import StageEngine, StageRequest
@@ -130,9 +131,15 @@ class _FakeTorchRunner:
 class _DummyARStage(ARStage):
     """Minimal ``ARStage`` test harness driven directly by ``ARRequest``."""
 
-    def __init__(self, runner: _FakeTorchRunner, *, backend: str = "torch") -> None:
+    def __init__(
+        self, runner: _FakeTorchRunner, *, execution: PagedARExecution | None = None
+    ) -> None:
         super().__init__()
-        self._init_ar(runner, backend=backend, eos_id=runner.config.eos)
+        self._init_ar(
+            runner,
+            execution=execution or PagedARExecution(mixed_batch=True),
+            eos_id=runner.config.eos,
+        )
 
     def prepare_ar_request(self, payload: object, sampling: object) -> ARRequest:
         assert isinstance(payload, ARRequest)
@@ -140,6 +147,9 @@ class _DummyARStage(ARStage):
 
     def format_ar_output(self, request: object, state: object) -> list[int]:
         return list(state.generated)
+
+    def embed_tokens(self, token_ids):
+        return self._runner.model.model.text_model.embed_tokens(token_ids)
 
 
 def _drain(stage: ARStage) -> dict[str, list[int]]:
@@ -281,7 +291,7 @@ def test_preempted_image_request_recomputes_prompt_embeds_and_completion_tail() 
 
 def test_ascend_backend_stays_on_two_phase_schedule() -> None:
     runner = _FakeTorchRunner()
-    stage = _DummyARStage(runner, backend="ascend")
+    stage = _DummyARStage(runner, execution=PagedARExecution(mixed_batch=False))
     stage.add_request(StageRequest("a", ARRequest([1, 2, 3], max_tokens=3, temperature=0.0), None))
     stage.step()
     stage.add_request(StageRequest("b", ARRequest([7, 8], max_tokens=2, temperature=0.0), None))
@@ -312,7 +322,7 @@ def test_deploy_yaml_512_reaches_the_fork_sequence_limit() -> None:
         encode=lambda prompt, images: (torch.tensor([[1, 2]]), None),
         merged_embeddings=lambda ids, pixels: None,
     )
-    stage._init_ar(runner, backend="torch", eos_id=31)
+    stage._init_ar(runner, execution=PagedARExecution(mixed_batch=True), eos_id=31)
 
     prepared = stage.prepare_ar_request("fast", sampling)
     sequence = stage.enqueue_ar(prepared, "long")
@@ -348,7 +358,7 @@ def test_smolvlm_stage_incremental_step_joins_stops_and_drops_cleanly() -> None:
         ),
         merged_embeddings=lambda ids, pixels: None,
     )
-    stage._init_ar(runner, backend="torch", eos_id=31)
+    stage._init_ar(runner, execution=PagedARExecution(mixed_batch=True), eos_id=31)
 
     stage.add_request(StageRequest("fast", "fast", SamplingParams(temperature=0.0, max_tokens=2)))
     assert stage.step() == []

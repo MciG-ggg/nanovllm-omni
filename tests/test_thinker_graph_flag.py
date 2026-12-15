@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from nanovllm_omni.backend.ar_execution import PagedARExecution
 from nanovllm_omni.models.minimind_omni import stage as stage_mod
 
 
@@ -31,11 +32,18 @@ def _fake_backend(config: SimpleNamespace, captured: dict | None = None) -> Simp
 
     return SimpleNamespace(
         name="torch",
-        capabilities=SimpleNamespace(dense_kv=False),
+        capabilities=SimpleNamespace(
+            paged_kv=True,
+            process_group=False,
+            graph_capture=True,
+            device_kwarg=False,
+            array_framework="torch",
+        ),
         make_config=make_config,
         make_stage_runner=lambda model_class, config: SimpleNamespace(
             model_class=model_class, config=config
         ),
+        make_ar_execution=lambda: PagedARExecution(mixed_batch=True),
     )
 
 

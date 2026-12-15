@@ -283,5 +283,12 @@ CI 是唯一的跨机器闸门。之前它对 MLX 轨完全瞎着。
 - 出厂 yaml 的 `max_num_seqs` 仍是 1。yaml 没改。
 
 技术债只登记：`tcp://localhost:2333` 在 `nanovllm_omni/engine/stage_runner.py` 与
- `third_party/nano-vllm/nanovllm/engine/model_runner.py` 两处写死；
- `batch_gate` 持锁加上 `engine.generate` 同步等，HTTP 还不是 step 级 admit。
+ `third_party/nano-vllm/nanovllm/engine/model_runner.py` 两处写死。
+
+**2026-12-15 更新**：原先登记的第二条技术债（`batch_gate` 持锁 + `engine.generate` 同步等、
+HTTP 还不是 step 级 admit）**已解决**——`BatchGate` 删除，控制面收敛成单一 engine loop
+（`2c91246`：`nanovllm_omni/engine/executor.py` 的 `PipelineExecutor._engine_loop` 独占
+`PipelineRunner`，per-request `Future` 交付），HTTP 请求进同一个 executor 输入队列、由调度器
+每步 admit；攒批等待改由 `nanovllm_omni/engine/admission.py` 的 `ar_prefill_admission_*`
+三个旋钮控制（默认全 0 = 关）。对照写法见
+`docs/dev/continuous-batching-vs-upstream.md` 的「控制面」小节。

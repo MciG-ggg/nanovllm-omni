@@ -80,6 +80,13 @@
 > 2026-11-11 更新：这条边界已由 ADR 0026 的增量式 step 取消。请求可以在两步之间
 > `add_request`，下一步就被 prefill 并加入运行中的批。默认仍 `max_num_seqs: 1`，
 > 所以以上描述只在显式开批时不成立。
+>
+> 2026-12-15 更新：执行侧已改成**单一 engine loop**（`nanovllm_omni/engine/executor.py`
+> 的 `PipelineExecutor._engine_loop` 独占 `PipelineRunner`，per-request `Future` 交付），
+> `BatchGate` 已删除。攒批不再靠入口线程的窗口，而是调度器里的准入策略
+> （`nanovllm_omni/engine/admission.py` 的 `ar_prefill_admission_*`，默认全 0 = 关）。
+> `AsyncOmni.generate` 改走 `stream_many`，按完成顺序逐个 yield。详见
+> `docs/dev/continuous-batching-vs-upstream.md` 的「控制面」小节。
 
 ### 5. 部署形状：能力就位，默认仍是每步一个
 
@@ -232,8 +239,11 @@ bench 的 `same_audio` 列现在只能部分覆盖这件事：它拿每个请求
 - **晚到的请求不拼批**：`add_request` 发生在第一个 step 之后，就只能自己跑。
   与参考实现默认不设等待窗口一致；要攒批就得引入等待窗口，代价是首请求延迟。
   （2026-11-11：已由 ADR 0026 取消，保留原文作当时的记录。）
-- **HTTP 入口不会批**：`serving/openai_adapter.py` 每个请求只带一个 prompt，
-  所以服务路径永远 `bs=1`。批只出现在 `Omni.generate(list)` / `run_many`。
+- **HTTP 入口可以拼批，但没有时间窗口**：`serving/openai_adapter.py` 每个请求只带一个
+  prompt，能否与别人同一步取决于两点——`max_num_seqs`（出厂仍是 1，所以默认实际不拼）
+  与 loop 取队列之前还有没有别的请求在排队。`BatchGate` 删除后没有按时间攒批的窗口，
+  只靠自然重合。（原来的写法是「服务路径永远 `bs=1`，批只出现在 `Omni.generate(list)` /
+  `run_many`」，那句从 2026-12-15 起不成立。）
 - **talker / code2wav 不批**：`max_num_seqs: 1`，每步一个请求。
 - **默认不批**：`max_num_seqs: 1`，理由见“结论”。
 - **一个 step 会跑完整批**：`decode_minimind` 循环到 `scheduler.is_finished()`，
@@ -242,8 +252,8 @@ bench 的 `same_audio` 列现在只能部分覆盖这件事：它拿每个请求
 - **`stage_ms` 的语义变了**：每个请求记的是它经历的那个 stage 的 wall。同一个
   批里 thinker 的 N 个请求会得到**相同**的 thinker 值（整批耗时），而 talker
   因为一次一个，记的是各自的耗时。两者不能相加，也不该横向比较。
-- **`AsyncOmni.generate` 现在先入队再 drain**，因此结果是成组返回而不是逐个
-  产出；本仓库本来就没有 token 级流式。
+- **`AsyncOmni.generate` 按完成顺序逐个 yield**（`executor.stream_many`，2026-12-15 起）：
+  同一批提交、谁先完成谁先出，不再是整批齐了才返回。这仍然不是 token 级流式。
 - **`input_sources` 仍然没被读取**：所有现有 pipeline 都是线性的，所以它是装饰性
   字段；改成非线性的拓扑前要先实现它。
 

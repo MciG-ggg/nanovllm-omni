@@ -5,6 +5,11 @@
 > 准入窗口下沉到 `engine/admission.py` 的 `ar_prefill_admission_*`；日志里的 `step_idx` /
 > `batch_size` / `concurrency_histogram` / `admit_wait_ms` 字段随 `BatchGate` 一起消失。
 > 本节数字与结论是**当时（`16ea291`）的实测**，复现要 checkout 那个 commit；不要拿它描述现在。
+>
+> **可观测性待补**：删掉 `BatchGate` 后，HTTP 侧目前只剩启动横幅（含三个准入参数）与整段耗时，
+> 没有逐步 / 逐请求字段。Code 正在把观测点改挂到 `AdmissionScheduler.schedule`，并补客观的
+> 逐请求字段（不写假的 `waiting=0`、不把总耗时冒充 `ttft_ms`）；**字段名待定，落地后在此补一笔**，
+> 在那之前不要按这份旧格式去解析新日志。
 
 HTTP 线程不再调用 engine。请求进队列，一个 drain 线程在窗口内把它们收成一批，调一次 `engine.generate`。
 

@@ -51,12 +51,13 @@ stage 层隐式绑在 torch + CUDA 上，而且这个绑定比看上去深：
 
 `nanovllm_omni/backend/base.py` 定义两个协议：
 
-- `StageRunner`——一步 AR 执行：`prepare_prefill` / `prepare_decode` / `prepare_sample` /
-  `forward` / `sample` / `bridge_hidden` / `model` / `config`，加 `set_context` /
-  `reset_context`。进出边界上的 `Sequence` 是 fork 的纯 Python 对象，
+- `StageRunner`——一步 AR 执行：`set_context` / `reset_context` / `prepare_prefill` /
+  `prepare_decode` / `prepare_step` / `select_sample_logits` / `filter_cache_rows` /
+  `forward` / `model` / `config`。进出边界上的 `Sequence` 是 fork 的纯 Python 对象，
   跨边界的只有 batch 张量与 logits。
-- `Backend`——`name` / `device` / `dtype` / `capabilities`，加 `make_config`、
-  `make_stage_runner`。
+- `Backend`——`name` / `device` / `dtype`，加 **4 个纯 backend 方法**：`make_config` /
+  `prepare_stage` / `make_stage_runner` / `make_ar_execution`。
+  **没有 `capabilities` 属性，也没有 `BackendCapabilities` 类**（见「修订（2026-12-15）」）。
 
 `set_context` / `reset_context` 在协议里，是因为 stage 会调：fork 把每步的状态放在
 模块级全局里，MLX 放在 cache 对象里。stage 不该知道是哪一种。
@@ -65,19 +66,27 @@ stage 层隐式绑在 torch + CUDA 上，而且这个绑定比看上去深：
 （`enforce_eager` / `max_capture_bs` / `graph_max_seq_len`），所以每个 backend 的
 config 都得是可写的普通对象。
 
-`BackendCapabilities` 三项：`varlen`（能否一个 forward 承载 ragged 序列）、
-`graph`（有没有 graph capture 等价物）、`max_batch`。
+**生命周期判断归 backend 自己的方法**：process group 初始化、NPU 的「强制 eager + 禁 dynamo」
+都在 `prepare_stage(config)`；一步执行器按 KV 布局在 `make_ar_execution(runner)` 里选
+（torch：`PagedARExecution(mixed_batch=True)`；Ascend：`PagedARExecution(mixed_batch=False)`；
+MLX：`DenseARExecution`）。stage 不按 backend 名字分支，也不探测 runner 的属性。
 
 ### 实现
 
 | backend | 状态 | 说明 |
 |---|---|---|
-| `torch` | 可用，行为不变 | 转发 fork 的 `ModelRunner` / `Sampler`；`varlen=True`、`graph=True` |
-| `mlx` | 可用（thinker-only）；单序列 + dense batch | 用 `mlx_lm.utils.load` 加载；`varlen=False`、`graph=True`（`mx.compile` 未用）、`max_batch=None`（多序列左补齐）。数字见 ADR 0023 |
-| `mlx-vlm` | 可用；单序列 | SmolVLM 的 MLX 轨，代码在 `models/smolvlm/vlm_mlx.py`，注册表只记名字 |
+| `torch` | 可用，默认 | 转发 fork 的 `ModelRunner` / `Sampler`；`device == "npu"` 时四个协议方法全部委托给同一个 `AscendBackend` 实例 |
+| `mlx` | 可用；单序列 + dense batch | 用 `mlx_lm.utils.load` 加载；多序列左补齐。数字见 ADR 0023 |
+| `ascend` | 可用（910B2 上的 SmolVLM，bf16） | `torch_npu` + 连续 KV 的 `AscendAttention`；数字与边界见 ADR 0028 |
+
+`backend="mlx-vlm"` 这个伪 backend **已于 2026-12-15 删除**（breaking change）：SmolVLM 的 MLX
+路径统一走 `backend="mlx"` + 模型族自己的模型 / processor loader，旧参数在参数边界被拒绝并给
+迁移提示 `backend 'mlx-vlm' was removed; use 'mlx'`。
 
 `nanovllm_omni/backend/__init__.py` 是注册表（`get_backend` / `register_backend` /
-`available_backends`）。默认是 `torch`，且选中它必须让 pipeline 与接缝之前逐位相同。
+`available_backends` / `validate_backend_name`），内置 `torch` / `mlx` / `ascend` 三个；
+`torch.npu.is_available()` 为真时默认 `ascend`，否则 `torch`。选中 `torch` 必须让 pipeline
+与接缝之前逐位相同。
 
 **修订（2026-11-11）：`backend/` 只放接缝，不放模型族代码。**
 talker 契约（`TalkerRequest` / `TalkerRunner` / `make_talker_runner`）是 MiniMind
@@ -95,6 +104,47 @@ talker 契约（`TalkerRequest` / `TalkerRunner` / `make_talker_runner`）是 Mi
 `models/minimind_omni/stage.py::resolve_model_path` 与族内 runner 各自提供。
 `BackendCapabilities` 收敛为 `dense_kv` 一项：`varlen` / `graph` / `max_batch`
 在生产代码中零消费者，留着是假接缝。
+
+## 修订（2026-12-15）：backend 只留 4 个纯 backend 方法，模型族自持装配
+
+这一轮把「backend 认不认识模型族」这条线收得更严了。**方向规矩**：
+**家族认识 backend 是合法方向**（`models/ → backend`）；**`backend/` 认识具体模型族、或把框架名
+（`torch_factory` / `mlx_factory`）写进协议签名，是反向耦合**。
+
+- **`Backend` 协议只剩 4 个纯 backend 方法**：`make_config` / `prepare_stage` /
+  `make_stage_runner` / `make_ar_execution`。
+- **`BackendCapabilities` 整类删除**（`dense_kv` / `paged_kv` / `varlen` / `graph` / `max_batch`）：
+  它们全是零消费者或 `is_mlx` 的代理布尔。生命周期判断改由 backend 自身方法承担（见「接口」）。
+- **模型族自持装配**：MiniMind 的 `mlx-thinker` / `mlx-talker` 目录规则、`MlxDecode`、
+  Talker runner 映射，SmolVLM 的视觉 model class，都搬回模型族，用**按 `backend.name` 索引的
+  家族表**分发：
+  - `models/minimind_omni/stage.py` → `_PATH_RESOLVERS`
+  - `models/minimind_omni/mlx_decode.py` → `_DECODE_HELPERS`
+  - `models/minimind_omni/talker_stage.py` → `_TALKER_RUNNER_FACTORIES`
+  - `models/smolvlm/stage.py` → `_VISION_CLASS_KWARGS`
+- **`backend="mlx-vlm"` 这个伪 backend 已删除**（breaking change）：SmolVLM 的 MLX 路径统一走
+  `backend="mlx"` + 家族自己的模型 / processor loader。旧参数在**参数边界**被明确拒绝并给迁移提示
+  `backend 'mlx-vlm' was removed; use 'mlx'`；`validate_backend_name` 是唯一出处，
+  `config/params.py` 与 `config/registry.py` 的参数校验都过它。
+- **`TorchBackend(device="npu")` 现在委托给同一个 `AscendBackend` 实例**，NPU 不再有一套重复分支：
+  `make_config` / `prepare_stage` / `make_stage_runner` / `make_ar_execution` 在
+  `device == "npu"` 时全部转给它。
+- **`AscendAttention` 的 KV capacity 从进程全局 `_CAPACITY` 改成 runner 实例级**：原全局是因为
+  照抄 fork `Attention` 的 4 参数签名、没留 capacity 形参；现在 `max_num_seqs` / `max_model_len` /
+  `block_size` 是 `AscendAttention.__init__` 的实例字段，由 `AscendBackend.make_stage_runner` 的
+  `functools.partial` 传入。
+
+### 验证方式（2026-12-15，`2c91246`）
+
+```
+rg -n -i "minimind|smolvlm|smolvla|talker|thinker|mlx-thinker|mlx-talker|mlx-vlm" nanovllm_omni/backend/
+  → 只允许 backend/__init__.py 的 mlx-vlm 迁移提示
+rg -n "torch_factory|mlx_factory|checkpoint_for_role|make_decode_helper|make_family_runner|make_family_support|prepare_model_class" nanovllm_omni/
+  → 0 命中
+```
+
+实跑（这台 Mac 上没有 `rg`，用 `grep -rn --include='*.py' ...` 等价执行）：第一条只命中
+`nanovllm_omni/backend/__init__.py` 的 `_REMOVED_BACKENDS` 迁移提示两行（`:28-29`），第二条 0 命中。
 
 ## 工作量评估
 
@@ -123,13 +173,15 @@ talker 契约（`TalkerRequest` / `TalkerRunner` / `make_talker_runner`）是 Mi
   > 已被 ADR 0023「talker 的 MLX 版」及「thinker stage 在 MLX 上跑通」取代（2026-11-10）：
   > `MlxStageRunner.bridge_hidden()` 现在返回 bridge hidden 行。
 - **MLX backend 的首轮实测是 thinker-only**：后续已增加 MiniMind talker 的 MLX runner
-  与 SmolVLM 的 `mlx-vlm` 路径，详见 ADR 0023。首轮 thinker 数字与限制仍见
+  与 SmolVLM 的 `mlx-vlm` 路径（该 backend 名 2026-12-15 已删，MLX 路改走 `backend="mlx"`），
+  详见 ADR 0023。首轮 thinker 数字与限制仍见
   `docs/perf/minimind-thinker-mlx-2026-11-09.md`；MLX 与 CUDA 的 token 级一致仍未验证。
 - **talker 不再是 backend 的臂**（2026-11-11 修订）：talker 契约归 MiniMind 族，
   `Backend` 协议不再有 `make_talker_runner`；SmolVLM 没有 talker stage，
   `mlx-vlm` 自然也没有。
-- **模型族与 backend 的组合有边界**：MiniMind thinker / talker 可走 `mlx`，SmolVLM
-  有独立的 `mlx-vlm` 路径；Code2Wav 仍由 torch 实现，Mac 上走 MPS（ADR 0024）。
+- **模型族与 backend 的组合有边界**：MiniMind thinker / talker 可走 `mlx`，SmolVLM 的
+  MLX 路径现在也走 `mlx`（原来的 `mlx-vlm` 伪 backend 已于 2026-12-15 删除）；
+  Code2Wav 仍由 torch 实现，Mac 上走 MPS（ADR 0024）。
   MLX paged kernel 尚未接入 `MlxStageRunner`，不能据此声称所有 stage 都由 MLX 执行。
 - **fork 的 torch AR backend 在 Mac 上跑不了**：triton 无 macOS wheel（见上）；
   Mac 上的 MiniMind thinker / talker 与 SmolVLM 分别走 MLX backend，Code2Wav 走 torch/MPS。
@@ -147,7 +199,7 @@ vllm 与 vllm-omni 处理「不同 backend」的方式，逐条读过源码：
 | 平台对象负责探测与选择 | `vllm_omni/platforms/__init__.py`：探测函数 + 懒初始化 `current_omni_platform` + 外部 plugin group | 我们的 `get_backend(name)` 是它的简化版：只按名字选，不探测 |
 | stage 不 import 硬件代码，只向平台要**类名字符串** | `OmniPlatform.get_omni_ar_worker_cls()` / `get_omni_generation_worker_cls()` / `get_default_stage_config_path()` | 我们的 `Backend.make_config` / `make_stage_runner` 是同一形状的简化版 |
 | 设备查询与计时在平台对象上，上层不直接摸 `torch.cuda` | 平台对象提供 `get_torch_device` / `synchronize` / `record_device_event` / `get_free_memory` / `get_profiler_cls` / `get_graph_wrapper_cls` | **我们还没做到**：`models/minimind_omni/stage_runner.py` 的 decode 循环直接 `torch.cuda.synchronize()`，并按 backend 名字分支 |
-| 平台可以主动放弃一个能力 | NPU 换掉 `requires_contiguous_pa_kv_cache`（`vllm_omni/platforms/npu/platform.py`），注释写明 padded pages 会性能回退 | 我们的 `BackendCapabilities.varlen=False` 是同一形状 |
+| 平台可以主动放弃一个能力 | NPU 换掉 `requires_contiguous_pa_kv_cache`（`vllm_omni/platforms/npu/platform.py`），注释写明 padded pages 会性能回退 | 我们的 `BackendCapabilities.varlen=False` 曾经是同一形状；该整类已于 2026-12-15 删除，能力判断改由 backend 方法承担 |
 | 平台特有的模型差异放在平台目录，且是**对同一份模型的 patch** | `vllm_omni/platforms/npu/models/voxcpm2_talker.py` 等 patch 掉 `vllm_omni/model_executor/models/` 里的家族模型 | 见下面的偏差 |
 | backend 名字 → 类路径字符串，注册表按需覆盖 | `vllm/v1/attention/backends/registry.py` 的 `AttentionBackendEnum`；`vllm_omni/diffusion/attention/backends/registry.py` | 我们的 `get_backend` 是同一个形状：名字 → 类，平台可覆盖 |
 

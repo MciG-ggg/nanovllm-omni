@@ -19,8 +19,6 @@ class ARStepData:
 
     seqs: list[Any]
     request_embeds: Mapping[Any, Any | None]
-    states: Mapping[Any, Any]
-    custom_sampler: Any | None
     running: Sequence[Any]
     embed_tokens: Callable[[Any], Any]
 
@@ -41,6 +39,9 @@ class ARExecution(Protocol):
 
     scheduler_mixed_batch: bool
     """Whether the fork scheduler may put prefill and decode rows in one batch."""
+
+    sampler: Any
+    """The per-sequence sampler the stage tracks and the execution draws from."""
 
     def step(self, data: ARStepData) -> ARStepResult:
         """Run the framework step and return sampled tokens."""

@@ -16,6 +16,7 @@ from typing import Any
 from nanovllm_omni.engine.stage_engine import StageEngine
 
 from .stage import _stage_backend, resolve_model_path
+from .talker_sampling import sample_audio_code_torch
 
 
 def _build_torch_talker(**kwargs: Any) -> Any:
@@ -196,8 +197,6 @@ class TalkerStage(StageEngine):
         extra = getattr(sampling, "extra", None) or {}
         seed = getattr(sampling, "seed", None)
         temperature = float(extra.get("audio_temperature", AUDIO_VENDOR_TEMPERATURE))
-        if temperature <= 1e-10:
-            temperature = 1e-5
         watchdog_limit = int(extra["watchdog_limit"]) if extra.get("watchdog_limit") else None
         meta = dict(payload.metadata) if isinstance(payload.metadata, Mapping) else {}
         bridge_len = bridge.shape[-2]
@@ -277,8 +276,6 @@ class TalkerStage(StageEngine):
 
     def advance(self, states: list[Any], result: Any) -> list[str]:
         """Sample each row from its own generator; return ids that stopped."""
-        import torch
-
         from .talker_recipe import AUDIO_PAD_TOKEN, AUDIO_STOP_TOKEN, NUM_CODEBOOKS, can_emit_frame
 
         finished = []
@@ -289,14 +286,13 @@ class TalkerStage(StageEngine):
                 if audio_step < index:
                     state.codes[index].append(AUDIO_PAD_TOKEN)
                     continue
-                logits_i = logits[row, -1, :].clone() / state.temperature
-                for previous in state.codes[index][-3:]:
-                    logits_i[previous] /= state.penalty
-                top_value, top_index = logits_i.topk(50)
-                sampled = torch.multinomial(
-                    torch.softmax(top_value, dim=-1), 1, generator=state.generator
+                code = sample_audio_code_torch(
+                    logits[row, -1, :],
+                    state.codes[index][-3:],
+                    temperature=state.temperature,
+                    repetition_penalty=state.penalty,
+                    generator=state.generator,
                 )
-                code = top_index[sampled].item()
                 state.codes[index].append(code)
                 if state.stop_pos[index] is None and code >= 2048:
                     state.stop_pos[index] = len(state.codes[index]) - 1
@@ -380,8 +376,6 @@ class TalkerStage(StageEngine):
         # Audio temperature is taken from the vendor default (0.2); the
         # text ``sampling.temperature`` is for the thinker stage.
         temperature = float(extra.get("audio_temperature", AUDIO_VENDOR_TEMPERATURE))
-        if temperature <= 1e-10:
-            temperature = 1e-5
         # ``watchdog_limit`` caps the number of talker decode steps the
         # way upstream's ``talker_max_steps_after_last_thinker_token``
         # does; unset means "replay every generated thinker row".

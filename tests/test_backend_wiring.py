@@ -137,11 +137,6 @@ def test_engine_stage_runner_satisfies_protocol(monkeypatch: pytest.MonkeyPatch)
         "nanovllm.engine.model_runner",
         mock.MagicMock(ModelRunner=fake_model_runner),
     )
-    monkeypatch.setitem(
-        sys.modules,
-        "nanovllm.layers.sampler",
-        mock.MagicMock(Sampler=mock.MagicMock()),
-    )
 
     from nanovllm_omni.backend.torch_runner import StageRunner
 
@@ -159,11 +154,11 @@ def test_stage_runner_protocol_is_structural() -> None:
         "prepare_step",
         "select_sample_logits",
         "filter_cache_rows",
-        "prepare_sample",
         "forward",
-        "sample",
     }
     assert required <= set(dir(StageRunnerProtocol))
+    assert "prepare_sample" not in dir(StageRunnerProtocol)
+    assert "sample" not in dir(StageRunnerProtocol)
     assert "model" in dir(StageRunnerProtocol)
     assert "config" in StageRunnerProtocol.__annotations__
     assert "model_runner" not in dir(StageRunnerProtocol)
@@ -217,9 +212,6 @@ def test_ar_stage_runs_with_only_the_declared_runner_and_backend_methods() -> No
         def select_sample_logits(self, seqs: list, logits: torch.Tensor) -> torch.Tensor:
             return logits
 
-        def prepare_sample(self, seqs: list) -> torch.Tensor:
-            return torch.tensor([seq.temperature for seq in seqs], dtype=torch.float32)
-
         def forward(
             self,
             input_ids: torch.Tensor,
@@ -228,13 +220,6 @@ def test_ar_stage_runs_with_only_the_declared_runner_and_backend_methods() -> No
             inputs_embeds: torch.Tensor | None = None,
         ) -> torch.Tensor:
             return torch.zeros((len(self._seqs), 8), dtype=torch.float32)
-
-        def sample(
-            self, logits: torch.Tensor, temperatures: torch.Tensor, sampler=None
-        ) -> torch.Tensor:
-            if sampler is not None:
-                return sampler(logits, temperatures)
-            return logits.argmax(dim=-1)
 
         def filter_cache_rows(self, batch_indices: list[int]) -> None:
             pass
@@ -287,7 +272,9 @@ def test_paged_execution_takes_only_step_data() -> None:
     import torch
 
     from nanovllm_omni.backend.ar_execution import PagedARExecution
+    from nanovllm_omni.backend.sampling import TorchSampler
     from nanovllm_omni.engine.ar_execution import ARStepData
+    from nanovllm_omni.engine.sampling import SamplingSpec
 
     runner = mock.MagicMock()
     runner.prepare_step.return_value = (
@@ -295,24 +282,23 @@ def test_paged_execution_takes_only_step_data() -> None:
         None,
         True,
     )
-    runner.prepare_sample.return_value = torch.tensor([1.0])
     runner.forward.return_value = torch.zeros((2, 8))
-    runner.select_sample_logits.return_value = torch.zeros((1, 8))
-    runner.sample.return_value = torch.tensor([3])
+    runner.select_sample_logits.return_value = torch.tensor([[0.0, 0.0, 3.0, 0.0]])
     seq = mock.MagicMock()
+    seq.token_ids = []
     seq.num_cached_tokens = 0
     seq.num_scheduled_tokens = 2
     seq.is_prefill = True
+    sampler = TorchSampler()
+    sampler.track(seq, SamplingSpec(temperature=0.0))
     data = ARStepData(
         seqs=[seq],
         request_embeds={seq: None},
-        states={},
-        custom_sampler=None,
         running=(),
         embed_tokens=lambda token_ids: token_ids,
     )
 
-    result = PagedARExecution(runner, mixed_batch=True).step(data)
+    result = PagedARExecution(runner, mixed_batch=True, sampler=sampler).step(data)
 
-    assert result.token_ids == [3]
-    runner.sample.assert_called_once()
+    assert result.token_ids == [2]
+    runner.sample.assert_not_called()

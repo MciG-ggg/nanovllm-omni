@@ -128,6 +128,9 @@ def _run_once(
     from nanovllm.engine.sequence import Sequence
     from nanovllm.sampling_params import SamplingParams as ForkSamplingParams
 
+    from nanovllm_omni.backend.sampling import TorchSampler
+    from nanovllm_omni.engine.sampling import SamplingSpec, fork_temperature
+
     phases: dict[str, float] = {}
     torch.manual_seed(seed)
     _sync(device)
@@ -141,25 +144,27 @@ def _run_once(
         merged = stage._build_merged_embeddings(input_ids, pixel_values)
 
     fork_sp = ForkSamplingParams(
-        temperature=1e-5,
+        temperature=fork_temperature(0.0),
         max_tokens=max_new_tokens,
         ignore_eos=ignore_eos,
     )
     sequence = Sequence(input_ids[0].tolist(), fork_sp)
+    sampler = TorchSampler()
+    sampler.track(sequence, SamplingSpec(temperature=0.0))
     scheduler = Scheduler(stage.stage_runner.config)
     scheduler.add(sequence)
 
     with _phase("prefill", phases):
         seqs = scheduler.schedule()
         ids, positions = stage.stage_runner.prepare_prefill(seqs)
-        temperatures = stage.stage_runner.prepare_sample(seqs)
         if merged is not None:
             logits = stage.stage_runner.forward(
                 ids, positions, seqs[0].is_prefill, inputs_embeds=merged
             )
         else:
             logits = stage.stage_runner.forward(ids, positions, seqs[0].is_prefill)
-        token_ids = stage.stage_runner.sample(logits, temperatures).tolist()
+        selected = stage.stage_runner.select_sample_logits(seqs, logits)
+        token_ids = sampler.sample(selected, seqs).tolist()
         scheduler.postprocess(seqs, token_ids)
         stage.stage_runner.reset_context()
 
@@ -171,9 +176,9 @@ def _run_once(
         while not scheduler.is_finished():
             seqs = scheduler.schedule()
             ids, positions = stage.stage_runner.prepare_decode(seqs)
-            temperatures = stage.stage_runner.prepare_sample(seqs)
             logits = stage.stage_runner.forward(ids, positions, seqs[0].is_prefill)
-            token_ids = stage.stage_runner.sample(logits, temperatures).tolist()
+            selected = stage.stage_runner.select_sample_logits(seqs, logits)
+            token_ids = sampler.sample(selected, seqs).tolist()
             scheduler.postprocess(seqs, token_ids)
             stage.stage_runner.reset_context()
             generated.extend(token_ids)
@@ -181,6 +186,7 @@ def _run_once(
                 break
             if sequence.num_completion_tokens >= max_new_tokens:
                 break
+    sampler.release(sequence)
 
     _sync(device)
     total_s = time.perf_counter() - started

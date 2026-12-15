@@ -31,6 +31,7 @@ class ThinkerDecode:
     temperature: float
     repetition_penalty: float = 1.05
     top_p: float = 1.0
+    top_k: int = -1
     seed: int | None = None
     stop_hit: Callable[[list[int]], bool] | None = None
 
@@ -42,46 +43,6 @@ class ThinkerDecoded:
     generated: list[int]
     bridge_hidden: Any
     text_state: Any
-
-
-@dataclass(frozen=True)
-class _MlxSampling:
-    """The sampling fields the backend's MLX sampler reads."""
-
-    top_p: float
-    extra: dict[str, Any]
-    seed: int | None = None
-
-
-def sampler_with_rp(scheduled: list[Any], states: dict[Any, _ARSeqState]) -> Any:
-    """Vendor sampler for one CUDA step: last row, penalty, top-p, multinomial."""
-
-    def sampler(logits: Any, temperatures: Any) -> Any:
-        import torch
-
-        from nanovllm_omni.backend.sampling import filter_logits_torch
-
-        sampled = []
-        for position, sequence in enumerate(scheduled):
-            state = states[sequence]
-            logits_i = filter_logits_torch(
-                logits[position, :],
-                sequence.token_ids,
-                temperature=float(temperatures[position]),
-                repetition_penalty=state.request.repetition_penalty,
-                top_p=state.request.top_p,
-            )
-            probs = torch.softmax(logits_i, dim=-1)
-            if state.rng is None:
-                state.rng = torch.Generator(device=logits.device)
-                if state.request.seed is not None:
-                    state.rng.manual_seed(int(state.request.seed))
-                else:
-                    state.rng.manual_seed(int(torch.empty((), dtype=torch.int64).random_().item()))
-            sampled.append(torch.multinomial(probs, 1, generator=state.rng).view(-1))
-        return torch.cat(sampled)
-
-    return sampler
 
 
 def collect_bridge_torch(runner: Any, seqs: list[Any], states: dict[Any, _ARSeqState]) -> None:
@@ -163,23 +124,13 @@ def as_ar_request(request: ThinkerDecode) -> ARRequest:
         token_ids=request.token_ids,
         max_tokens=request.max_tokens,
         temperature=request.temperature,
+        top_p=request.top_p,
+        top_k=request.top_k,
+        repetition_penalty=request.repetition_penalty,
         ignore_eos=True,
         seed=request.seed,
         stop_hit=request.stop_hit,
         extra=request,
-    )
-
-
-def track_mlx_thinker(mlx_helper: Any, sequence: Any, request: ThinkerDecode) -> None:
-    if mlx_helper is None:
-        return
-    mlx_helper.track(
-        sequence,
-        _MlxSampling(
-            top_p=request.top_p,
-            extra={"repetition_penalty": request.repetition_penalty},
-            seed=request.seed,
-        ),
     )
 
 
@@ -194,19 +145,11 @@ class ThinkerStageHooks:
     def _make_state(self, request: Any) -> ThinkerSeqState:
         return ThinkerSeqState(request=request)
 
-    def _on_sequence_added(self, sequence: Any, request: ARRequest) -> None:
-        track_mlx_thinker(self._mlx, sequence, request.extra)
-
     def on_forward(self, seqs: list[Any], is_prefill: bool) -> None:
         if self._mlx is not None:
             self._mlx.collect_bridge(seqs, is_prefill, self._states)
         else:
             collect_bridge_torch(self._runner, seqs, self._states)
-
-    def custom_sampler(self, seqs: list[Any]) -> Any | None:
-        if self._mlx is not None:
-            return self._mlx.make_sampler(seqs)
-        return sampler_with_rp(seqs, self._states)
 
     def partial_chunk_token(self) -> int:
         return self._pad_token

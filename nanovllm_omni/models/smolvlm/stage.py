@@ -72,12 +72,6 @@ class TorchVlmSupport:
         self.device = device
         self.dtype = dtype
 
-    def seed(self, value: int) -> None:
-        """Seed torch's global RNG, which the fork sampler draws from."""
-        import torch
-
-        torch.manual_seed(int(value))
-
     def embed_tokens(self, token_ids: Any) -> Any:
         """Text embeddings ``[N, hidden]`` for prompt packing."""
         return self.model.model.text_model.embed_tokens(token_ids)
@@ -305,6 +299,7 @@ class SmolVLMStage(ARStage):
         max_new_tokens = int(max_new_tokens)
         temperature = float(getattr(sampling, "temperature", 0.0) or 0.0)
         top_p = float(getattr(sampling, "top_p", 1.0) or 1.0)
+        top_k = int(getattr(sampling, "top_k", -1) or -1)
         seed = getattr(sampling, "seed", None)
         stop_strings = list(getattr(sampling, "stop", None) or [])
         ignore_eos = bool(extras.get("ignore_eos", False))
@@ -327,6 +322,7 @@ class SmolVLMStage(ARStage):
             max_tokens=max_new_tokens,
             temperature=temperature,
             top_p=top_p,
+            top_k=top_k,
             ignore_eos=ignore_eos,
             seed=seed,
             stop_hit=stop_hit,

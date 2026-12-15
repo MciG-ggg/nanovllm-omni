@@ -9,6 +9,7 @@ from typing import Any
 
 from nanovllm_omni.engine.ar_execution import ARExecution, ARStepData
 from nanovllm_omni.engine.prefix_cache import install_multimodal_prefix_cache
+from nanovllm_omni.engine.sampling import SamplingSpec, fork_temperature
 from nanovllm_omni.engine.stage_engine import StageEngine, StageRequest
 
 
@@ -18,7 +19,6 @@ class _ARSeqState:
 
     request: Any
     generated: list[int] = field(default_factory=list)
-    rng: Any = None
 
 
 @dataclass(frozen=True)
@@ -28,10 +28,9 @@ class ARRequest:
     token_ids: list[int]
     max_tokens: int
     temperature: float
-    # Only top_p is honored by the default samplers. top_k is not
-    # implemented on this path, so it is deliberately absent instead of
-    # being accepted and silently dropped.
     top_p: float = 1.0
+    top_k: int = -1
+    repetition_penalty: float = 1.0
     ignore_eos: bool = False
     seed: int | None = None
     stop_hit: Callable[[list[int]], bool] | None = None
@@ -51,6 +50,7 @@ class ARStage(StageEngine):
     ) -> None:
         self._runner = stage_runner
         self._execution = execution
+        self._sampler = execution.sampler
         self._eos_id = getattr(stage_runner.config, "eos", None) if eos_id is None else eos_id
         self._scheduler_inst: Any = None
         self._states: dict[Any, _ARSeqState] = {}
@@ -114,7 +114,7 @@ class ARStage(StageEngine):
         from nanovllm.engine.sequence import Sequence
         from nanovllm.sampling_params import SamplingParams as ForkSamplingParams
 
-        fork_temp = max(float(request.temperature), 1e-5)
+        fork_temp = fork_temperature(request.temperature)
         sequence = Sequence(
             request.token_ids,
             ForkSamplingParams(
@@ -126,12 +126,21 @@ class ARStage(StageEngine):
         if request.inputs_embeds is not None:
             self._image_sequences.add(sequence)
         self._scheduler.add(sequence)
+        self._sampler.track(
+            sequence,
+            SamplingSpec(
+                temperature=float(request.temperature),
+                top_p=float(request.top_p),
+                top_k=int(request.top_k),
+                repetition_penalty=float(request.repetition_penalty),
+                seed=request.seed,
+            ),
+        )
         self._ar_requests[sequence] = request
         self._states[sequence] = self._make_state(
             request if state_request is None else state_request
         )
         self._request_ids[sequence] = request_id
-        self._on_sequence_added(sequence, request)
         return sequence
 
     def step_ar(self) -> list[tuple[str, Any, _ARSeqState]]:
@@ -146,8 +155,6 @@ class ARStage(StageEngine):
                 request_embeds={
                     sequence: self._ar_requests[sequence].inputs_embeds for sequence in seqs
                 },
-                states=self._states,
-                custom_sampler=self.custom_sampler(seqs),
                 running=tuple(self._scheduler.running),
                 embed_tokens=self.embed_tokens,
             )
@@ -192,6 +199,7 @@ class ARStage(StageEngine):
                     sched.block_manager.deallocate(sequence)
                 self._states.pop(sequence, None)
                 self._ar_requests.pop(sequence, None)
+                self._sampler.release(sequence)
                 self._image_sequences.discard(sequence)
             sched.running.clear()
             sched.waiting.clear()
@@ -211,22 +219,9 @@ class ARStage(StageEngine):
 
     # -- step collaborators ------------------------------------------------
 
-    @property
-    def states(self) -> dict[Any, _ARSeqState]:
-        """Per-sequence state, read by the execution's default sampler."""
-        return self._states
-
-    def request_embeds(self, seq: Any) -> Any | None:
-        """Per-request multimodal embeddings, or None for text-only."""
-        return self._ar_requests[seq].inputs_embeds
-
     def embed_tokens(self, token_ids: Any) -> Any:
         """Text embeddings in the backend's array framework."""
         raise NotImplementedError("this model family does not embed text tokens on this path")
-
-    def custom_sampler(self, seqs: list[Any]) -> Any | None:
-        """Optional family sampler ``(logits, temperatures) -> token_ids``."""
-        return None
 
     def _make_state(self, request: Any) -> _ARSeqState:
         """Per-sequence state object; families with extra fields override this."""
@@ -267,6 +262,7 @@ class ARStage(StageEngine):
             request_id = self._request_ids.pop(sequence)
             state = self._states.pop(sequence)
             self._ar_requests.pop(sequence, None)
+            self._sampler.release(sequence)
             self._image_sequences.discard(sequence)
             finished.append((request_id, state.request, state))
         return finished
@@ -280,9 +276,6 @@ class ARStage(StageEngine):
     def format_ar_output(self, request: Any, state: _ARSeqState) -> Any:
         """Convert one finished sequence state into the stage output."""
         raise NotImplementedError
-
-    def _on_sequence_added(self, sequence: Any, request: ARRequest) -> None:
-        pass
 
     def on_forward(self, seqs: list[Any], is_prefill: bool) -> None:
         pass

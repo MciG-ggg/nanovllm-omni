@@ -16,9 +16,9 @@ import numpy as np
 import pytest
 
 from nanovllm_omni.backend import StageRunner as StageRunnerProtocol
-from nanovllm_omni.backend import mlx_runner
 from nanovllm_omni.backend.mlx_backend import MlxBackend
 from nanovllm_omni.backend.mlx_runner import MlxConfig, MlxFamilyAdapter, MlxStageRunner
+from nanovllm_omni.backend.sampling import MlxSampler
 from nanovllm_omni.models.minimind_omni.decode_mlx import decode_minimind_mlx
 from nanovllm_omni.models.minimind_omni.mlx_decode import MlxDecode
 from nanovllm_omni.models.minimind_omni.stage_runner import (
@@ -111,7 +111,6 @@ def _fake_runner(monkeypatch: pytest.MonkeyPatch, config: MlxConfig) -> MlxStage
     runner._model = _FakeModel()
     runner.tokenizer = types.SimpleNamespace(eos_token_ids={7, 3})
     runner._cache = None
-    runner._rng = None
     runner._left_padding = [0]
     runner._family = MlxFamilyAdapter()
     return runner
@@ -189,12 +188,10 @@ def test_mlx_decode_filters_finished_cache_rows_before_next_step(monkeypatch) ->
         monkeypatch, MlxConfig(model_path="unused", max_num_batched_tokens=5, eos=99)
     )
 
-    def make_sampler(mx, sequences, samplings, keys):
-        return lambda logits, temperatures: np.array(
-            [sequence.token_ids[0] for sequence in sequences], dtype=np.int32
-        )
+    def fake_sample(self, logits, sequences):
+        return np.array([sequence.token_ids[0] for sequence in sequences], dtype=np.int32)
 
-    monkeypatch.setattr(mlx_runner, "_make_sampler", make_sampler)
+    monkeypatch.setattr(MlxSampler, "sample", fake_sample)
     requests = [
         ThinkerDecode(ids, limit, 1.0)
         for ids, limit in (([1, 2, 3, 4, 5], 2), ([6, 7, 8], 3), ([9, 10, 11, 12, 13], 4))
@@ -235,12 +232,10 @@ def test_mlx_recapture_bridge_leaves_the_running_cache_alone(monkeypatch) -> Non
 
 
 def _patch_sampler(monkeypatch) -> None:
-    def make_sampler(mx, sequences, samplings, keys):
-        return lambda logits, temperatures: np.array(
-            [sequence.token_ids[0] for sequence in sequences], dtype=np.int32
-        )
+    def fake_sample(self, logits, sequences):
+        return np.array([sequence.token_ids[0] for sequence in sequences], dtype=np.int32)
 
-    monkeypatch.setattr(mlx_runner, "_make_sampler", make_sampler)
+    monkeypatch.setattr(MlxSampler, "sample", fake_sample)
 
 
 def test_mlx_session_extends_a_running_cache_when_a_request_joins(monkeypatch) -> None:

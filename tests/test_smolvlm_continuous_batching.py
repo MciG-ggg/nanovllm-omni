@@ -101,9 +101,6 @@ class _FakeTorchRunner:
     def select_sample_logits(self, seqs: list, logits: torch.Tensor) -> torch.Tensor:
         return logits
 
-    def prepare_sample(self, seqs: list) -> torch.Tensor:
-        return torch.tensor([seq.temperature for seq in seqs], dtype=torch.float32)
-
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -124,11 +121,6 @@ class _FakeTorchRunner:
             logits[row, target] = 50.0
             offset += width
         return logits
-
-    def sample(
-        self, logits: torch.Tensor, temperatures: torch.Tensor, sampler=None
-    ) -> torch.Tensor:
-        return sampler(logits, temperatures)
 
 
 class _DummyARStage(ARStage):
@@ -188,6 +180,35 @@ def test_mid_stream_join_matches_serial_and_batches_decodes() -> None:
     assert 2 in runner.decode_sizes
     assert results["a"] == expected_a
     assert results["b"] == expected_b
+
+
+def test_zero_temperature_stage_is_greedy_and_releases_sampler(monkeypatch) -> None:
+    def unexpected(*args, **kwargs):
+        raise AssertionError("greedy stage must not use multinomial")
+
+    monkeypatch.setattr(torch, "multinomial", unexpected)
+    stage = _DummyARStage(_FakeTorchRunner())
+    generated = stage(ARRequest([1, 2, 3], max_tokens=3, temperature=0.0), None)
+    assert len(generated) == 3
+    assert len(stage._sampler) == 0
+    assert stage._sampler._rng == {}
+
+
+def test_drop_pending_releases_sampler_state() -> None:
+    stage = _DummyARStage(_FakeTorchRunner())
+    stage.add_request(
+        StageRequest(
+            "queued",
+            ARRequest([1, 2], max_tokens=5, temperature=1.0, seed=1),
+            None,
+        )
+    )
+    stage.step()
+    assert len(stage._sampler) == 1
+
+    assert stage.drop_pending() == ["queued"]
+    assert len(stage._sampler) == 0
+    assert stage._sampler._rng == {}
 
 
 def test_persistent_scheduler_hits_prefix_cache_across_sequential_text_requests() -> None:

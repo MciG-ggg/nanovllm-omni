@@ -14,8 +14,8 @@ Contents:
 - ``stage_kwargs_from_args`` — maps ``OmniEngineArgs`` fields onto
   fork ``Config`` kwargs.
 - ``StageRunner`` — the per-stage AR runner. ``__init__`` builds
-  fork ``ModelRunner`` + ``Sampler``; the four lifecycle methods
-  (``set_context`` / ``forward`` / ``sample`` / ``reset_context``)
+  fork ``ModelRunner``; the lifecycle methods
+  (``set_context`` / ``forward`` / ``reset_context``)
   wrap the fork's module-level globals.
 
 Each stage owns its own KV cache. Cross-stage state is passed through
@@ -170,24 +170,21 @@ def stage_kwargs_from_args(args: Any) -> dict[str, Any]:
 class StageRunner:
     """Per-stage fork-AR runner.
 
-    Builds the fork ``ModelRunner`` + ``Sampler`` pair (lazy import —
-    both pull in ``triton``), then exposes the fork-attention
-    lifecycle as discrete methods:
+    Builds the fork ``ModelRunner`` (lazy import — it pulls in
+    ``triton``), then exposes the fork-attention lifecycle as discrete
+    methods:
 
     - ``set_context`` / ``reset_context`` install and clear the
       fork module-level ``Context`` (the fork ``Attention`` layer
       reads those globals at every forward).
     - ``forward`` delegates to ``ModelRunner.run_model``.
-    - ``sample`` wraps fork ``Sampler`` with the standard
-      ``top_k`` / ``top_p`` / ``history`` / ``repetition_penalty``
-      kwargs.
 
     Model families that need a custom decode loop (vendor recipe,
     filler clocking, bridge accumulation, …) compose this runner
     with their own ``decode_*`` function rather than subclassing.
 
     ponytail: this class does not share state across stages. KV
-    tensors, sampler, CUDA graphs are per-stage.
+    tensors and CUDA graphs are per-stage.
     """
 
     def __init__(
@@ -201,7 +198,6 @@ class StageRunner:
         # ``nanovllm.layers.attention`` which requires ``triton``.
         # Defer to the call site.
         from nanovllm.engine.model_runner import ModelRunner
-        from nanovllm.layers.sampler import Sampler
 
         self.model_class = model_class
         self.config = config
@@ -218,9 +214,6 @@ class StageRunner:
             model_class=model_class,
             **runner_kwargs,
         )
-        # Per-stage vocab sampler; stages with different vocabularies
-        # cannot share.
-        self.sampler = Sampler()
 
     def set_context(
         self,
@@ -349,10 +342,6 @@ class StageRunner:
         """Paged cache rows are owned by the scheduler; nothing to filter here."""
         del batch_indices
 
-    def prepare_sample(self, seqs: list[Any]) -> Any:
-        """Build the per-sequence sampling parameters."""
-        return self.model_runner.prepare_sample(seqs)
-
     def bridge_hidden(self) -> Any:
         """Hidden states the model produced this step.
 
@@ -364,40 +353,6 @@ class StageRunner:
     def model(self) -> Any:
         """The model object behind this runner."""
         return self.model_runner.model
-
-    def sample(
-        self,
-        hidden_states: Any,
-        temperatures: Any,
-        top_k: int = 0,
-        top_p: float = 1.0,
-        history: Any = None,
-        repetition_penalty: float = 1.0,
-        sampler: Any = None,
-    ) -> Any:
-        """Draw one token per sequence from ``hidden_states`` logits.
-
-        Wraps fork ``Sampler``, which accepts ``top_k`` / ``top_p`` /
-        ``history`` / ``repetition_penalty`` as optional kwargs.
-        Default path is Gumbel-max (bit-exact with the pre-extension
-        behaviour); the vendor top-k / top-p + repetition-penalty
-        recipe is opt-in per call.
-
-        ``sampler`` replaces the built-in one for this call only, called
-        as ``sampler(hidden_states, temperatures)``. Families with a
-        vendor sampling recipe pass one instead of mutating
-        ``model_runner.sampler``.
-        """
-        if sampler is not None:
-            return sampler(hidden_states, temperatures)
-        return self.sampler(
-            hidden_states,
-            temperatures,
-            top_k=top_k,
-            top_p=top_p,
-            history=history,
-            repetition_penalty=repetition_penalty,
-        )
 
     def reset_context(self) -> None:
         """Clear the fork module-level ``Context``."""

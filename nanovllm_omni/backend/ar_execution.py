@@ -10,10 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from nanovllm_omni.backend.sampling import (
-    _sample_mlx_default,
-    _sample_torch_default,
-)
+from nanovllm_omni.backend.sampling import MlxSampler, TorchSampler
 from nanovllm_omni.engine.ar_execution import ARStepData, ARStepResult
 
 
@@ -35,6 +32,11 @@ class PagedARExecution:
 
     runner: Any
     mixed_batch: bool = True
+    sampler: Any = None
+
+    def __post_init__(self) -> None:
+        if self.sampler is None:
+            object.__setattr__(self, "sampler", TorchSampler())
 
     @property
     def scheduler_mixed_batch(self) -> bool:
@@ -70,15 +72,6 @@ class PagedARExecution:
             offset += width
         return torch.cat(pieces, dim=0)
 
-    def _sampler(self, data: ARStepData) -> Any:
-        if data.custom_sampler is not None:
-            return data.custom_sampler
-
-        def sampler(rows: Any, temps: Any) -> Any:
-            return _sample_torch_default(data.seqs, data.states, rows, temps)
-
-        return sampler
-
     def step(self, data: ARStepData) -> ARStepResult:
         runner = self.runner
         if self.mixed_batch:
@@ -91,12 +84,11 @@ class PagedARExecution:
                 else runner.prepare_decode(data.seqs)
             )
         inputs_embeds = self._pack_embeds(data, input_ids) if is_prefill else None
-        temperatures = runner.prepare_sample(data.seqs)
         logits = _forward(runner, input_ids, positions, is_prefill, inputs_embeds)
         sample_logits = (
             runner.select_sample_logits(data.seqs, logits) if self.mixed_batch else logits
         )
-        token_ids = runner.sample(sample_logits, temperatures, sampler=self._sampler(data)).tolist()
+        token_ids = self.sampler.sample(sample_logits, data.seqs).tolist()
         runner.reset_context()
         return ARStepResult(
             seqs=data.seqs,
@@ -120,11 +112,14 @@ class DenseARExecution:
 
     runner: Any
     scheduler_mixed_batch: bool = False
+    sampler: Any = None
 
     _cache_sequences: list[Any] = field(default_factory=list)
     _mx: Any = None
 
     def __post_init__(self) -> None:
+        if self.sampler is None:
+            self.sampler = MlxSampler()
         self.runner.filter_cache_rows([])
 
     def _ensure_mx(self) -> Any:
@@ -156,16 +151,6 @@ class DenseARExecution:
             rows.append(row)
         return mx.stack(rows, axis=0)
 
-    def _sampler(self, data: ARStepData) -> Any:
-        if data.custom_sampler is not None:
-            return data.custom_sampler
-        mx = self._ensure_mx()
-
-        def sampler(rows: Any, temps: Any) -> Any:
-            return _sample_mlx_default(mx, data.seqs, data.states, rows, temps)
-
-        return sampler
-
     def step(self, data: ARStepData) -> ARStepResult:
         runner = self.runner
         self._filter(data.running)
@@ -175,9 +160,8 @@ class DenseARExecution:
             runner.prepare_prefill(data.seqs) if is_prefill else runner.prepare_decode(data.seqs)
         )
         inputs_embeds = self._pack_embeds(data) if is_prefill else None
-        temperatures = runner.prepare_sample(data.seqs)
         logits = _forward(runner, input_ids, positions, is_prefill, inputs_embeds)
-        token_ids = runner.sample(logits, temperatures, sampler=self._sampler(data)).tolist()
+        token_ids = self.sampler.sample(logits, data.seqs).tolist()
         if is_prefill:
             self._cache_sequences.extend(data.seqs)
         runner.reset_context()

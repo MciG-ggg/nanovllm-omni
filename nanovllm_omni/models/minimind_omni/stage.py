@@ -365,8 +365,6 @@ class ThinkerStage(ThinkerStageHooks, ARStage):
         if temperature is None:
             temperature = (getattr(sampling, "extra", None) or {}).get("temperature", 0.7)
         temperature = float(temperature)
-        if temperature <= 1e-10:
-            temperature = 1e-5
 
         stop_strings = list(getattr(sampling, "stop", None) or [])
 
@@ -382,6 +380,7 @@ class ThinkerStage(ThinkerStageHooks, ARStage):
                 (getattr(sampling, "extra", None) or {}).get("repetition_penalty", 1.05) or 1.05
             ),
             top_p=float(getattr(sampling, "top_p", 1.0) or 1.0),
+            top_k=int(getattr(sampling, "top_k", -1) or -1),
             seed=getattr(sampling, "seed", None),
             stop_hit=_stop_hit if stop_strings else None,
         )

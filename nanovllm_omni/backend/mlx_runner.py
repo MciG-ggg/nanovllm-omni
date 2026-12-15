@@ -12,7 +12,6 @@ importable on a machine without MLX.
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -49,7 +48,6 @@ class MlxFamilyAdapter:
     and builds it through ``make_stage_runner``.
     """
 
-    owns_sample_key = True
     accepts_inputs_embeds = False
 
     def load(self, model_path: str) -> tuple[Any, Any]:
@@ -116,8 +114,6 @@ class MlxStageRunner(MlxRunnerBase):
             config.eos = eos
         self._model.set_dtype(getattr(mx, config.dtype))
         super().__init__(self._model, config)
-        self._rng: Any = None
-        self._owns_sample_key = self._family.owns_sample_key
 
     def _batch_cache_cls(self) -> Any:
         return self._family.cache_class()
@@ -168,36 +164,3 @@ class MlxStageRunner(MlxRunnerBase):
         cache = self._new_batch_cache([0])
         ids = self._mx.array([list(token_ids)], dtype=self._mx.int32)
         self._family.forward(self._model, ids, None, cache)
-
-
-def _make_sampler(mx: Any, sequences: list[Any], samplings: list[Any], keys: list[Any]) -> Any:
-    """One sampler for one or many sequences, matching the CUDA recipe.
-
-    ``top_k`` is unused on purpose: the vendor text path does not apply it
-    (only the audio codebooks do), and ADR 0021 aligns against that path.
-    Each row owns its key, so a sequence's draw does not depend on how many
-    others share its batch.
-    """
-
-    def sampler(logits: Any, temperatures: Any) -> Any:
-        from nanovllm_omni.backend.sampling import filter_logits_mlx
-
-        tokens = []
-        for index, (sequence, sampling) in enumerate(zip(sequences, samplings, strict=True)):
-            scaled = filter_logits_mlx(
-                logits[index],
-                sequence.token_ids,
-                temperature=float(temperatures[index]),
-                repetition_penalty=float((sampling.extra or {}).get("repetition_penalty", 1.05)),
-                top_p=float(sampling.top_p),
-            )
-            keys[index], step_key = mx.random.split(keys[index])
-            tokens.append(mx.random.categorical(scaled[None, :], axis=-1, key=step_key))
-        return mx.concatenate(tokens, axis=0)
-
-    return sampler
-
-
-def _seed_key(mx: Any, sampling: Any) -> Any:
-    seed = int(sampling.seed) if sampling.seed is not None else time.time_ns() % (2**31)
-    return mx.random.key(seed)

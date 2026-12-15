@@ -51,14 +51,8 @@ class MlxDecode:
     def __init__(self, runner: Any) -> None:
         import mlx.core as mx
 
-        from nanovllm_omni.backend.mlx_runner import _make_sampler, _seed_key
-
         self._runner = runner
         self._mx = mx
-        self._make_sampler = _make_sampler
-        self._seed_key = _seed_key
-        self._sampling: dict[Any, Any] = {}
-        self._keys: dict[Any, Any] = {}
         self._bridge_layer = _bridge_layer_index(runner.model)
         self._recorder = _BridgeRecorder()
         self._install_bridge_recorder()
@@ -106,29 +100,6 @@ class MlxDecode:
         if eos_id is not None:
             return eos_id
         return min(int(token) for token in runner.tokenizer.eos_token_ids)
-
-    def track(self, sequence: Any, sampling: Any) -> None:
-        """Remember one sequence's top-p, penalty, and RNG key."""
-        self._sampling[sequence] = sampling
-        self._keys[sequence] = self._seed_key(self._mx, sampling)
-
-    def make_sampler(self, sequences: list[Any]) -> Any:
-        """A closure that draws one token per sequence and advances its key."""
-        current_keys = [self._keys[sequence] for sequence in sequences]
-        raw = self._make_sampler(
-            self._mx,
-            sequences,
-            [self._sampling[sequence] for sequence in sequences],
-            current_keys,
-        )
-
-        def sampler(logits: Any, temperatures: Any) -> Any:
-            sampled = raw(logits, temperatures)
-            for sequence, key in zip(sequences, current_keys, strict=True):
-                self._keys[sequence] = key
-            return sampled
-
-        return sampler
 
     def collect_bridge(
         self, sequences: list[Any], is_prefill: bool, states: dict[Any, Any]

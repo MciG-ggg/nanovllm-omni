@@ -20,9 +20,7 @@ from typing import Any
 
 import numpy as np
 
-# The fork rejects temperature <= 1e-10. Below this threshold a request is
-# greedy and must not touch the RNG (bf16 ties would otherwise flip at random).
-_GREEDY_TEMPERATURE = 1e-10
+from nanovllm_omni.engine.sampling import GREEDY_TEMPERATURE, SamplingSpec
 
 
 def apply_repetition_penalty(
@@ -54,6 +52,16 @@ def apply_top_p(logits: np.ndarray, top_p: float) -> np.ndarray:
     return filtered
 
 
+def apply_top_k(logits: np.ndarray, top_k: int) -> np.ndarray:
+    """Keep the ``top_k`` largest logits (stable descending order)."""
+    filtered = np.array(logits, dtype=np.float32, copy=True)
+    if top_k <= 0 or top_k >= filtered.shape[0]:
+        return filtered
+    order = np.argsort(-filtered, kind="stable")
+    filtered[order[top_k:]] = -np.inf
+    return filtered
+
+
 def filter_logits(
     logits: np.ndarray,
     token_ids: list[int],
@@ -61,11 +69,14 @@ def filter_logits(
     temperature: float,
     repetition_penalty: float,
     top_p: float,
+    top_k: int = -1,
 ) -> np.ndarray:
-    """Return float32 logits after temperature, repetition penalty, and top-p."""
+    """Return float32 logits after temperature, penalty, top-k and top-p."""
     scaled = np.array(logits, dtype=np.float32, copy=True)
     scaled /= np.float32(temperature) + np.float32(1e-9)
     scaled = apply_repetition_penalty(scaled, token_ids, repetition_penalty)
+    if top_k > 0:
+        scaled = apply_top_k(scaled, top_k)
     if top_p < 1.0:
         scaled = apply_top_p(scaled, top_p)
     return scaled
@@ -119,6 +130,7 @@ def filter_logits_torch(
     temperature: float,
     repetition_penalty: float,
     top_p: float,
+    top_k: int = -1,
 ) -> Any:
     """Filter one torch logit row. The cumulative stays float32 on its device."""
     import torch
@@ -132,9 +144,18 @@ def filter_logits_torch(
         values[seen] = values[seen] / torch.tensor(
             penalty, dtype=torch.float32, device=values.device
         )
+    order = None
+    if top_k > 0 and top_k < values.shape[0]:
+        order = _torch_stable_descending(values)
+        keep = torch.zeros(values.shape[0], dtype=torch.bool, device=values.device)
+        keep[order[:top_k]] = True
+        values = torch.where(
+            keep, values, torch.tensor(-torch.inf, dtype=torch.float32, device=values.device)
+        )
     if not top_p < 1.0:
         return values
-    order = _torch_stable_descending(values)
+    if order is None:
+        order = _torch_stable_descending(values)
     ordered = values[order]
     shifted = ordered - ordered.max()
     exponent = torch.exp(shifted)
@@ -158,6 +179,7 @@ def filter_logits_mlx(
     temperature: float,
     repetition_penalty: float,
     top_p: float,
+    top_k: int = -1,
 ) -> Any:
     """Filter one MLX logit row. The cumulative stays float32."""
     import mlx.core as mx
@@ -168,9 +190,16 @@ def filter_logits_mlx(
         # ``at[seen].divide`` rounds differently from an in-place ``/=``.
         seen = mx.array(list(set(token_ids)), dtype=mx.int32)
         values[seen] = values[seen] / mx.array(penalty, dtype=mx.float32)
+    order = None
+    if top_k > 0 and top_k < values.shape[0]:
+        order = _mlx_stable_descending(values)
+        marks = mx.zeros((values.shape[0],), dtype=mx.int32)
+        marks[order[:top_k]] = 1
+        values = mx.where(marks == 1, values, mx.array(-mx.inf, dtype=mx.float32))
     if not top_p < 1.0:
         return values
-    order = _mlx_stable_descending(values)
+    if order is None:
+        order = _mlx_stable_descending(values)
     ordered = values[order]
     shifted = ordered - mx.max(ordered)
     exponent = mx.exp(shifted)
@@ -181,67 +210,126 @@ def filter_logits_mlx(
     return mx.put_along_axis(values, order, kept, axis=-1)
 
 
-def _sample_torch_default(
-    seqs: list[Any],
-    states: dict[Any, Any],
-    logits: Any,
-    temperatures: Any,
-) -> Any:
-    """Per-sequence greedy argmax or isolated-generator multinomial sampling."""
-    import torch
+class TorchSampler:
+    """One per-sequence torch sampler: greedy argmax or isolated generators."""
 
-    chosen = []
-    for position, sequence in enumerate(seqs):
-        state = states[sequence]
-        if state.request.temperature <= _GREEDY_TEMPERATURE:
-            chosen.append(logits[position : position + 1].argmax(dim=-1))
-            continue
-        if state.rng is None:
-            state.rng = torch.Generator(device=logits.device)
-            if state.request.seed is not None:
-                state.rng.manual_seed(int(state.request.seed))
-            else:
-                state.rng.manual_seed(int(torch.empty((), dtype=torch.int64).random_().item()))
-        scaled = filter_logits_torch(
-            logits[position],
-            [],
-            temperature=float(temperatures[position]),
-            repetition_penalty=1.0,
-            top_p=float(getattr(state.request, "top_p", 1.0)),
-        )
-        probs = torch.softmax(scaled, dim=-1)
-        chosen.append(torch.multinomial(probs, 1, generator=state.rng).view(-1))
-    return torch.cat(chosen)
+    def __init__(self) -> None:
+        self._specs: dict[Any, SamplingSpec] = {}
+        self._rng: dict[Any, Any] = {}
 
+    def track(self, sequence: Any, spec: SamplingSpec) -> None:
+        self._specs[sequence] = spec
 
-def _sample_mlx_default(
-    mx: Any,
-    seqs: list[Any],
-    states: dict[Any, Any],
-    logits: Any,
-    temperatures: Any,
-) -> Any:
-    """Per-sequence greedy argmax or isolated-key categorical sampling on MLX."""
-    chosen: list[int] = []
-    for position, sequence in enumerate(seqs):
-        state = states[sequence]
-        if state.request.temperature <= _GREEDY_TEMPERATURE:
-            chosen.append(int(mx.argmax(logits[position], axis=-1).item()))
-            continue
-        if state.rng is None:
-            seed = (
-                int(state.request.seed)
-                if state.request.seed is not None
-                else time.time_ns() % (2**31)
+    def release(self, sequence: Any) -> None:
+        self._specs.pop(sequence, None)
+        self._rng.pop(sequence, None)
+
+    def __len__(self) -> int:
+        return len(self._specs)
+
+    def sample(self, logits: Any, sequences: list[Any]) -> Any:
+        import torch
+
+        chosen = []
+        for position, sequence in enumerate(sequences):
+            spec = self._specs[sequence]
+            history = list(getattr(sequence, "token_ids", []) or [])
+            if spec.temperature <= GREEDY_TEMPERATURE:
+                row = logits[position]
+                if spec.repetition_penalty != 1.0 and history:
+                    row = filter_logits_torch(
+                        row,
+                        history,
+                        temperature=1.0,
+                        repetition_penalty=spec.repetition_penalty,
+                        top_p=1.0,
+                        top_k=-1,
+                    )
+                chosen.append(row.argmax(dim=-1).view(1))
+                continue
+            scaled = filter_logits_torch(
+                logits[position],
+                history if spec.repetition_penalty != 1.0 else [],
+                temperature=spec.temperature,
+                repetition_penalty=spec.repetition_penalty,
+                top_p=spec.top_p,
+                top_k=spec.top_k,
             )
-            state.rng = mx.random.key(seed)
-        state.rng, subkey = mx.random.split(state.rng)
-        scaled = filter_logits_mlx(
-            logits[position],
-            [],
-            temperature=float(temperatures[position]),
-            repetition_penalty=1.0,
-            top_p=float(getattr(state.request, "top_p", 1.0)),
-        )
-        chosen.append(int(mx.random.categorical(scaled, axis=-1, key=subkey).item()))
-    return mx.array(chosen, dtype=mx.int32)
+            probs = torch.softmax(scaled, dim=-1)
+            generator = self._rng.get(sequence)
+            if generator is None:
+                generator = torch.Generator(device=logits.device)
+                if spec.seed is not None:
+                    generator.manual_seed(int(spec.seed))
+                else:
+                    generator.manual_seed(int(torch.empty((), dtype=torch.int64).random_().item()))
+                self._rng[sequence] = generator
+            chosen.append(torch.multinomial(probs, 1, generator=generator).view(-1))
+        return torch.cat(chosen)
+
+
+class MlxSampler:
+    """One per-sequence MLX sampler: greedy argmax or isolated RNG keys."""
+
+    def __init__(self) -> None:
+        self._specs: dict[Any, SamplingSpec] = {}
+        self._keys: dict[Any, Any] = {}
+
+    def track(self, sequence: Any, spec: SamplingSpec) -> None:
+        self._specs[sequence] = spec
+
+    def release(self, sequence: Any) -> None:
+        self._specs.pop(sequence, None)
+        self._keys.pop(sequence, None)
+
+    def __len__(self) -> int:
+        return len(self._specs)
+
+    def sample(self, logits: Any, sequences: list[Any]) -> Any:
+        import mlx.core as mx
+
+        chosen: list[int] = []
+        for position, sequence in enumerate(sequences):
+            spec = self._specs[sequence]
+            history = list(getattr(sequence, "token_ids", []) or [])
+            if spec.temperature <= GREEDY_TEMPERATURE:
+                row = logits[position]
+                if spec.repetition_penalty != 1.0 and history:
+                    row = filter_logits_mlx(
+                        row,
+                        history,
+                        temperature=1.0,
+                        repetition_penalty=spec.repetition_penalty,
+                        top_p=1.0,
+                        top_k=-1,
+                    )
+                chosen.append(int(mx.argmax(row, axis=-1).item()))
+                continue
+            key = self._keys.get(sequence)
+            if key is None:
+                seed = int(spec.seed) if spec.seed is not None else time.time_ns() % (2**31)
+                key = mx.random.key(seed)
+            key, subkey = mx.random.split(key)
+            self._keys[sequence] = key
+            scaled = filter_logits_mlx(
+                logits[position],
+                history if spec.repetition_penalty != 1.0 else [],
+                temperature=spec.temperature,
+                repetition_penalty=spec.repetition_penalty,
+                top_p=spec.top_p,
+                top_k=spec.top_k,
+            )
+            chosen.append(int(mx.random.categorical(scaled, axis=-1, key=subkey).item()))
+        return mx.array(chosen, dtype=mx.int32)
+
+
+__all__ = [
+    "MlxSampler",
+    "TorchSampler",
+    "apply_repetition_penalty",
+    "apply_top_k",
+    "apply_top_p",
+    "filter_logits",
+    "filter_logits_mlx",
+    "filter_logits_torch",
+]

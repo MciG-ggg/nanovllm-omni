@@ -83,19 +83,11 @@ class _TorchRunner:
     def select_sample_logits(self, seqs: list, logits: object) -> object:
         return logits
 
-    def prepare_sample(self, seqs: list) -> object:
-        return torch.full((len(seqs),), 1e-5)
-
     def forward(self, input_ids: object, positions: object, is_prefill: bool) -> object:
         logits = torch.zeros((len(self._seqs), self.vocab))
         for row, sequence in enumerate(self._seqs):
             logits[row, (sequence.token_ids[-1] + 1) % self.vocab] = 50.0
         return logits
-
-    def sample(self, logits: object, temperatures: object, sampler: object = None) -> object:
-        if sampler is None:
-            raise AssertionError("the torch thinker must pass its vendor sampler")
-        return sampler(logits, temperatures)
 
     def bridge_hidden(self) -> object:
         if not self._is_prefill:
@@ -228,6 +220,24 @@ def test_a_finished_request_leaves_before_the_slow_one(monkeypatch):
         session.step()
 
     assert runner.decode_sizes == [2, 1, 1, 1]
+
+
+def test_zero_temperature_thinker_is_greedy_and_releases_sampler(monkeypatch):
+    def unexpected(*args, **kwargs):
+        raise AssertionError("greedy thinker must not use multinomial")
+
+    monkeypatch.setattr(torch, "multinomial", unexpected)
+    runner = _TorchRunner()
+    session = _session(monkeypatch, runner)
+    session.add(ThinkerDecode([1, 2, 3], max_tokens=3, temperature=0.0, seed=1), "a")
+    finished = []
+    while session.has_work():
+        finished.extend(session.step())
+
+    assert [request_id for request_id, _, _ in finished] == ["a"]
+    assert len(finished[0][2].generated) == 3
+    assert len(session._sampler) == 0
+    assert session._sampler._rng == {}
 
 
 def test_runner_serves_a_stage_whose_queue_is_empty_but_batch_is_running():

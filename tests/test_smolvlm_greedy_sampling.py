@@ -1,28 +1,19 @@
-"""Production AR samplers: greedy must not touch the RNG; top_p must apply."""
+"""Production AR samplers: greedy is deterministic and never touches the RNG."""
 
 from __future__ import annotations
 
 import pytest
 import torch
 
-from nanovllm_omni.backend.sampling import (
-    _sample_mlx_default,
-    _sample_torch_default,
-)
-from nanovllm_omni.engine.ar_stage import ARRequest, _ARSeqState
+from nanovllm_omni.backend.sampling import MlxSampler, TorchSampler
+from nanovllm_omni.engine.sampling import SamplingSpec
 
 
 class _Seq:
-    """Hashable stand-in for a fork ``Sequence``."""
+    """Minimal sequence stand-in carrying the history the sampler reads."""
 
-
-def _request(temperature: float, top_p: float = 1.0) -> ARRequest:
-    return ARRequest(token_ids=[1], max_tokens=1, temperature=temperature, top_p=top_p)
-
-
-def _state(temperature: float, top_p: float = 1.0) -> tuple[object, dict[object, _ARSeqState]]:
-    sequence = _Seq()
-    return sequence, {sequence: _ARSeqState(request=_request(temperature, top_p))}
+    def __init__(self, token_ids: list[int] | None = None) -> None:
+        self.token_ids = list(token_ids or [])
 
 
 def _unexpected(*args, **kwargs):
@@ -31,27 +22,34 @@ def _unexpected(*args, **kwargs):
 
 def test_greedy_tie_is_deterministic(monkeypatch) -> None:
     """bf16 can round two logits to an exact tie; argmax must stay fixed."""
-    sequence, states = _state(0.0)
+    sequence = _Seq()
+    sampler = TorchSampler()
+    sampler.track(sequence, SamplingSpec(temperature=0.0))
     monkeypatch.setattr(torch, "multinomial", _unexpected)
     logits = torch.tensor([[0.0, 5.0, 5.0, -1.0]])
-    temperatures = torch.tensor([1e-5])
-    tokens = {
-        int(_sample_torch_default([sequence], states, logits, temperatures)[0]) for _ in range(50)
-    }
+    tokens = {int(sampler.sample(logits, [sequence])[0]) for _ in range(50)}
     assert tokens == {1}
+    assert len(sampler._rng) == 0
 
 
-def test_temperature_at_the_fork_floor_is_greedy(monkeypatch) -> None:
-    sequence, states = _state(1e-10)
+@pytest.mark.parametrize("temperature", [0.0, 1e-10])
+def test_temperature_at_the_greedy_floor_uses_argmax(temperature, monkeypatch) -> None:
+    sequence = _Seq()
+    sampler = TorchSampler()
+    sampler.track(sequence, SamplingSpec(temperature=temperature))
     monkeypatch.setattr(torch, "multinomial", _unexpected)
     logits = torch.tensor([[1.0, 2.0, -3.0]])
-    token = _sample_torch_default([sequence], states, logits, torch.tensor([1e-5]))
+    token = sampler.sample(logits, [sequence])
     assert int(token[0]) == 1
+    assert len(sampler._rng) == 0
 
 
-def test_positive_temperature_still_samples(monkeypatch) -> None:
+@pytest.mark.parametrize("temperature", [1.0, 1e-5])
+def test_positive_temperature_still_samples(temperature, monkeypatch) -> None:
     """The old 1e-5 proxy must not be treated as greedy."""
-    sequence, states = _state(1.0)
+    sequence = _Seq()
+    sampler = TorchSampler()
+    sampler.track(sequence, SamplingSpec(temperature=temperature))
     calls = []
 
     def fake_multinomial(probs, *args, **kwargs):
@@ -60,13 +58,26 @@ def test_positive_temperature_still_samples(monkeypatch) -> None:
 
     monkeypatch.setattr(torch, "multinomial", fake_multinomial)
     logits = torch.tensor([[0.0, 5.0, 5.0]])
-    token = _sample_torch_default([sequence], states, logits, torch.tensor([1.0]))
+    token = sampler.sample(logits, [sequence])
     assert int(token[0]) == 2
     assert calls
 
 
+def test_greedy_applies_repetition_penalty_without_rng(monkeypatch) -> None:
+    sequence = _Seq([0])
+    sampler = TorchSampler()
+    sampler.track(sequence, SamplingSpec(temperature=0.0, repetition_penalty=2.0))
+    monkeypatch.setattr(torch, "multinomial", _unexpected)
+    logits = torch.tensor([[10.0, 9.0, 0.0]])
+    token = sampler.sample(logits, [sequence])
+    assert int(token[0]) == 1
+    assert len(sampler._rng) == 0
+
+
 def test_top_p_filters_low_probability_tokens(monkeypatch) -> None:
-    sequence, states = _state(1.0, top_p=0.5)
+    sequence = _Seq()
+    sampler = TorchSampler()
+    sampler.track(sequence, SamplingSpec(temperature=1.0, top_p=0.5))
     captured = {}
 
     def fake_multinomial(probs, *args, **kwargs):
@@ -75,55 +86,64 @@ def test_top_p_filters_low_probability_tokens(monkeypatch) -> None:
 
     monkeypatch.setattr(torch, "multinomial", fake_multinomial)
     logits = torch.tensor([[0.0, 10.0, 0.0]])
-    token = _sample_torch_default([sequence], states, logits, torch.tensor([1.0]))
+    token = sampler.sample(logits, [sequence])
     assert int(token[0]) == 1
     assert float(captured["probs"][2]) == 0.0
 
 
-def test_greedy_accepts_mlx_arrays() -> None:
+def test_greedy_accepts_mlx_arrays(monkeypatch) -> None:
     mx = pytest.importorskip("mlx.core")
-    sequence, states = _state(0.0)
+    sequence = _Seq()
+    sampler = MlxSampler()
+    sampler.track(sequence, SamplingSpec(temperature=0.0))
+
+    def fail_categorical(*args, **kwargs):
+        raise AssertionError("categorical must not run for a greedy request")
+
+    monkeypatch.setattr(mx.random, "categorical", fail_categorical)
     logits = mx.array([[0.0, 5.0, 5.0]])
-    temperatures = mx.array([1e-5], dtype=mx.float32)
-    tokens = {
-        int(_sample_mlx_default(mx, [sequence], states, logits, temperatures)[0]) for _ in range(50)
-    }
+    tokens = {int(sampler.sample(logits, [sequence])[0]) for _ in range(50)}
     assert tokens == {1}
+    assert len(sampler._keys) == 0
 
 
 def test_positive_temperature_still_samples_mlx(monkeypatch) -> None:
     mx = pytest.importorskip("mlx.core")
-    sequence, states = _state(1.0)
+    sequence = _Seq()
+    sampler = MlxSampler()
+    sampler.track(sequence, SamplingSpec(temperature=1.0))
     calls = []
 
     def fake_categorical(scaled, axis=-1, key=None):
         calls.append(scaled)
-        return mx.array([2])
+        return mx.array(2)
 
     monkeypatch.setattr(mx.random, "categorical", fake_categorical)
     logits = mx.array([[0.0, 5.0, 5.0]])
-    token = _sample_mlx_default(mx, [sequence], states, logits, mx.array([1.0]))
+    token = sampler.sample(logits, [sequence])
     assert int(token[0]) == 2
     assert calls
 
 
 def test_top_p_filters_low_probability_tokens_mlx(monkeypatch) -> None:
     mx = pytest.importorskip("mlx.core")
-    sequence, states = _state(1.0, top_p=0.5)
+    sequence = _Seq()
+    sampler = MlxSampler()
+    sampler.track(sequence, SamplingSpec(temperature=1.0, top_p=0.5))
     captured = {}
 
     def fake_categorical(scaled, axis=-1, key=None):
         captured["scaled"] = scaled
-        return mx.array([1])
+        return mx.array(1)
 
     monkeypatch.setattr(mx.random, "categorical", fake_categorical)
     logits = mx.array([[0.0, 10.0, 0.0]])
-    token = _sample_mlx_default(mx, [sequence], states, logits, mx.array([1.0]))
+    token = sampler.sample(logits, [sequence])
     assert int(token[0]) == 1
     assert float(captured["scaled"][2].item()) == float("-inf")
 
 
-def test_smolvlm_prepare_ar_request_forwards_top_p() -> None:
+def test_smolvlm_prepare_ar_request_forwards_top_p_and_top_k() -> None:
     from types import SimpleNamespace
 
     from nanovllm_omni.config.params import SamplingParams
@@ -139,6 +159,7 @@ def test_smolvlm_prepare_ar_request_forwards_top_p() -> None:
         _build_merged_embeddings=lambda input_ids, pixel_values: None,
     )
     request = SmolVLMStage.prepare_ar_request(
-        fake, "hi", SamplingParams(temperature=0.0, top_p=0.85)
+        fake, "hi", SamplingParams(temperature=0.0, top_p=0.85, top_k=50)
     )
     assert request.top_p == 0.85
+    assert request.top_k == 50

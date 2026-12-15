@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import torch
 
+from nanovllm_omni.backend.sampling import TorchSampler
 from nanovllm_omni.engine.ar_stage import ARStage
 from nanovllm_omni.models.smolvlm.stage import SmolVLMStage
 from nanovllm_omni.serving.chat import _chat_sampling
@@ -46,6 +47,7 @@ def test_chat_generation_limit_reaches_the_ar_sequence() -> None:
     stage._ar_requests = {}
     stage._states = {}
     stage._request_ids = {}
+    stage._sampler = TorchSampler()
 
     sequence = stage.enqueue_ar(request, "chat")
 

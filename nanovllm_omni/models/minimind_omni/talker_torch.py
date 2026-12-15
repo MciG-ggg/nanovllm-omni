@@ -22,6 +22,7 @@ from .talker_recipe import (
     TalkerRequest,
     can_emit_frame,
 )
+from .talker_sampling import sample_audio_code_torch
 
 
 class TorchTalkerRunner:
@@ -194,7 +195,7 @@ class TorchTalkerRunner:
                 # Sample one code per codebook. HF ``model_omni.py``
                 # stream_generate: ``logits_i = al[0,-1,:] / 0.2``, then
                 # ``for prev in audio_codes[i][-3:]: logits_i[prev] /= 1.05``
-                # (last-3 of THAT layer only), then ``topk(50)`` +
+                # (last-3 of THAT layer only), then top-k 50 +
                 # multinomial. The penalty is real in the HF reference --
                 # it is only absent from the vLLM refactor.
                 for i, logits in enumerate(logits_list):
@@ -207,14 +208,13 @@ class TorchTalkerRunner:
                     # generic Gumbel sampler consumes a different RNG path;
                     # one different code recursively changes every later
                     # audio-buffer column.
-                    logits_i = logits[0, -1, :].clone() / request.temperature
-                    for previous_code in audio_codes[i][-3:]:
-                        logits_i[previous_code] /= request.repetition_penalty
-                    top_value, top_index = logits_i.topk(50)
-                    sampled = torch.multinomial(
-                        torch.softmax(top_value, dim=-1), 1, generator=self._generator
+                    code = sample_audio_code_torch(
+                        logits[0, -1, :],
+                        audio_codes[i][-3:],
+                        temperature=request.temperature,
+                        repetition_penalty=request.repetition_penalty,
+                        generator=self._generator,
                     )
-                    code = top_index[sampled].item()
                     audio_codes[i].append(code)
                     if audio_stop_pos[i] is None and code >= 2048:
                         audio_stop_pos[i] = len(audio_codes[i]) - 1

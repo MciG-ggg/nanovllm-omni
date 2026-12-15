@@ -21,8 +21,7 @@ from .talker_recipe import (
     TalkerRequest,
     can_emit_frame,
 )
-
-_TOP_K = 50
+from .talker_sampling import sample_audio_code_mlx
 
 
 def _as_mx(value: Any, dtype: Any) -> mx.array:
@@ -112,19 +111,18 @@ class MlxTalkerRunner:
 
             # Sample one code per codebook: ``logits_i = al[0,-1,:] / 0.2``,
             # then ``for prev in audio_codes[i][-3:]: logits_i[prev] /= 1.05``
-            # (last-3 of THAT layer only), then ``topk(50)`` + multinomial.
+            # (last-3 of THAT layer only), then top-k 50 + multinomial.
             for index, logits in enumerate(logits_list):
                 if audio_step < index:
                     audio_codes[index].append(AUDIO_PAD_TOKEN)
                     continue
-                logits_i = logits[0, -1, :] / request.temperature
-                for previous_code in audio_codes[index][-3:]:
-                    logits_i[previous_code] = logits_i[previous_code] / request.repetition_penalty
-                order = mx.argsort(-logits_i)[:_TOP_K]
-                key, step_key = mx.random.split(key)
-                probabilities = mx.softmax(logits_i[order].astype(mx.float32), axis=-1)
-                sampled = mx.random.categorical(probabilities, key=step_key)
-                code = int(order[sampled].item())
+                code, key = sample_audio_code_mlx(
+                    logits[0, -1, :],
+                    audio_codes[index][-3:],
+                    temperature=request.temperature,
+                    repetition_penalty=request.repetition_penalty,
+                    key=key,
+                )
                 audio_codes[index].append(code)
                 if audio_stop_pos[index] is None and code >= 2048:
                     audio_stop_pos[index] = len(audio_codes[index]) - 1

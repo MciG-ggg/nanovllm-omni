@@ -38,13 +38,14 @@ def test_stage_runner_exposed() -> None:
 
 
 def test_stage_runner_lifecycle_methods() -> None:
-    """StageRunner must expose set_context / forward / sample / reset_context."""
+    """StageRunner must expose set_context / forward / reset_context."""
     stage_runner = _get_stage_runner()
     if stage_runner is None:
         pytest.skip("stage_runner.py not importable")
-    for name in ("set_context", "forward", "sample", "reset_context"):
+    for name in ("set_context", "forward", "reset_context"):
         assert hasattr(stage_runner, name), f"StageRunner missing method {name!r}"
         assert callable(getattr(stage_runner, name)), f"StageRunner.{name} is not callable"
+    assert not hasattr(stage_runner, "sample"), "sampling belongs to the Sampler contract"
 
 
 def test_stage_runner_constructs_with_mocked_runner(monkeypatch) -> None:

@@ -7,8 +7,8 @@ and ``engine/runner.py`` import no torch at all, and so do the fork's
 in plain Python.
 
 What is *not* framework-free is the physical step: ``prepare_*`` builds
-the batch tensors, ``forward`` runs the model, ``sample`` draws a token.
-Those three are CUDA-only today, because the fork's attention kernel is.
+the batch tensors and ``forward`` runs the model. Sampling is a separate
+``Sampler`` contract the stage owns (see ``engine/sampling.py``).
 
 This package names that seam. A backend supplies the device, the dtype,
 whether its KV cache is dense or paged, and a ``StageRunner`` that runs
@@ -68,9 +68,6 @@ class StageRunner(Protocol):
     def filter_cache_rows(self, batch_indices: list[int]) -> None:
         """Drop dense cache rows for sequences no longer running."""
 
-    def prepare_sample(self, seqs: list[Any]) -> Any:
-        """Build the per-sequence sampling parameters (temperatures)."""
-
     def forward(
         self,
         input_ids: Any,
@@ -79,21 +76,6 @@ class StageRunner(Protocol):
         inputs_embeds: Any | None = None,
     ) -> Any:
         """Run the model for one step; returns logits."""
-
-    def sample(
-        self,
-        logits: Any,
-        temperatures: Any,
-        sampler: Any = None,
-    ) -> Any:
-        """Draw one token per sequence.
-
-        ``sampler`` overrides the backend's own sampler when given. It is
-        called as ``sampler(logits, temperatures)`` and must return a
-        flat token-id batch. Families that need a vendor sampling recipe
-        (repetition penalty, staggered codebooks) pass one instead of
-        reaching into the runner.
-        """
 
     @property
     def model(self) -> Any:

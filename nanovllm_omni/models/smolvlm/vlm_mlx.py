@@ -25,8 +25,6 @@ from ...backend.mlx_runner import MlxFamilyAdapter
 class SmolVlmMlxFamily(MlxFamilyAdapter):
     """SmolVLM's MLX loader, cache and vision-prefill hooks."""
 
-    # ``MlxVlmSupport.seed`` seeds the process-global MLX stream.
-    owns_sample_key = False
     accepts_inputs_embeds = True
 
     def load(self, model_path: str) -> tuple[Any, Any]:
@@ -90,12 +88,6 @@ class MlxVlmSupport:
         self.processor = runner.tokenizer
         self.image_token_id = self._model.config.image_token_index
         self.eos_token_id = runner.config.eos
-
-    def seed(self, value: int) -> None:
-        """Seed the MLX global stream, which ``sample`` draws from."""
-        import mlx.core as mx
-
-        mx.random.seed(int(value))
 
     def embed_tokens(self, token_ids: Any) -> Any:
         """Text embeddings ``[1, T, hidden]`` for prompt packing."""

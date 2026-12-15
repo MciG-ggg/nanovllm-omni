@@ -21,15 +21,29 @@ class _RunnerStub:
     """Stand-in for PipelineRunner: records the calls generate() makes."""
 
     def __init__(self) -> None:
-        self.calls: list[tuple[str, object | None]] = []
+        self.calls: list[tuple[str, object | None, object | None]] = []
 
-    def run(self, prompt: str, sampling: SamplingParams | None) -> tuple:
-        self.calls.append((prompt, sampling))
+    def run(
+        self,
+        prompt: str,
+        sampling: SamplingParams | None,
+        *,
+        modal: dict | None = None,
+    ) -> tuple:
+        self.calls.append((prompt, sampling, modal))
         return SimpleNamespace(audio=b"RIFF....", sample_rate=24000), {"s": 1.0}
 
-    def run_many(self, prompts: list, samplings: list) -> list[tuple]:
+    def run_many(
+        self,
+        prompts: list,
+        samplings: list,
+        modals: list | None = None,
+    ) -> list[tuple]:
+        if modals is None:
+            modals = [None] * len(prompts)
         return [
-            self.run(prompt, sampling) for prompt, sampling in zip(prompts, samplings, strict=True)
+            self.run(prompt, sampling, modal=modal)
+            for prompt, sampling, modal in zip(prompts, samplings, modals, strict=True)
         ]
 
 
@@ -46,16 +60,22 @@ class _AsyncSubmitStub:
 
     def __init__(self, runner: _RunnerStub) -> None:
         self._runner = runner
-        self.submit_calls: list[tuple[str, object | None]] = []
+        self.submit_calls: list[tuple[str, object | None, object | None]] = []
 
-    async def submit(self, prompt: str, sampling: SamplingParams | None) -> tuple:
-        self.submit_calls.append((prompt, sampling))
-        return self._runner.run(prompt, sampling)
+    async def submit(
+        self, prompt: str, sampling: SamplingParams | None, *, modal: dict | None = None
+    ) -> tuple:
+        self.submit_calls.append((prompt, sampling, modal))
+        return self._runner.run(prompt, sampling, modal=modal)
 
-    async def submit_many(self, prompts: list, samplings: list) -> list[tuple]:
+    async def submit_many(
+        self, prompts: list, samplings: list, modals: list | None = None
+    ) -> list[tuple]:
+        if modals is None:
+            modals = [None] * len(prompts)
         return [
-            await self.submit(prompt, sampling)
-            for prompt, sampling in zip(prompts, samplings, strict=True)
+            await self.submit(prompt, sampling, modal=modal)
+            for prompt, sampling, modal in zip(prompts, samplings, modals, strict=True)
         ]
 
 
@@ -78,7 +98,7 @@ def test_generate_default_returns_list() -> None:
     out = omni.generate("hello")
     assert isinstance(out, list)
     assert len(out) == 1
-    assert runner.calls == [("hello", None)]
+    assert runner.calls == [("hello", None, None)]
 
 
 def test_generate_accepts_list_and_single_sampling() -> None:
@@ -198,9 +218,10 @@ def test_async_generate_dict_prompt_is_one_request() -> None:
 
     asyncio.run(collect())
     assert len(executor.submit_calls) == 1
-    text, sampling = executor.submit_calls[0]
+    text, sampling, modal = executor.submit_calls[0]
     assert text == "hi"
-    assert sampling is not None and sampling.extra["image"] == b"x"
+    assert sampling is None
+    assert modal is not None and modal["image"] == b"x"
 
 
 def test_async_output_carries_stage_ms() -> None:
@@ -222,9 +243,10 @@ def test_generate_accepts_dict_prompt_with_image() -> None:
     omni = _make_omni(runner)
     img = b"fake-png-bytes"
     omni.generate([{"prompt": "pick up the block", "image": img}])  # type: ignore[arg-type]
-    text, sampling = runner.calls[0]
+    text, sampling, modal = runner.calls[0]
     assert text == "pick up the block"
-    assert sampling is not None and sampling.extra["image"] == img
+    assert sampling is None
+    assert modal is not None and modal["image"] == img
 
 
 def test_generate_dict_prompt_without_modal_is_text_only() -> None:
@@ -232,9 +254,10 @@ def test_generate_dict_prompt_without_modal_is_text_only() -> None:
     runner = _RunnerStub()
     omni = _make_omni(runner)
     omni.generate([{"prompt": "hello"}])  # type: ignore[arg-type]
-    text, sampling = runner.calls[0]
+    text, sampling, modal = runner.calls[0]
     assert text == "hello"
     assert sampling is None
+    assert modal is None
 
 
 def test_split_prompt_dict_preserves_prompt_and_drops_none() -> None:

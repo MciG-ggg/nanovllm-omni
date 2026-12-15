@@ -16,6 +16,7 @@ AsyncOmni; the underlying model loading is synchronous.
 from __future__ import annotations
 
 import asyncio
+import functools
 import threading
 from collections.abc import AsyncIterator  # noqa: F401 (re-exported for callers)
 from concurrent.futures import ThreadPoolExecutor
@@ -61,9 +62,11 @@ class PipelineExecutor:
         self,
         prompt: str,
         sampling: SamplingParams | None = None,
+        *,
+        modal: dict[str, Any] | None = None,
     ) -> tuple[Any, dict[str, float]]:
         """Run one request on the calling thread (``Omni`` path)."""
-        request_id = self.submit_request(prompt, sampling)
+        request_id = self.submit_request(prompt, sampling, modal=modal)
         while True:
             item, unfinished = self._take_completed_or_unfinished(request_id)
             if item is not None:
@@ -76,10 +79,12 @@ class PipelineExecutor:
         self,
         prompt: Any,
         sampling: SamplingParams | None = None,
+        *,
+        modal: dict[str, Any] | None = None,
     ) -> str:
         """Admit one request; returns its id. Safe to call between steps."""
         with self._lock:
-            return self._runner.add_request(prompt, sampling)
+            return self._runner.add_request(prompt, sampling, modal=modal)
 
     def step_once(self) -> list[Any]:
         """Advance the engine by one step; only one stepper at a time."""
@@ -130,6 +135,7 @@ class PipelineExecutor:
         self,
         prompts: list[Any],
         samplings: list[SamplingParams | None],
+        modals: list[dict[str, Any] | None] | None = None,
     ) -> list[tuple[Any, dict[str, float]]]:
         """Run several requests together, in submission order.
 
@@ -138,10 +144,12 @@ class PipelineExecutor:
         flight raises, the ones already queued are retired rather than
         left to be drained and discarded by the next caller.
         """
+        if modals is None:
+            modals = [None] * len(prompts)
         request_ids: list[str] = []
         try:
-            for prompt, sampling in zip(prompts, samplings, strict=True):
-                request_ids.append(self.submit_request(prompt, sampling))
+            for prompt, sampling, modal in zip(prompts, samplings, modals, strict=True):
+                request_ids.append(self.submit_request(prompt, sampling, modal=modal))
         except BaseException:
             with self._lock:
                 self._runner.retire_all()
@@ -164,28 +172,27 @@ class PipelineExecutor:
         self,
         prompt: str,
         sampling: SamplingParams | None = None,
+        *,
+        modal: dict[str, Any] | None = None,
     ) -> tuple[Any, dict[str, float]]:
         """Submit one request and await ``(payload, stage_ms)``."""
         async with self._semaphore:
             loop = asyncio.get_running_loop()
             return await loop.run_in_executor(
                 self._executor,
-                self.run,
-                prompt,
-                sampling,
+                functools.partial(self.run, prompt, sampling, modal=modal),
             )
 
     async def submit_many(
         self,
         prompts: list[Any],
         samplings: list[SamplingParams | None],
+        modals: list[dict[str, Any] | None] | None = None,
     ) -> list[tuple[Any, dict[str, float]]]:
         """Submit several requests together and await all of them."""
         async with self._semaphore:
             loop = asyncio.get_running_loop()
             return await loop.run_in_executor(
                 self._executor,
-                self.run_many,
-                prompts,
-                samplings,
+                functools.partial(self.run_many, prompts, samplings, modals),
             )

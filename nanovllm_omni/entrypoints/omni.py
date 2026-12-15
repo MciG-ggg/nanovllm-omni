@@ -7,7 +7,6 @@ the caller-supplied SamplingParams overrides them per request.
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Generator, Iterable
 from typing import Any
 
@@ -37,21 +36,6 @@ def _split_prompt(prompt: OmniPromptType) -> tuple[str, dict[str, Any] | None]:
     return str(text), (modal or None)
 
 
-def _merge_modal(
-    sampling_params: SamplingParams | None,
-    prompt: OmniPromptType,
-) -> tuple[str, SamplingParams | None]:
-    """Split one prompt and fold its modal payload into ``sampling.extra``."""
-    text, modal = _split_prompt(prompt)
-    if not modal:
-        return text, sampling_params
-    extra = dict(getattr(sampling_params, "extra", None) or {})
-    extra.update(modal)
-    if sampling_params is None:
-        return text, SamplingParams(extra=extra)
-    return text, dataclasses.replace(sampling_params, extra=extra)
-
-
 def _make_output(
     payload: Any,
     stage_ms: dict[str, float],
@@ -70,8 +54,8 @@ class Omni(OmniBase):
         The HTTP layer owns a drain loop that calls :meth:`step`; this is
         the per-request half of that loop.
         """
-        text, sampling_params = _merge_modal(sampling_params, prompt)
-        return self._ensure_executor().submit_request(text, sampling_params)
+        text, modal = _split_prompt(prompt)
+        return self._ensure_executor().submit_request(text, sampling_params, modal=modal)
 
     def step(self) -> list[tuple[str, OmniRequestOutput]]:
         """Advance every in-flight request one step; return completions."""
@@ -92,8 +76,8 @@ class Omni(OmniBase):
         sampling_params: SamplingParams | None = None,
     ) -> OmniRequestOutput:
         executor = self._ensure_executor()
-        text, sampling_params = _merge_modal(sampling_params, prompt)
-        payload, stage_ms = executor.run(text, sampling_params)
+        text, modal = _split_prompt(prompt)
+        payload, stage_ms = executor.run(text, sampling_params, modal=modal)
         return _make_output(payload, stage_ms, self._final_output_type())
 
     def _collect_kwargs(
@@ -153,13 +137,11 @@ class Omni(OmniBase):
         if py_generator:
             return _iter()
 
-        prepared = [
-            _merge_modal(params_list[idx] if idx < len(params_list) else None, prompt)
-            for idx, prompt in enumerate(prompts_list)
-        ]
+        prepared = [_split_prompt(prompt) for prompt in prompts_list]
         results = self._ensure_executor().run_many(
             [text for text, _ in prepared],
-            [params for _, params in prepared],
+            [params_list[idx] if idx < len(params_list) else None for idx in range(len(prepared))],
+            [modal for _, modal in prepared],
         )
         final_output_type = self._final_output_type()
         return [_make_output(payload, stage_ms, final_output_type) for payload, stage_ms in results]

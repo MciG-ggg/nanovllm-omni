@@ -63,6 +63,7 @@ class _InFlight:
     request_id: str
     prompt: Any
     sampling: SamplingParams | None
+    modal: dict[str, Any] | None = None
     stage_ms: dict[str, float] = field(default_factory=dict)
     stage_started_at: float = 0.0
 
@@ -186,11 +187,16 @@ class PipelineRunner:
         stage_cfg, stage_defaults = self._merged[stage_index]
         if stage_cfg.process_input is not None:
             payload = resolve_stage_factory(stage_cfg.process_input)(payload, request.prompt)
+        sampling = self._stage_sampling(stage_defaults, request.sampling)
+        if request.modal:
+            # Modal payload rides in ``extra`` after deploy defaults are
+            # merged, so it never materialises a default SamplingParams.
+            sampling = dataclasses.replace(sampling, extra={**sampling.extra, **request.modal})
         self._ensure_stages()[stage_index].add_request(
             StageRequest(
                 request_id=request.request_id,
                 payload=payload,
-                sampling=self._stage_sampling(stage_defaults, request.sampling),
+                sampling=sampling,
             )
         )
         request.stage_started_at = time.perf_counter()
@@ -215,6 +221,8 @@ class PipelineRunner:
         prompt: Any,
         sampling: SamplingParams | None = None,
         request_id: str | None = None,
+        *,
+        modal: dict[str, Any] | None = None,
     ) -> str:
         """Put one request in flight; returns its id.
 
@@ -224,7 +232,7 @@ class PipelineRunner:
         request_id = request_id or uuid.uuid4().hex
         if request_id in self._in_flight:
             raise ValueError(f"request {request_id!r} is already in flight")
-        request = _InFlight(request_id=request_id, prompt=prompt, sampling=sampling)
+        request = _InFlight(request_id=request_id, prompt=prompt, sampling=sampling, modal=modal)
         self._in_flight[request_id] = request
         try:
             self._submit(0, request, prompt)
@@ -300,14 +308,18 @@ class PipelineRunner:
         return finished
 
     def run(
-        self, prompt: Any, sampling: SamplingParams | None = None
+        self,
+        prompt: Any,
+        sampling: SamplingParams | None = None,
+        *,
+        modal: dict[str, Any] | None = None,
     ) -> tuple[Any, dict[str, float]]:
         """Add one request and drain it; returns ``(payload, stage_ms)``.
 
         The one-shot form every single-request caller uses (``Omni``,
         bench). Batched callers use ``add_request`` + ``step``.
         """
-        request_id = self.add_request(prompt, sampling)
+        request_id = self.add_request(prompt, sampling, modal=modal)
         while self.has_unfinished():
             for finished in self.step():
                 if finished.request_id == request_id:

@@ -7,6 +7,7 @@ import importlib.util
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -17,6 +18,8 @@ from nanovllm_omni.engine.stage_engine import StageEngine, StageRequest
 from nanovllm_omni.models.minimind_omni.stage import ThinkerStage
 from nanovllm_omni.models.minimind_omni.talker_stage import TalkerStage
 from nanovllm_omni.models.smolvlm.stage import SmolVLMStage
+
+_GENERATED_COUNTS: list[int] = []
 
 if importlib.util.find_spec("torch") is None:
     pytest.skip("torch is not installed", allow_module_level=True)
@@ -338,6 +341,64 @@ def test_a_512_token_request_runs_to_512_tokens() -> None:
     generated = stage(ARRequest([1, 2], max_tokens=512, temperature=0.0), None)
 
     assert len(generated) == 512
+
+
+class _DeployMaxTokensStage(ARStage):
+    """AR stage that runs ``sampling.max_tokens`` steps and records the count."""
+
+    def __init__(self, deploy: Any, args: Any) -> None:
+        super().__init__()
+        runner = _FakeTorchRunner(vocab=32, block_size=256, num_blocks=64)
+        self.stage_runner = runner
+        self._init_ar(runner, execution=PagedARExecution(mixed_batch=True), eos_id=None)
+
+    def prepare_ar_request(self, payload: Any, sampling: Any) -> ARRequest:
+        max_tokens = 512 if sampling is None else int(sampling.max_tokens)
+        return ARRequest([1, 2], max_tokens=max_tokens, temperature=0.0)
+
+    def format_ar_output(self, request: Any, state: Any) -> str:
+        _GENERATED_COUNTS.append(len(state.generated))
+        return f"generated={len(state.generated)}"
+
+
+def _deploy_max_tokens_stage(deploy: Any, args: Any) -> Any:
+    return _DeployMaxTokensStage(deploy, args)
+
+
+def test_multimodal_dict_prompt_generates_the_deploy_512_tokens() -> None:
+    from nanovllm_omni.config.registry import (
+        PipelineConfig,
+        StageConfig,
+        StageExecutionType,
+        load_deploy_config,
+    )
+    from nanovllm_omni.entrypoints.omni import Omni
+
+    repo = Path(__file__).resolve().parents[1]
+    pipeline = PipelineConfig(
+        name="deploy_modal_check",
+        stages=(
+            StageConfig(
+                0,
+                "vlm",
+                StageExecutionType.LLM_AR,
+                ("tests.test_smolvlm_continuous_batching", "_deploy_max_tokens_stage"),
+                is_terminal=True,
+                final_output_type="text",
+            ),
+        ),
+        default_deploy_config_name="smolvlm.yaml",
+    )
+    deploy = load_deploy_config(repo / "nanovllm_omni" / "deploy" / "smolvlm.yaml")
+    omni = Omni("stub")
+    omni._pipeline = pipeline
+    omni._deploy = deploy
+    _GENERATED_COUNTS.clear()
+
+    out = omni.generate([{"prompt": "hi", "images": ["img"]}])[0]
+
+    assert out.error is None
+    assert _GENERATED_COUNTS == [512]
 
 
 def test_smolvlm_stage_incremental_step_joins_stops_and_drops_cleanly() -> None:

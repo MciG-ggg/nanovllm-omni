@@ -19,7 +19,7 @@ from collections.abc import AsyncIterator, Iterable
 from ..config.params import OmniPromptType, SamplingParams
 from ..outputs import OmniRequestOutput
 from .base import OmniBase
-from .omni import _as_list, _make_output, _merge_modal
+from .omni import _as_list, _make_output, _split_prompt
 
 
 class AsyncOmni(OmniBase):
@@ -42,13 +42,11 @@ class AsyncOmni(OmniBase):
             per_prompt = list(sampling_params_list)
         executor = self._ensure_executor()
         final_output_type = self._final_output_type()
-        prepared = [
-            _merge_modal(per_prompt[idx] if idx < len(per_prompt) else None, prompt)
-            for idx, prompt in enumerate(prompts_list)
-        ]
+        prepared = [_split_prompt(prompt) for prompt in prompts_list]
         results = await executor.submit_many(
             [text for text, _ in prepared],
-            [params for _, params in prepared],
+            [per_prompt[idx] if idx < len(per_prompt) else None for idx in range(len(prepared))],
+            [modal for _, modal in prepared],
         )
         for payload, stage_ms in results:
             yield _make_output(payload, stage_ms, final_output_type)

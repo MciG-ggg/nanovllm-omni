@@ -34,7 +34,7 @@ stages:
     max_num_seqs: 8
     gpu_memory_utilization: 0.6
     default_sampling_params:
-      temperature: 1.0e-5
+      temperature: 0.0
       top_p: 1.0
       repetition_penalty: 1.05
       max_tokens: 16
@@ -66,30 +66,31 @@ def _p99(values: list[float]) -> float:
 
 
 def _install_scheduler_log() -> None:
-    """Record the thinker batch the fork scheduler actually runs.
+    """Record the thinker batch the admission scheduler actually runs.
 
-    The HTTP gate only sees the list handed to ``generate``. This wraps the
-    scheduler so the log shows the batch size, the queue left waiting, and
-    the running set after ``schedule()`` returns.
+    Wrapping ``AdmissionScheduler.schedule`` (rather than the inner fork
+    scheduler) reads the real waiting count after deferred waiters are
+    restored, so a deferred step is not misreported as ``waiting=0``.
     """
-    from nanovllm.engine.scheduler import Scheduler
+    from nanovllm_omni.engine.admission import AdmissionScheduler
 
-    orig = Scheduler.schedule
+    orig = AdmissionScheduler.schedule
 
     def schedule(self):
         seqs = orig(self)
+        inner = self._inner
         scheduled = sum(seq.num_scheduled_tokens for seq in seqs)
         n_prefill = sum(1 for seq in seqs if seq.is_prefill)
         print(
-            f"sched batch_size={len(seqs)} waiting={len(self.waiting)} "
-            f"running={len(self.running)} prefill={n_prefill} "
+            f"sched batch_size={len(seqs)} waiting={len(inner.waiting)} "
+            f"running={len(inner.running)} prefill={n_prefill} "
             f"decode={len(seqs) - n_prefill} "
             f"scheduled_tokens={scheduled}",
             flush=True,
         )
         return seqs
 
-    Scheduler.schedule = schedule
+    AdmissionScheduler.schedule = schedule
 
 
 def _serve(args: argparse.Namespace) -> None:
@@ -129,7 +130,7 @@ def _serve(args: argparse.Namespace) -> None:
             "ar_prefill_admission_min_running": args.ar_prefill_admission_min_running,
         },
     )
-    sampling = SamplingParams(temperature=1e-5, top_p=1.0, max_tokens=16)
+    sampling = SamplingParams(temperature=0.0, top_p=1.0, max_tokens=16)
     serve((engine, sampling), args.host, args.port)
 
 
@@ -179,15 +180,15 @@ def _read_new(log_path: Path, offset: int) -> tuple[str, int]:
 
 
 def _parse_wave(text: str) -> dict:
-    http = []
+    requests = []
     sched = []
     for line in text.splitlines():
-        if line.startswith("step_idx="):
-            http.append(dict(part.split("=", 1) for part in line.split()))
+        if line.startswith("request_latency_ms="):
+            requests.append(dict(part.split("=", 1) for part in line.split()))
         elif line.startswith("sched "):
             sched.append(dict(part.split("=", 1) for part in line.split()[1:]))
     tokens = sum(int(row["batch_size"]) for row in sched)
-    return {"http": http, "sched": sched, "tokens": tokens}
+    return {"requests": requests, "sched": sched, "tokens": tokens}
 
 
 def _wait_ready(log_path: Path, proc: subprocess.Popen, timeout_s: float) -> None:
@@ -248,9 +249,9 @@ def _client(args: argparse.Namespace) -> None:
             e2e: list[float] = []
             walls: list[float] = []
             tokens: list[int] = []
-            http_batches: list[int] = []
+            request_latencies: list[float] = []
             sched_batches: list[int] = []
-            stage = []
+            request_rows: list[dict] = []
             failures = 0
             for _ in range(args.runs):
                 offset = log_path.stat().st_size
@@ -267,9 +268,11 @@ def _client(args: argparse.Namespace) -> None:
                 e2e.extend(ok)
                 walls.append(wall)
                 tokens.append(parsed["tokens"])
-                http_batches.extend(int(row["batch_size"]) for row in parsed["http"])
+                request_latencies.extend(
+                    float(row["request_latency_ms"]) for row in parsed["requests"]
+                )
                 sched_batches.extend(int(row["batch_size"]) for row in parsed["sched"])
-                stage.extend(parsed["http"])
+                request_rows.extend(parsed["requests"])
             row = {
                 "n": concurrency,
                 "runs": args.runs,
@@ -282,9 +285,9 @@ def _client(args: argparse.Namespace) -> None:
                 "wall_min_ms": min(walls) if walls else None,
                 "wall_max_ms": max(walls) if walls else None,
                 "tokens_per_wave": tokens,
-                "http_batch_sizes": http_batches,
+                "request_latency_ms": request_latencies,
                 "sched_batch_sizes": sched_batches,
-                "http_steps": stage,
+                "http_requests": request_rows,
             }
             summary.append(row)
             print("level " + json.dumps(row), flush=True)

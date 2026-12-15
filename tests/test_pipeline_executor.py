@@ -334,3 +334,58 @@ def test_close_unblocks_in_flight_caller_and_retires_runner():
     close_thread.join(timeout=2)
     assert not close_thread.is_alive()
     assert not executor._runner.has_unfinished()
+
+
+def test_cold_start_concurrent_generate_creates_one_executor(monkeypatch):
+    from nanovllm_omni.entrypoints.omni import Omni
+
+    original = PipelineExecutor
+    created: list[PipelineExecutor] = []
+
+    class SlowCountingExecutor(original):
+        def __init__(self, *args, **kwargs):
+            time.sleep(0.05)
+            created.append(self)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr("nanovllm_omni.engine.executor.PipelineExecutor", SlowCountingExecutor)
+    pipeline = PipelineConfig(
+        name="cold-start",
+        stages=(
+            StageConfig(
+                0,
+                "s",
+                StageExecutionType.LLM_AR,
+                ("tests._stage_factories", "executor_simple"),
+                is_terminal=True,
+            ),
+        ),
+        default_deploy_config_name="t.yaml",
+    )
+    omni = Omni("stub")
+    omni._pipeline = pipeline
+    omni._deploy = DeployConfig()
+    barrier = threading.Barrier(8)
+    results: list[str] = []
+    errors: list[BaseException] = []
+
+    def worker(index: int) -> None:
+        barrier.wait()
+        try:
+            results.append(omni.generate([f"p{index}"])[0].outputs)
+        except BaseException as exc:  # noqa: BLE001 - surfaced below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        omni.close()
+
+    assert errors == []
+    assert len(created) == 1
+    assert omni._executor is None
+    assert sorted(results) == [f"out(p{i})" for i in range(8)]

@@ -11,6 +11,7 @@ import argparse
 import json
 import logging
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -125,6 +126,8 @@ def serve(
     state,
     host: str,
     port: int,
+    *,
+    log_requests: bool = True,
 ) -> None:
     engine, sampling = state
     default_model = getattr(engine, "model", "")
@@ -166,11 +169,24 @@ def serve(
                 prompt: OmniPromptType = text
                 if image is not None:
                     prompt = {"prompt": text, "image": image}
+                started = time.perf_counter()
                 outputs = engine.generate([prompt], sampling)
                 if not outputs:
                     raise RuntimeError("engine returned no output")
+                request_latency_ms = (time.perf_counter() - started) * 1000.0
                 payload = outputs[0].to_dict()
                 body = chat_completion(payload, model, len(text.split()))
+                if log_requests:
+                    custom = getattr(outputs[0], "custom_output", None) or {}
+                    stage_ms = custom.get("stage_ms") or {}
+                    parts = [
+                        f"request_latency_ms={request_latency_ms:.3f}",
+                        f"prompt_tokens={len(text.split())}",
+                    ]
+                    parts.extend(
+                        f"{name}_ms={float(value):.3f}" for name, value in stage_ms.items()
+                    )
+                    print(" ".join(parts), flush=True)
                 self._json(200, body)
             except (ValueError, TypeError) as exc:
                 self._json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})

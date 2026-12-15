@@ -129,3 +129,19 @@ def test_min_running_gate_only_defers_when_enough_existing_decodes(monkeypatch):
     admitted = scheduler.schedule()
 
     assert waiting in admitted
+
+
+def test_idle_single_request_is_not_delayed_by_min_batch_window(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(admission.time, "monotonic", lambda: now[0])
+    scheduler = AdmissionScheduler(
+        _config(),
+        policy=PrefillAdmissionPolicy(min_batch=4, max_wait_s=0.05),
+    )
+    waiting = _sequence()
+    now[0] = 100.001
+    scheduler.add(waiting)
+    admitted = scheduler.schedule()
+
+    assert admitted == [waiting]
+    assert not scheduler.waiting

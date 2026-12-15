@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -171,6 +172,7 @@ class OmniBase:
         self._pipeline: PipelineConfig | None = None
         self._deploy: DeployConfig | None = None
         self._executor: PipelineExecutor | None = None
+        self._executor_lock = threading.Lock()
 
     def _resolve_pipeline(self) -> PipelineConfig:
         if self._pipeline is None:
@@ -249,21 +251,24 @@ class OmniBase:
 
     def _ensure_executor(self) -> PipelineExecutor:
         if self._executor is None:
-            from ..engine.executor import PipelineExecutor
+            with self._executor_lock:
+                if self._executor is None:
+                    from ..engine.executor import PipelineExecutor
 
-            pipeline = self._resolve_pipeline()
-            deploy = self._resolve_deploy()
-            self._executor = PipelineExecutor(
-                pipeline=pipeline,
-                deploy=deploy,
-                args=self.engine_args,
-            )
+                    pipeline = self._resolve_pipeline()
+                    deploy = self._resolve_deploy()
+                    self._executor = PipelineExecutor(
+                        pipeline=pipeline,
+                        deploy=deploy,
+                        args=self.engine_args,
+                    )
         return self._executor
 
     def close(self) -> None:
         """Stop the engine loop owned by this entrypoint."""
-        if self._executor is not None:
-            close = getattr(self._executor, "close", None)
-            if close is not None:
-                close()
-            self._executor = None
+        with self._executor_lock:
+            if self._executor is not None:
+                close = getattr(self._executor, "close", None)
+                if close is not None:
+                    close()
+                self._executor = None
